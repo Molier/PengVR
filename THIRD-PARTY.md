@@ -642,3 +642,22 @@ commit `9ead949`, GPL-3.0); each names its source file and lines in its header:
 `src/motion/grip_target.rs`, `src/motion/two_hand_grip.rs`, `src/motion/model_ik.rs`, `src/motion/gun_aim.rs`,
 `src/pacing/cadence.rs`, `src/pacing/prediction.rs`, `src/comfort/recenter.rs`, `src/fovea/upscale_box.rs`.
 The arm solve in `model_ik.rs` and `two_hand_grip.rs` came to larp-vr from kestrel-next (GPL-3.0-or-later).
+`src/frame.rs`'s controller metadata and input-path table were checked against larp-vr's
+`crates/larp-gpu/src/vr/pad.rs` at commit `69cf12b` (GPL-3.0); no code is taken from it.
+
+Adapted or ported from cyberpunk-vr-port (<https://github.com/dariulone/cyberpunk-vr-port>, commit
+`d0b863bac`, MIT License, Copyright (c) 2026 dariulone); each file names its source path and lines in its
+header (`vr-mod/NOTICE.md` there is the upstream notice):
+`src/comfort/body_yaw.rs`, `src/comfort/physical_crouch.rs` (idea and constants only),
+`src/haptics.rs`, `src/interact/ads.rs`, `src/interact/handedness.rs`, `src/ui/overlay.rs` (one helper
+reused), `src/stereo/aer.rs` (history design only), `src/motion/aim.rs` (filter only), `src/motion/blade.rs`,
+`src/motion/cmath.rs`, `src/motion/filter.rs`, `src/motion/fingers.rs`, `src/motion/holster.rs`,
+`src/motion/ik.rs`, `src/motion/ladder.rs`, `src/motion/ladder_hands.rs`, `src/motion/pointer.rs`,
+`src/motion/qmath.rs`, `src/motion/recoil.rs`, `src/motion/swipe.rs`, `src/motion/throw_velocity.rs`,
+`src/motion/trigger.rs`, `src/motion/vec64.rs`, `src/motion/wheel.rs`, `src/motion/wheel_range.rs`,
+`src/motion/xr.rs`, `src/motion/aim_dwell.rs`, `src/fovea/hidden.rs`.
+
+Design ideas and tuning numbers only (no code, no licence to reuse code under, so none is taken):
+GTAVXR — `src/comfort/physical_crouch.rs`, `src/interact/ads.rs`, `src/interact/arbiter.rs`,
+`src/interact/handoff.rs`, `src/interact/pull.rs`, `src/interact/reload.rs`, `src/motion/aim.rs`,
+`src/motion/holster.rs`, `src/motion/pointer.rs`, `src/haptics.rs`, `src/ui/wrist.rs`.
