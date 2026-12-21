@@ -54,6 +54,7 @@ pengvin_core::section! {
         pub profiling: Profiling,
         pub experiments: Experiments,
         pub dev: Dev,
+        pub vr: Vr,
     }
     profiles profile
 }
@@ -1117,6 +1118,17 @@ pengvin_core::bounded!(
 );
 
 pengvin_core::section! {
+    pub struct Vr / VrLayer for diagnostics {
+        #[title = "Two pictures per simulation tick"]
+        #[help = "VI-XR kill tests, flat: freeze draws every other title frame on a frozen clock (K1); phases calls the render-phase driver twice (K2). Off: as upstream."]
+        pub two_pass: pengvin_loader::stereo::TwoPass = pengvin_loader::stereo::TwoPass::Off,
+        #[title = "Clock control for two_pass freeze"]
+        #[help = "Off logs the title clock's ratio to wall time; adaptive scales the live tick's clock towards 1 (egali's controller)."]
+        pub two_pass_clock: pengvin_loader::stereo::TwoPassClock = pengvin_loader::stereo::TwoPassClock::Off,
+    }
+}
+
+pengvin_core::section! {
     pub struct Dev / DevLayer for diagnostics {
         #[help = "Logs GPU calls that may be stalled. Disable markers to run a benchmark."]
         pub marks: bool = false,
@@ -1986,6 +1998,8 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         }),
         geometry_probe: script.geometry_probe.clone(),
         geometry_probe_verify_candidates: script.geometry_probe_verify_candidates,
+        two_pass: s.vr.two_pass,
+        two_pass_clock: s.vr.two_pass_clock,
     };
     (loader, fly)
 }
@@ -2742,6 +2756,35 @@ mod tests {
         let display = resolve(Some(&file), None, &[]).expect("resolves").settings.display;
         assert_eq!(display.output, Some(Output::Size(2560, 1440)));
         assert_eq!(display.upscaler, Upscaler::Title);
+    }
+
+    #[test]
+    fn vr_two_pass_defaults_off_and_parses_via_set_flag() {
+        use pengvin_loader::stereo::{TwoPass, TwoPassClock};
+        let defaults = Settings::default();
+        assert_eq!(defaults.vr.two_pass, TwoPass::Off);
+        assert_eq!(defaults.vr.two_pass_clock, TwoPassClock::Off);
+        assert_eq!(loader_settings(&defaults).0.two_pass, TwoPass::Off);
+
+        for (text, want) in [("vr.two_pass=freeze", TwoPass::Freeze), ("vr.two_pass=phases", TwoPass::Phases), ("vr.two_pass=off", TwoPass::Off)] {
+            let flag = Flag::set(text).expect("vr.two_pass flag parses");
+            let mut settings = Settings::default();
+            let mut origins = Origins::default();
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut origins);
+            assert_eq!(settings.vr.two_pass, want, "{text}");
+            let child: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(loader_settings(&child).0.two_pass, want, "{text}");
+        }
+        let flag = Flag::set("vr.two_pass_clock=adaptive").expect("vr.two_pass_clock flag parses");
+        let mut settings = Settings::default();
+        settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+        assert_eq!(loader_settings(&settings).0.two_pass_clock, TwoPassClock::Adaptive);
+        assert!(Flag::set("vr.two_pass=sideways").is_err() || {
+            let flag = Flag::set("vr.two_pass=sideways").unwrap();
+            let mut settings = Settings::default();
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+            settings.vr.two_pass == TwoPass::Off
+        });
     }
 
     #[test]

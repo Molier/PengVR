@@ -24,6 +24,9 @@ pub struct Settings {
     pub benchmark_session: Option<Place>,
     pub geometry_probe: Option<Place>,
     pub geometry_probe_verify_candidates: bool,
+    /// `[vr] two_pass` and `[vr] two_pass_clock` (VI-XR kill tests K1 and K2).
+    pub two_pass: crate::stereo::TwoPass,
+    pub two_pass_clock: crate::stereo::TwoPassClock,
 }
 
 /// Host session identity and completed export states.
