@@ -26,6 +26,24 @@ struct Args {
     /// no Vulkan device, no frame loop.
     #[arg(long)]
     list_only: bool,
+    /// Vulkan apiVersion to declare in VkApplicationInfo, e.g. "1.1" or "1.4".
+    /// Lets CRASH-X1-B's T1 discriminate the apiVersion hypothesis without
+    /// touching pengvin-vk.
+    #[arg(long, default_value = "1.1")]
+    vk_api: String,
+}
+
+/// Parses "major.minor" into a Vulkan `apiVersion` u32 via `vk::make_api_version`.
+fn parse_vk_api(s: &str) -> u32 {
+    let (maj, min) = s
+        .split_once('.')
+        .unwrap_or_else(|| {
+            eprintln!("hello_xr: FAILED: --vk-api must be MAJOR.MINOR, got {s:?}");
+            std::process::exit(1)
+        });
+    let maj: u32 = maj.parse().expect("--vk-api major");
+    let min: u32 = min.parse().expect("--vk-api minor");
+    vk::make_api_version(0, maj, min, 0)
 }
 
 /// Prints the failing call and `XrResult`/message, then exits non-zero, exactly
@@ -93,9 +111,17 @@ fn main() {
         reqs.min_api_version_supported, reqs.max_api_version_supported
     );
 
+    let declared_api = parse_vk_api(&args.vk_api);
+    println!(
+        "vulkan: declaring apiVersion {}.{}.{} (--vk-api {})",
+        vk::api_version_major(declared_api),
+        vk::api_version_minor(declared_api),
+        vk::api_version_patch(declared_api),
+        args.vk_api
+    );
     let app_info = vk::ApplicationInfo::default()
         .application_name(c"pengvin-xr hello_xr")
-        .api_version(vk::make_api_version(0, 1, 1, 0));
+        .api_version(declared_api);
     let vk_instance_ci = vk::InstanceCreateInfo::default().application_info(&app_info);
     let get_instance_proc_addr = vk_entry.static_fn().get_instance_proc_addr;
     let vk_instance_handle = unsafe {
