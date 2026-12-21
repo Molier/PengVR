@@ -2,14 +2,15 @@
 //! `work/pengvin-base/DESIGN.md` section 4).
 //!
 //! This crate only talks to the OpenXR runtime loader (feature `loaded` on the
-//! `openxr` crate: no static link to a particular runtime). It does not depend on
-//! any other PengVIn crate so it can be driven stand-alone from
+//! `openxr` crate: no static link to a particular runtime). It depends on no
+//! PengVIn crate but the pure maths of `vixr-core`, so it can be driven stand-alone from
 //! `examples/hello_xr.rs` and from PengVIn's own Vulkan context code
 //! (`vk/context.rs`, work item X2) which supplies its own `VkInstanceCreateInfo` /
 //! `VkDeviceCreateInfo` to [`vulkan::create_instance`] / [`vulkan::create_device`].
 //!
 //! Module map:
 //! - [`host`]: optional Vulkan binding and flat fallback.
+//! - [`head`]: the head pose a title frame is drawn with, up to its submission.
 //! - [`present`]: host frame lifecycle and eye targets.
 //! - [`error`]: the crate's error type.
 //! - [`instance`]: runtime discovery, extension enumeration, `xrCreateInstance`, system.
@@ -23,6 +24,7 @@
 
 pub mod error;
 pub mod frame;
+pub mod head;
 pub mod host;
 pub mod present;
 pub mod instance;

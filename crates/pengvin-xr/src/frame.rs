@@ -66,3 +66,28 @@ pub fn end_projection<G: openxr::Graphics>(
         .end(frame_state.predicted_display_time, blend_mode, &[&layer])
         .map_err(|r| XrError::from_call("xrEndFrame", r))
 }
+
+/// `xrEndFrame` with one opaque rectangle, the same for both eyes: `size` metres at `pose` in `space`.
+pub fn end_quad<G: openxr::Graphics>(
+    frame_stream: &mut openxr::FrameStream<G>,
+    frame_state: &openxr::FrameState,
+    blend_mode: openxr::EnvironmentBlendMode,
+    space: &openxr::Space,
+    swapchain: &openxr::Swapchain<G>,
+    extent: openxr::Extent2Di,
+    pose: openxr::Posef,
+    size: openxr::Extent2Df,
+) -> Result<(), XrError> {
+    let image = openxr::SwapchainSubImage::new().swapchain(swapchain).image_array_index(0).image_rect(
+        openxr::Rect2Di { offset: openxr::Offset2Di { x: 0, y: 0 }, extent },
+    );
+    let layer = openxr::CompositionLayerQuad::new()
+        .space(space)
+        .eye_visibility(openxr::EyeVisibility::BOTH)
+        .sub_image(image)
+        .pose(pose)
+        .size(size);
+    frame_stream
+        .end(frame_state.predicted_display_time, blend_mode, &[&layer])
+        .map_err(|r| XrError::from_call("xrEndFrame", r))
+}

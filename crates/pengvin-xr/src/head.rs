@@ -1,0 +1,309 @@
+// Tagging a frame through the low bits of its camera's near plane is the method of egaliTechnology/larp-vr,
+// crates/larp-gpu/src/vr/mod.rs (`stamp_cam_render_pose_q`, `lookup_stamped_pose`) at 9ead949 (GPL-3.0). Code is ours.
+//! The head pose a title frame is drawn with, from the camera hook to `xrEndFrame`.
+//!
+//! ```text
+//! present worker   xrWaitFrame -> Tracker::clock (when that frame will be shown)
+//! title's thread   sample(): xrLocateSpace(VIEW in LOCAL) at the time this frame should be shown
+//!                  stamp(): the pose goes in a ring, its slot number in the near plane's low bits
+//! upscaler record  rendered(near, far): the slot back from the planes the title gives its upscaler
+//! present worker   the eyes are turned from that pose to the newest one and submitted in LOCAL
+//! ```
+//!
+//! One runtime session a process, so the state is static. [`crate::present::Display`] puts it up and takes it down.
+
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use openxr as xr;
+use vixr_core::comfort::recenter::Center;
+use vixr_core::stereo::camera::recentred;
+
+use crate::{G, XrError, session};
+
+/// Without an `xrWaitFrame` for this long the headset is not showing us: the title keeps its own camera.
+const CLOCK_STALE: Duration = Duration::from_millis(500);
+const LEAD_NS: std::ops::RangeInclusive<i64> = 0..=150_000_000;
+const SLOTS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    /// `x, y, z, w`.
+    pub orientation: [f32; 4],
+    pub position: [f32; 3],
+}
+
+impl From<xr::Posef> for Pose {
+    fn from(p: xr::Posef) -> Self {
+        let (q, v) = (p.orientation, p.position);
+        Self { orientation: [q.x, q.y, q.z, q.w], position: [v.x, v.y, v.z] }
+    }
+}
+
+/// What one title frame was drawn with.
+#[derive(Clone, Copy, Debug)]
+pub struct Rendered {
+    /// The head in LOCAL space, as located.
+    pub head: Pose,
+    /// The head's place moved the camera, not only its direction.
+    pub moved: bool,
+    /// Which LOCAL space it is in: the runtime can move the space's origin.
+    pub epoch: u32,
+    /// The display time it was predicted for.
+    pub target_ns: i64,
+    pub sampled: Instant,
+}
+
+/// A head pose for the frame the title is about to draw.
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub rendered: Rendered,
+    /// The same head from the recentred, level origin: what goes on the camera.
+    pub recentred: Pose,
+}
+
+/// How long after sampling a frame is shown, learned from the frames shown.
+#[derive(Clone, Copy, Debug)]
+struct Lead(i64);
+
+impl Lead {
+    fn shown(&mut self, late_ns: i64) {
+        self.0 = (self.0 + late_ns / 8).clamp(*LEAD_NS.start(), *LEAD_NS.end());
+    }
+}
+
+struct Tracker {
+    view: xr::Space,
+    local: xr::Space,
+    /// The last `xrWaitFrame`'s return and the display time it gave.
+    clock: Option<(Instant, i64)>,
+    lead: Lead,
+    center: Center,
+    origin: [f32; 3],
+    recentre: bool,
+    epoch: u32,
+    last: Option<Pose>,
+}
+
+static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
+static SCREEN: Mutex<Screen> = Mutex::new(Screen { eyes: None, source: None });
+static RING: Mutex<Ring> = Mutex::new(Ring::new());
+
+fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the title's picture must cover, and its size.
+#[derive(Clone, Copy, Debug)]
+struct Screen {
+    eyes: Option<[[f32; 4]; 2]>,
+    source: Option<[u32; 2]>,
+}
+
+pub(crate) fn start(session: &xr::Session<G>) -> Result<(), XrError> {
+    let space = |ty| session::create_reference_space(session, ty);
+    let tracker = Tracker {
+        view: space(xr::ReferenceSpaceType::VIEW)?,
+        local: space(xr::ReferenceSpaceType::LOCAL)?,
+        clock: None,
+        lead: Lead(50_000_000),
+        center: Center::default(),
+        origin: [0.0; 3],
+        recentre: false,
+        epoch: 0,
+        last: None,
+    };
+    *lock(&TRACKER) = Some(tracker);
+    Ok(())
+}
+
+/// The spaces hold the session: this runs before the host destroys its Vulkan device.
+pub(crate) fn stop() {
+    drop(lock(&TRACKER).take());
+    lock(&SCREEN).eyes = None;
+}
+
+pub(crate) fn waited(display_ns: i64) {
+    if let Some(t) = lock(&TRACKER).as_mut() {
+        t.clock = Some((Instant::now(), display_ns));
+    }
+}
+
+/// The runtime moves LOCAL's origin: the next sample takes a new centre, and frames drawn before it no longer fit.
+pub(crate) fn space_changed() {
+    if let Some(t) = lock(&TRACKER).as_mut() {
+        t.recentre = true;
+        t.epoch = t.epoch.wrapping_add(1);
+        t.last = None;
+    }
+}
+
+/// `rendered` is shown at `display_ns`. False when it belongs to a LOCAL space that is gone.
+pub(crate) fn shown(rendered: &Rendered, display_ns: i64) -> bool {
+    lock(&TRACKER).as_mut().is_some_and(|t| {
+        t.lead.shown(display_ns - rendered.target_ns);
+        t.epoch == rendered.epoch
+    })
+}
+
+pub(crate) fn lead_ms() -> f64 {
+    lock(&TRACKER).as_ref().map_or(0.0, |t| t.lead.0 as f64 / 1e6)
+}
+
+pub(crate) fn set_eyes(eyes: [[f32; 4]; 2]) {
+    lock(&SCREEN).eyes = Some(eyes);
+}
+
+/// The size of the title's picture, from the present that shows it.
+pub fn set_source(size: [u32; 2]) {
+    lock(&SCREEN).source = Some(size);
+}
+
+/// Both eyes' tangents (left, right, up, down; signed) and the title picture's aspect, once the headset gave them.
+pub fn screen() -> Option<([[f32; 4]; 2], f32)> {
+    let screen = *lock(&SCREEN);
+    let [w, h] = screen.source.filter(|s| !s.contains(&0)).unwrap_or([16, 9]);
+    Some((screen.eyes?, w as f32 / h as f32))
+}
+
+/// The head for the frame the title draws now, at the time that frame should be shown. `moves`: its place is used
+/// too. `None` while the headset does not show us or has given no pose yet; a short loss of tracking holds the last.
+pub fn sample(moves: bool) -> Option<Sample> {
+    let mut tracker = lock(&TRACKER);
+    let t = tracker.as_mut()?;
+    let now = Instant::now();
+    let (at, display_ns) = t.clock?;
+    let since = now.duration_since(at);
+    if since > CLOCK_STALE {
+        return None;
+    }
+    let target_ns = display_ns + since.as_nanos() as i64 + t.lead.0;
+    let found = t.view.locate(&t.local, xr::Time::from_nanos(target_ns)).ok();
+    let valid = found.filter(|l| {
+        l.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID)
+    });
+    if let Some(location) = valid {
+        let head = Pose::from(location.pose);
+        t.last = Some(head);
+        if t.center.update(std::mem::take(&mut t.recentre), Some(head.orientation), Some(head.position), true) {
+            t.origin = head.position;
+            tracing::info!(heading = ?t.center.heading, origin = ?t.origin, "vr.head: recentred");
+        }
+    }
+    let (head, heading) = (t.last?, t.center.heading?);
+    let (orientation, position) = recentred(heading, t.origin, head.orientation, head.position);
+    Some(Sample {
+        rendered: Rendered { head, moved: moves, epoch: t.epoch, target_ns, sampled: now },
+        recentred: Pose { orientation, position },
+    })
+}
+
+/// The last frames' poses, by the near plane each camera was given.
+struct Ring {
+    slots: [Option<(u32, Rendered)>; SLOTS],
+    next: usize,
+}
+
+impl Ring {
+    const fn new() -> Self {
+        Self { slots: [None; SLOTS], next: 0 }
+    }
+
+    fn stamp(&mut self, near: f32, rendered: Rendered) -> f32 {
+        let slot = self.next;
+        self.next = (slot + 1) % SLOTS;
+        // Seven of the 23 mantissa bits: at most 1.6 parts in 100000 of the distance.
+        let bits = near.to_bits() & !(SLOTS as u32 - 1) | slot as u32;
+        self.slots[slot] = Some((bits, rendered));
+        f32::from_bits(bits)
+    }
+
+    fn find(&self, planes: [f32; 2]) -> Option<(Rendered, bool)> {
+        for plane in planes.map(f32::to_bits) {
+            if let Some((bits, rendered)) = self.slots[plane as usize % SLOTS]
+                && bits == plane
+            {
+                return Some((rendered, true));
+            }
+        }
+        self.slots[(self.next + SLOTS - 1) % SLOTS].map(|(_, newest)| (newest, false))
+    }
+}
+
+/// Keeps `rendered` for the frame whose camera gets the returned near plane.
+pub fn stamp(near: f32, rendered: Rendered) -> f32 {
+    lock(&RING).stamp(near, rendered)
+}
+
+/// What the frame with these camera planes (in either order) was drawn with, and whether its tag said so. When the
+/// tag did not come through, the newest pose stands in while the camera is still being written.
+pub fn rendered(near: f32, far: f32) -> Option<(Rendered, bool)> {
+    let found = lock(&RING).find([near, far]);
+    found.filter(|(r, _)| r.sampled.elapsed() < CLOCK_STALE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drawn(target_ns: i64) -> Rendered {
+        let head = Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] };
+        Rendered { head, moved: true, epoch: 0, target_ns, sampled: Instant::now() }
+    }
+
+    #[test]
+    fn a_tagged_near_plane_finds_its_own_frame() {
+        let mut ring = Ring::new();
+        assert!(ring.find([0.15, 10000.0]).is_none());
+        let tagged: Vec<f32> = (0..200).map(|n| ring.stamp(if n % 2 == 0 { 0.15 } else { 0.05 }, drawn(n))).collect();
+        for (n, &near) in tagged.iter().enumerate().skip(200 - SLOTS) {
+            assert!((near - if n % 2 == 0 { 0.15 } else { 0.05 }).abs() < 1e-5);
+            // The title gives inverted depth's planes the other way round.
+            for planes in [[near, 10000.0], [10000.0, near]] {
+                let (found, exact) = ring.find(planes).unwrap();
+                assert!(exact);
+                assert_eq!(found.target_ns, n as i64);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_plane_falls_back_to_the_newest_frame() {
+        let mut ring = Ring::new();
+        for n in 0..5 {
+            ring.stamp(0.15, drawn(n));
+        }
+        let (found, exact) = ring.find([0.3, 10000.0]).unwrap();
+        assert!(!exact);
+        assert_eq!(found.target_ns, 4);
+        // A reused slot does not answer for the frame it held before.
+        let old = ring.stamp(0.15, drawn(5));
+        for n in 6..6 + SLOTS as i64 {
+            ring.stamp(0.05, drawn(n));
+        }
+        assert!(!ring.find([old, 10000.0]).unwrap().1);
+    }
+
+    #[test]
+    fn the_lead_settles_on_the_real_delay_and_stays_bounded() {
+        let mut lead = Lead(50_000_000);
+        for _ in 0..100 {
+            lead.shown(35_000_000 - lead.0);
+        }
+        assert!((lead.0 - 35_000_000).abs() < 100_000, "{}", lead.0);
+        for _ in 0..100 {
+            lead.shown(1_000_000_000);
+        }
+        assert_eq!(lead.0, 150_000_000);
+        for _ in 0..100 {
+            lead.shown(-1_000_000_000);
+        }
+        assert_eq!(lead.0, 0);
+    }
+
+    #[test]
+    fn without_a_session_there_is_no_head() {
+        assert!(sample(true).is_none());
+        assert!(screen().is_none());
+    }
+}

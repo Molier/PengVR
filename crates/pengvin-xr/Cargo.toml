@@ -12,6 +12,7 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "std"]
 openxr = { version = "=0.23.0", default-features = false, features = ["loaded"] }
 thiserror.workspace = true
 tracing.workspace = true
+vixr-core = { path = "../vixr-core" }
 
 [dev-dependencies]
 clap.workspace = true

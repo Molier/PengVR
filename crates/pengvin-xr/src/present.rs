@@ -1,14 +1,25 @@
-//! One head-locked projection per host present. The host submits to the bound queue
-//! before returning the images and serializes runtime queue use with its own submissions.
+//! One projection per host present: in LOCAL when the frame's own head pose is known
+//! ([`crate::head`]), head-locked otherwise, or a flat quad when there is no 3D frame. The
+//! host submits to the bound queue before returning the images and serializes runtime
+//! queue use with its own submissions.
 
 use std::time::Instant;
 
 use ash::vk;
 use openxr as xr;
+use vixr_core::stereo::orient::{angle_deg, dst_to_src};
 
+use crate::head::{self, Pose, Rendered};
 use crate::{G, SessionStateMachine, XrError, frame, host::Binding, session, swapchain, views};
 
-const MAX_SIDE: u32 = 2048;
+/// The longest side of any image drawn into.
+pub const MAX_SIDE: u32 = 2048;
+/// The flat picture: metres ahead, and wide (62 degrees).
+const QUAD_AWAY: f32 = 2.0;
+const QUAD_WIDE: f32 = 2.4;
+/// Presents without a 3D frame that still show the last one, so that a lone miss is no flash of the quad.
+const HELD_PRESENTS: u32 = 6;
+const AHEAD: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 fn size(width: u32, height: u32) -> [u32; 2] {
     let divisor = width.max(height).max(MAX_SIDE);
@@ -27,12 +38,8 @@ impl Eye {
     fn new(
         session: &xr::Session<G>,
         format: u32,
-        config: xr::ViewConfigurationView,
+        [width, height]: [u32; 2],
     ) -> Result<Self, XrError> {
-        let [width, height] = size(
-            config.recommended_image_rect_width,
-            config.recommended_image_rect_height,
-        );
         let chain = swapchain::create_single_eye(
             session,
             format,
@@ -62,7 +69,8 @@ impl Eye {
         })
     }
 
-    fn acquire(&mut self, view: &xr::View) -> Result<Target, XrError> {
+    /// `tangents` and `turn` as in [`Target`].
+    fn acquire(&mut self, tangents: [f32; 4], turn: [f32; 4]) -> Result<Target, XrError> {
         let index = self
             .chain
             .acquire_image()
@@ -71,17 +79,11 @@ impl Eye {
             .wait_image(xr::Duration::INFINITE)
             .map_err(|r| XrError::from_call("xrWaitSwapchainImage", r))?;
         self.waited = true;
-        let fov = view.fov;
         Ok(Target {
             image: self.images[index as usize],
             size: [self.extent.width as u32, self.extent.height as u32],
-            tangents: [
-                fov.angle_left,
-                fov.angle_right,
-                fov.angle_up,
-                fov.angle_down,
-            ]
-            .map(f32::tan),
+            tangents,
+            turn,
         })
     }
 
@@ -101,6 +103,36 @@ pub struct Target {
     pub size: [u32; 2],
     /// Signed tangents in left, right, up, down order.
     pub tangents: [f32; 4],
+    /// Rotates a ray of this eye into the camera the title's picture was drawn with.
+    pub turn: [f32; 4],
+}
+
+fn tangents(fov: xr::Fovf) -> [f32; 4] {
+    [fov.angle_left, fov.angle_right, fov.angle_up, fov.angle_down].map(f32::tan)
+}
+
+/// What the title's present has for the headset.
+#[derive(Clone, Copy, Debug)]
+pub enum Content {
+    /// The session is kept alive without a layer.
+    Nothing,
+    /// A 3D picture with its depth, drawn with this vertical field of view (radians) and, when the camera hook
+    /// wrote its camera, head pose; the flag says that the frame's own tag named it.
+    Scene { fov_y: f32, head: Option<(Rendered, bool)> },
+    /// A picture of this size without depth: a menu or a loading screen. An empty size shows nothing for it.
+    Flat([u32; 2]),
+}
+
+/// What to draw for a frame, into images that are ours until [`Display::finish`].
+#[derive(Clone, Copy, Debug)]
+pub enum Work {
+    Eyes([Target; 2]),
+    Quad(Target),
+}
+
+enum Layer {
+    Views { views: Vec<xr::View>, local: bool },
+    Quad { height: f32 },
 }
 
 #[derive(Default)]
@@ -112,13 +144,35 @@ struct Counts {
     missing: u32,
     invalid: u32,
     pairs: u32,
+    quads: u32,
+    held: u32,
     period_ns: i64,
+    heads: Heads,
+}
+
+/// The frames shown with a head pose, summed for the log.
+#[derive(Default)]
+struct Heads {
+    tagged: u32,
+    guessed: u32,
+    without: u32,
+    old_space: u32,
+    age_ms: f64,
+    late_ms: f64,
+    turn_deg: f64,
+    turn_max_deg: f32,
+    fov_y: f32,
 }
 
 pub struct Display {
     eyes: Option<[Eye; 2]>,
+    quad: Option<Eye>,
+    /// The last projection sent, whose images the runtime still has.
+    last: Option<(Vec<xr::View>, bool)>,
+    misses: u32,
     configs: [xr::ViewConfigurationView; 2],
     space: xr::Space,
+    local: xr::Space,
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<G>,
     session: xr::Session<G>,
@@ -131,8 +185,8 @@ pub struct Display {
 }
 
 pub struct Pair {
-    pub targets: [Target; 2],
-    views: Vec<xr::View>,
+    pub work: Work,
+    layer: Layer,
     state: xr::FrameState,
 }
 
@@ -168,11 +222,17 @@ impl Binding {
             },
         )?;
         let space = session::create_reference_space(&session, xr::ReferenceSpaceType::VIEW)?;
+        let local = session::create_reference_space(&session, xr::ReferenceSpaceType::LOCAL)?;
+        head::start(&session)?;
         tracing::info!(?queue, "vr.openxr: session created on host Vulkan device");
         Ok(Display {
             eyes: None,
+            quad: None,
+            last: None,
+            misses: 0,
             configs,
             space,
+            local,
             waiter,
             stream,
             session,
@@ -195,6 +255,7 @@ impl Display {
     pub fn disable(&mut self, error: impl std::fmt::Display) {
         if !self.disabled {
             crate::host::fallback(error);
+            head::stop();
             self.disabled = true;
         }
     }
@@ -229,6 +290,12 @@ impl Display {
                         session::Action::None => {}
                     }
                 }
+                xr::Event::ReferenceSpaceChangePending(e)
+                    if e.reference_space_type() == xr::ReferenceSpaceType::LOCAL =>
+                {
+                    head::space_changed();
+                    self.last = None;
+                }
                 xr::Event::InstanceLossPending(_) => {
                     return Err(XrError::Unsupported("instance loss pending"));
                 }
@@ -238,43 +305,97 @@ impl Display {
         Ok(())
     }
 
+    /// Both eyes at `state`'s display time, or `None` without valid poses.
+    fn locate(&self, state: &xr::FrameState, space: &xr::Space) -> Result<Option<[xr::View; 2]>, XrError> {
+        let (flags, views) = views::locate(&self.session, state.predicted_display_time, space)?;
+        let valid = flags.contains(
+            xr::ViewStateFlags::ORIENTATION_VALID | xr::ViewStateFlags::POSITION_VALID,
+        );
+        Ok(views.try_into().ok().filter(|_| valid))
+    }
+
+    fn swapchain_format(&self) -> Result<u32, XrError> {
+        let formats = swapchain::formats(&self.session)?;
+        [vk::Format::R8G8B8A8_SRGB, vk::Format::B8G8R8A8_SRGB]
+            .map(|f| f.as_raw() as u32)
+            .into_iter()
+            .find(|f| formats.contains(f))
+            .ok_or(XrError::Unsupported("no RGBA/BGRA sRGB swapchain"))
+    }
+
     fn acquire(
         &mut self,
         state: &xr::FrameState,
-    ) -> Result<Option<([Target; 2], Vec<xr::View>)>, XrError> {
-        let (flags, views) =
-            views::locate(&self.session, state.predicted_display_time, &self.space)?;
-        if views.len() != 2
-            || !flags.contains(
-                xr::ViewStateFlags::ORIENTATION_VALID | xr::ViewStateFlags::POSITION_VALID,
-            )
-        {
-            self.counts.invalid += 1;
-            return Ok(None);
-        }
+        fixed: [xr::View; 2],
+        fov_y: f32,
+        drawn: Option<(Rendered, bool)>,
+    ) -> Result<(Work, Layer), XrError> {
         if self.eyes.is_none() {
-            let formats = swapchain::formats(&self.session)?;
-            let format = [vk::Format::R8G8B8A8_SRGB, vk::Format::B8G8R8A8_SRGB]
-                .map(|f| f.as_raw() as u32)
-                .into_iter()
-                .find(|f| formats.contains(f))
-                .ok_or(XrError::Unsupported("no RGBA/BGRA sRGB swapchain"))?;
-            let [left, right] = self.configs;
+            let format = self.swapchain_format()?;
+            let [left, right] = self.configs.map(|c| {
+                size(c.recommended_image_rect_width, c.recommended_image_rect_height)
+            });
             self.eyes = Some([
                 Eye::new(&self.session, format, left)?,
                 Eye::new(&self.session, format, right)?,
             ]);
         }
+        let heads = &mut self.counts.heads;
+        heads.fov_y = fov_y;
+        let display_ns = state.predicted_display_time.as_nanos();
+        let drawn = drawn.filter(|(rendered, _)| {
+            let fits = head::shown(rendered, display_ns);
+            heads.old_space += u32::from(!fits);
+            fits
+        });
+        let world = match drawn {
+            Some(_) => self.locate(state, &self.local)?,
+            None => None,
+        };
+        let heads = &mut self.counts.heads;
+        let (views, from, local) = match (drawn, world) {
+            (Some((rendered, exact)), Some(world)) => {
+                *(if exact { &mut heads.tagged } else { &mut heads.guessed }) += 1;
+                heads.age_ms += rendered.sampled.elapsed().as_secs_f64() * 1e3;
+                heads.late_ms += (display_ns - rendered.target_ns) as f64 / 1e6;
+                let now = Pose::from(world[0].pose).orientation;
+                let turned = angle_deg(dst_to_src(rendered.head.orientation, now));
+                heads.turn_deg += f64::from(turned);
+                heads.turn_max_deg = heads.turn_max_deg.max(turned);
+                (submitted(world, &rendered), rendered.head.orientation, true)
+            }
+            _ => {
+                heads.without += 1;
+                (fixed, AHEAD, false)
+            }
+        };
+        let turns = views.map(|v| dst_to_src(from, Pose::from(v.pose).orientation));
         let [left, right] = self.eyes.as_mut().unwrap();
-        Ok(Some((
-            [left.acquire(&views[0])?, right.acquire(&views[1])?],
-            views,
-        )))
+        Ok((
+            Work::Eyes([
+                left.acquire(tangents(views[0].fov), turns[0])?,
+                right.acquire(tangents(views[1].fov), turns[1])?,
+            ]),
+            Layer::Views { views: views.to_vec(), local },
+        ))
+    }
+
+    fn acquire_quad(&mut self, source: [u32; 2]) -> Result<(Work, Layer), XrError> {
+        if self.quad.is_none() {
+            let format = self.swapchain_format()?;
+            self.quad = Some(Eye::new(&self.session, format, size(source[0], source[1]))?);
+        }
+        let quad = self.quad.as_mut().unwrap();
+        let height = QUAD_WIDE * source[1] as f32 / source[0].max(1) as f32;
+        Ok((Work::Quad(quad.acquire([0.0; 4], AHEAD)?), Layer::Quad { height }))
     }
 
     fn release(&mut self) -> Result<(), XrError> {
         if let Some([left, right]) = &mut self.eyes {
             left.release().and(right.release())?;
+        }
+        if let Some(quad) = &mut self.quad {
+            quad.release()?;
         }
         Ok(())
     }
@@ -283,8 +404,7 @@ impl Display {
     /// pair must be finished once, even when recording or submission fails.
     pub fn start<L>(
         &mut self,
-        stereo: bool,
-        ready: bool,
+        content: Content,
         lock: impl Fn() -> L,
     ) -> Result<Option<Pair>, XrError> {
         if self.disabled {
@@ -317,32 +437,72 @@ impl Display {
             let _queue = lock();
             frame::begin(&mut self.stream)?;
         }
-        if state.should_render && stereo {
-            if ready {
-                match self.acquire(&state) {
-                    Ok(Some((targets, views))) => {
-                        return Ok(Some(Pair {
-                            targets,
-                            views,
-                            state,
-                        }));
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        let _queue = lock();
-                        let _ = self.release();
-                        let _ = frame::end_empty(&mut self.stream, &state, self.blend);
-                        return Err(error);
-                    }
+        head::waited(state.predicted_display_time.as_nanos());
+        if state.should_render {
+            match self.prepare(&state, content) {
+                Ok(Some((work, layer))) => return Ok(Some(Pair { work, layer, state })),
+                Ok(None) => {}
+                Err(error) => {
+                    let _queue = lock();
+                    let _ = self.release();
+                    let _ = frame::end_empty(&mut self.stream, &state, self.blend);
+                    return Err(error);
                 }
-            } else {
-                self.counts.missing += 1;
             }
         }
         let _queue = lock();
+        // Only a frame that brought nothing may show the last picture again.
+        let held = matches!(content, Content::Flat([width, _]) if width > 0) && self.misses <= HELD_PRESENTS && state.should_render;
+        if let Some((views, local)) = self.last.take_if(|_| held) {
+            self.counts.held += 1;
+            return self.project(&state, views, local).map(|()| None);
+        }
         frame::end_empty(&mut self.stream, &state, self.blend)?;
         self.counts.empty += 1;
         Ok(None)
+    }
+
+    /// The images to draw into for `content`; `None` for a frame without a new picture.
+    fn prepare(&mut self, state: &xr::FrameState, content: Content) -> Result<Option<(Work, Layer)>, XrError> {
+        let source = match content {
+            Content::Nothing => return Ok(None),
+            Content::Scene { .. } => None,
+            Content::Flat(source) => Some(source),
+        };
+        let Some(fixed) = self.locate(state, &self.space)? else {
+            self.counts.invalid += 1;
+            return Ok(None);
+        };
+        head::set_eyes(fixed.map(|v| tangents(v.fov)));
+        if let Content::Scene { fov_y, head } = content {
+            self.misses = 0;
+            return self.acquire(state, fixed, fov_y, head).map(Some);
+        }
+        self.counts.missing += 1;
+        self.misses = self.misses.saturating_add(1);
+        match source {
+            Some(size) if size[0] > 0 && (self.last.is_none() || self.misses > HELD_PRESENTS) => {
+                self.last = None;
+                self.acquire_quad(size).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Ends the frame with the eyes' images as last released.
+    fn project(&mut self, state: &xr::FrameState, views: Vec<xr::View>, local: bool) -> Result<(), XrError> {
+        let [left, right] = self.eyes.as_ref().unwrap();
+        frame::end_projection(
+            &mut self.stream,
+            state,
+            self.blend,
+            if local { &self.local } else { &self.space },
+            &views,
+            &[&left.chain, &right.chain],
+            &[left.extent, right.extent],
+        )?;
+        self.last = Some((views, local));
+        Ok(())
     }
 
     /// Called under the host graphics queue lock after submission, before window present.
@@ -353,17 +513,28 @@ impl Display {
             self.counts.empty += 1;
             return release;
         }
-        let [left, right] = self.eyes.as_ref().unwrap();
-        frame::end_projection(
-            &mut self.stream,
-            &pair.state,
-            self.blend,
-            &self.space,
-            &pair.views,
-            &[&left.chain, &right.chain],
-            &[left.extent, right.extent],
-        )?;
-        self.counts.pairs += 1;
+        match pair.layer {
+            Layer::Views { views, local } => {
+                self.project(&pair.state, views, local)?;
+                self.counts.pairs += 1;
+            }
+            Layer::Quad { height } => {
+                let quad = self.quad.as_ref().unwrap();
+                let mut pose = xr::Posef::IDENTITY;
+                pose.position.z = -QUAD_AWAY;
+                frame::end_quad(
+                    &mut self.stream,
+                    &pair.state,
+                    self.blend,
+                    &self.space,
+                    &quad.chain,
+                    quad.extent,
+                    pose,
+                    xr::Extent2Df { width: QUAD_WIDE, height },
+                )?;
+                self.counts.quads += 1;
+            }
+        }
         Ok(())
     }
 
@@ -376,10 +547,43 @@ impl Display {
         tracing::info!(state = ?self.machine.state(), presents = c.presents, waits = c.waits,
             wait_ms = c.wait_us as f64 / 1000.0 / f64::from(c.waits.max(1)),
             period_ms = c.period_ns as f64 / 1e6, empty = c.empty, missing = c.missing,
-            invalid = c.invalid, pairs = c.pairs, pairs_per_s = f64::from(c.pairs) / seconds,
+            invalid = c.invalid, quads = c.quads, held = c.held,
+            pairs = c.pairs, pairs_per_s = f64::from(c.pairs) / seconds,
             "vr.openxr: per second");
+        let h = c.heads;
+        if h.tagged + h.guessed + h.without > 0 {
+            let posed = f64::from((h.tagged + h.guessed).max(1));
+            tracing::info!(tagged = h.tagged, guessed = h.guessed, without = h.without, old_space = h.old_space,
+                drawn_vfov_deg = h.fov_y.to_degrees(), pose_age_ms = h.age_ms / posed,
+                late_ms = h.late_ms / posed, lead_ms = head::lead_ms(),
+                late_turn_deg = h.turn_deg / posed, late_turn_max_deg = h.turn_max_deg,
+                "vr.head: per second");
+        }
         self.since = Instant::now();
     }
+}
+
+impl Drop for Display {
+    fn drop(&mut self) {
+        // Its spaces keep the session, which must go before the host's Vulkan device.
+        head::stop();
+    }
+}
+
+/// The views a warped frame is submitted with. The warp turns the picture to the newest orientation, but its parallax
+/// is still that of the place it was drawn from, so with a moving camera the eyes are put back there.
+fn submitted(mut views: [xr::View; 2], rendered: &Rendered) -> [xr::View; 2] {
+    if rendered.moved {
+        let [left, right] = views.map(|v| Pose::from(v.pose).position);
+        let back: [f32; 3] =
+            std::array::from_fn(|i| rendered.head.position[i] - (left[i] + right[i]) * 0.5);
+        for view in &mut views {
+            view.pose.position.x += back[0];
+            view.pose.position.y += back[1];
+            view.pose.position.z += back[2];
+        }
+    }
+    views
 }
 
 #[cfg(test)]
@@ -390,5 +594,25 @@ mod tests {
         assert_eq!(size(3036, 3036), [2048, 2048]);
         assert_eq!(size(1500, 1200), [1500, 1200]);
         assert_eq!(size(2400, 3000), [1638, 2048]);
+    }
+
+    #[test]
+    fn eyes_go_back_to_the_place_the_frame_was_drawn_from() {
+        let view = |x: f32| {
+            let mut pose = xr::Posef::IDENTITY;
+            pose.position = xr::Vector3f { x, y: 1.7, z: 0.4 };
+            xr::View { pose, fov: xr::Fovf::default() }
+        };
+        let head = Pose { orientation: AHEAD, position: [0.0, 1.6, 0.0] };
+        let mut rendered =
+            Rendered { head, moved: true, epoch: 0, target_ns: 0, sampled: Instant::now() };
+        let at = |r: &Rendered| submitted([view(0.07), view(0.13)], r).map(|v| Pose::from(v.pose).position);
+        for (got, want) in at(&rendered).iter().zip([[-0.03, 1.6, 0.0], [0.03, 1.6, 0.0]]) {
+            for i in 0..3 {
+                assert!((got[i] - want[i]).abs() < 1e-6, "{got:?}");
+            }
+        }
+        rendered.moved = false;
+        assert_eq!(at(&rendered)[0], [0.07, 1.7, 0.4]);
     }
 }
