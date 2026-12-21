@@ -67,6 +67,18 @@ fn projection_from(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) -> 
     }
 }
 
+/// `sbs` packs each eye into half the output width (point-decimated: the shader reads logical
+/// column `p.x * 2`), a standard side-by-side layout. The warp's own `k`/`a`/`focal_px` are always
+/// computed at the *logical*, unsqueezed resolution (`out[1]`, height is unaffected by the squeeze;
+/// see `plan` below) regardless of `sbs`. A block-match done *within each half's own local
+/// coordinates* (0-based per half, as `disparity.py` does) measures the single-eye shift `S(z)`
+/// directly — the squeeze's coordinate-scale halving and the L-R pair's 2x separation cancel out,
+/// so it is already the same quantity an `eye2` (one eye vs. centre) disparity is. Both must
+/// therefore use the *same* depth constant (`depth_for_shift(1.0)`, `one_px_at` in the log).
+/// E1-RESULT-2.md's cross-mode mismatch came from converting the sbs number with `flat_beyond`
+/// (`depth_for_shift(0.5)`, 2x `one_px_at`) instead — an analysis bug, not a maths one. See
+/// `scale_is_mode_independent` below.
+///
 /// The push constants for one frame, or why there are none. Pure, for the tests.
 fn plan(
     mode: LateSplit,
@@ -469,6 +481,34 @@ mod tests {
     #[test]
     fn push_layout_matches_the_shader() {
         assert_eq!(size_of::<Push>(), 40);
+    }
+
+    /// E1-RESULT-3 item 4: `sbs` and `eye2` must warp with the same `k`/`focal_px` (logical,
+    /// unsqueezed resolution). The SBS pack halves the *coordinate scale* (`x = p.x * 2`) but a
+    /// block-match done in each half's own local coordinates (as `disparity.py` does) measures the
+    /// same quantity eye2 does directly: the single-eye shift `S(z)`, not the doubled L-R
+    /// separation. So both modes' disparities convert to depth with the *same* constant,
+    /// `depth_for_shift(1.0)` (`one_px_at` in the log) — not `flat_beyond` (`depth_for_shift(0.5)`,
+    /// 2x `one_px_at`) for sbs. Using `flat_beyond` for sbs, as E1-RESULT-2.md's writeup did, is
+    /// exactly a 2x error (confirmed: 93.8/31 = 3.03 m vs eye2's 93.8/32 = 2.93 m for the same red
+    /// box — agreement, once both use `one_px_at`).
+    #[test]
+    fn scale_is_mode_independent() {
+        let (sbs, wsbs) = plan(LateSplit::Sbs, LateSplitHoles::Fill, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0).unwrap();
+        let (eye2, weye2) = plan(LateSplit::Eye2, LateSplitHoles::Fill, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0).unwrap();
+        assert_eq!(sbs.k, eye2.k);
+        assert_eq!(sbs.a, eye2.a);
+        assert_eq!(wsbs.depth_for_shift(1.0), weye2.depth_for_shift(1.0));
+        // Same local-coordinate disparity -> same depth in both modes, with one_px_at.
+        let one_px_at = wsbs.depth_for_shift(1.0);
+        let z_sbs = one_px_at / 31.0;
+        let z_eye2 = one_px_at / 32.0;
+        assert!((z_sbs - z_eye2).abs() / z_eye2 < 0.1, "z_sbs={z_sbs} z_eye2={z_eye2}");
+        // The error E1-RESULT-2.md made: dividing sbs by `flat_beyond` (2x `one_px_at`) instead.
+        let flat_beyond = wsbs.depth_for_shift(0.5);
+        assert_eq!(flat_beyond, 2.0 * one_px_at);
+        let wrong_z_sbs = flat_beyond / 31.0;
+        assert!((wrong_z_sbs - z_eye2).abs() / z_eye2 > 0.9, "the 2x mismatch should reproduce here");
     }
 
     #[test]
