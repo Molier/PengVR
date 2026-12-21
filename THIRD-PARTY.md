@@ -634,6 +634,16 @@ from VISE (<https://github.com/letilav0/VISE>, MIT license).
 (<https://github.com/fluxerapp/fluxer>, `fluxer_app/src/media/images/fluxer-logo-color.svg`,
 CC-BY-SA-4.0, copyright Fluxer Platform AB).
 
+## vkd3d-proton (D3D12 variable-rate shading mapping)
+
+`crates/pengvin-gpu/src/d3d12x/vrs.rs` restates vkd3d-proton's mapping of D3D12
+`RSSetShadingRate` base rates and combiners to `VkExtent2D` and
+`VkFragmentShadingRateCombinerOpKHR` (from its `libs/vkd3d/command.c` functions
+`vk_fragment_size_from_d3d12`, `vk_shading_rate_combiner_from_d3d12` and
+`d3d12_command_list_RSSetShadingRate`), including SUM becoming MUL. vkd3d-proton
+(<https://github.com/HansKristian-Work/vkd3d-proton>) is LGPL-2.1; no code is copied
+verbatim, only the mapping it defines.
+
 ## VI-XR core (`crates/vixr-core`)
 
 `crates/vixr-core` is the host-independent part of the VI-XR virtual-reality layer (GPL-3.0-or-later).

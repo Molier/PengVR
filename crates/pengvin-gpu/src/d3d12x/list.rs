@@ -1010,6 +1010,7 @@ const DYN_STENCIL: u16 = 1 << 5;
 const DYN_DEPTH_BOUNDS: u16 = 1 << 6;
 const DYN_DEPTH_BIAS: u16 = 1 << 7;
 const DYN_DRAW: u16 = 1 << 8;
+const DYN_SHADING_RATE: u16 = 1 << 9;
 const DYN_ALL: u16 = u16::MAX;
 
 struct BindPoint {
@@ -1067,6 +1068,7 @@ struct AppliedDynamic {
     depth_bounds: Option<(u32, u32)>,
     bias: Option<(u32, u32, u32)>,
     draw: Option<draw_state::DrawState>,
+    shading_rate: Option<(u32, u32, [i32; 2])>,
     fixed: bool,
 }
 
@@ -1270,6 +1272,8 @@ pub(crate) struct CommandList {
     stencil_ref_front: u32,
     stencil_ref_back: u32,
     sample_mask: u64,
+    /// The title's `RSSetShadingRate` state (1x1 passthrough until it changes it).
+    shading_rate: super::vrs::VrsState,
     pipeline_after_mask: bool,
     quad_hidden: u8,
     /// The mask `vkCmdSetQuadMaskPENGVIN` last gave `cmd`. It is set back to every sample only where `cmd`
@@ -1603,6 +1607,7 @@ impl CommandList {
         self.stencil_ref_front = 0;
         self.stencil_ref_back = 0;
         self.sample_mask = sample_mask::ALL;
+        self.shading_rate = super::vrs::VrsState::ONE;
         self.pipeline_after_mask = false;
         self.quad_hidden = 0;
         self.depth_bounds_min = 0.0;
@@ -1874,6 +1879,10 @@ impl CommandList {
         self.pass_begins(depth);
         begin_rendering(self.cmd, &self.rtvs[..self.rtv_count], depth, &color_clears, depth_clear);
         self.rendering = true;
+        let shading = crate::settings::settings().shading_rate;
+        if shading != crate::settings::VrShadingRate::Off {
+            self.dynamic_dirty |= DYN_SHADING_RATE;
+        }
         if self.targets.stencil != 0 {
             self.dynamic_dirty |= DYN_STENCIL;
         }
@@ -1921,6 +1930,15 @@ impl CommandList {
     }
 
     fn apply_dynamic_state(&mut self, vk: &backend::VkBackend, dirty: u16) {
+        let vrs_state = if dirty & DYN_SHADING_RATE != 0 && vk.fragment_shading_rate() {
+            match crate::settings::settings().shading_rate {
+                crate::settings::VrShadingRate::Off => None,
+                crate::settings::VrShadingRate::Title => Some(self.shading_rate),
+                crate::settings::VrShadingRate::FoveaTest => None,
+            }
+        } else {
+            None
+        };
         let a = &mut self.applied_dynamic;
         if !a.fixed {
             draw_state::set_fixed_state(self.cmd);
@@ -2020,6 +2038,15 @@ impl CommandList {
                 && let Some(draw) = self.graphics_resolved.held(self.graphics.resolved).and_then(|held| held.draw.as_ref())
             {
                 draw.state.apply(self.cmd, &mut a.draw);
+            }
+            if let Some(state) = vrs_state {
+                let key = (state.extent.width, state.extent.height, state.combiners);
+                if a.shading_rate != Some(key)
+                    && let Some(f) = vk.fns.cmd_set_fragment_shading_rate
+                {
+                    f(self.cmd, &state.extent, &state.combiners);
+                    a.shading_rate = Some(key);
+                }
             }
         }
     }
@@ -3688,6 +3715,7 @@ impl CommandList {
             stencil_ref_front: 0,
             stencil_ref_back: 0,
             sample_mask: sample_mask::ALL,
+            shading_rate: super::vrs::VrsState::ONE,
             pipeline_after_mask: false,
             quad_hidden: 0,
             quad_on_card: sample_mask::ALL,
@@ -5320,15 +5348,37 @@ extern "win64" fn view_instance_mask(_: This, mask: u32) {
         warn_once!("SetViewInstanceMask is not applied: view instancing is not supported");
     }
 }
-extern "win64" fn shading_rate(_: This, rate: u32, combiners: *const [u32; 2]) {
-    let combined = unsafe { combiners.as_ref() }.is_some_and(|c| c.iter().any(|&k| k != 0));
-    if rate != 0 || combined {
-        warn_once!("variable rate shading is not applied: every pixel is shaded");
+extern "win64" fn shading_rate(this: This, rate: u32, combiners: *const [u32; 2]) {
+    let mode = crate::settings::settings().shading_rate;
+    if mode == crate::settings::VrShadingRate::Off {
+        let combined = unsafe { combiners.as_ref() }.is_some_and(|c| c.iter().any(|&k| k != 0));
+        if rate != 0 || combined {
+            warn_once!("variable rate shading is not applied: every pixel is shaded");
+        }
+        return;
+    }
+    let Some(vk) = backend::get() else {
+        return;
+    };
+    if !vk.fragment_shading_rate() {
+        warn_once!("variable rate shading is not applied: VK_KHR_fragment_shading_rate is not enabled");
+        return;
+    }
+    let l = staging(this);
+    l.dynamic_dirty |= DYN_SHADING_RATE;
+    if mode == crate::settings::VrShadingRate::Title {
+        l.shading_rate = super::vrs::state(rate, unsafe { combiners.as_ref() }.copied());
     }
 }
 extern "win64" fn shading_rate_image(_: This, image: This) {
     if !image.is_null() {
-        warn_once!("variable rate shading is not applied: every pixel is shaded");
+        if crate::settings::settings().shading_rate == crate::settings::VrShadingRate::Off {
+            warn_once!("variable rate shading is not applied: every pixel is shaded");
+        } else {
+            // The title's captured runs do not call RSSetShadingRateImage; the image
+            // path needs a shading-rate attachment, which is still to be built.
+            warn_once!("RSSetShadingRateImage is not applied: no shading-rate attachment is built yet");
+        }
     }
 }
 extern "win64" fn shading_rate_x(_: This, settings: *const u8) {

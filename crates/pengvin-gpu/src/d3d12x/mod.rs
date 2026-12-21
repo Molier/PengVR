@@ -25,6 +25,7 @@ pub(crate) mod heap;
 pub(crate) mod card_formats;
 pub(crate) mod indirect;
 pub(crate) mod list;
+pub(crate) mod vrs;
 mod native;
 mod radiance;
 pub(crate) mod object_store;
