@@ -8,7 +8,7 @@
 //! Maths in `vixr_core::stereo::late_split`. Ours.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use pengvin_loader::stereo::{LateSplit, LateSplitHoles};
@@ -17,7 +17,7 @@ use vixr_core::stereo::late_split::{self as maths, Projection};
 use super::{DXGI_R16G16B16A16_FLOAT, DXGI_R32_UINT, Upscale, VK_E5B9G9R9_UFLOAT, blit, handle, own_image};
 use crate::d3d12x::backend::{self, NativeImageHandle};
 use crate::d3d12x::{sync, textures};
-use crate::vk::NativeImage;
+use crate::vk::swapchain::xr;
 use crate::vk::ffi::*;
 
 const GROUP: u32 = 8;
@@ -37,6 +37,11 @@ struct Push {
     sigma: f32,
     sbs: u32,
     mark: u32,
+    source_size: [u32; 2],
+    origin: [i32; 2],
+    transfer: u32,
+    white: f32,
+    rect: [f32; 4],
 }
 
 /// The title's projection for the upscaling about to be recorded, set by the upscaler's HLE.
@@ -45,7 +50,8 @@ static PROJECTION: Mutex<Option<(Projection, u32)>> = Mutex::new(None);
 /// Remembers the projection of the upscaling being recorded: near, far, vertical fov (radians),
 /// metres per view unit, and the upscaler's context flags (depth inverted / infinite).
 pub fn projection(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) {
-    if pengvin_loader::settings::settings().late_split == LateSplit::Off {
+    let cfg = pengvin_loader::settings::settings();
+    if cfg.openxr || cfg.late_split == LateSplit::Off {
         return;
     }
     let p = projection_from(near, far, fov_y, metres, flags);
@@ -98,6 +104,11 @@ fn plan(
         sigma,
         sbs: u32::from(mode == LateSplit::Sbs),
         mark: u32::from(holes == LateSplitHoles::Mark),
+        source_size: out,
+        origin: [0; 2],
+        transfer: 0,
+        white: 0.0,
+        rect: [0.0; 4],
     };
     Ok((push, w))
 }
@@ -187,6 +198,13 @@ fn tally(warped: Result<(Push, maths::Warp, Projection, u32), &'static str>) {
 /// Called by `external::upscale` after the output is written. Records nothing when off.
 pub(super) fn record(args: &Upscale, out_va: u64, out: &NativeImageHandle) {
     let cfg = pengvin_loader::settings::settings();
+    // Never overwrite the centre mirror, even when the runtime is absent.
+    if cfg.openxr {
+        if cfg.late_split == LateSplit::Sbs {
+            xr::install(record_headset);
+        }
+        return;
+    }
     if cfg.late_split == LateSplit::Off {
         return;
     }
@@ -228,7 +246,8 @@ fn try_record(
     let eye = own_image(out.width, out.height, DXGI_R16G16B16A16_FLOAT, "the late-split eye")
         .ok_or("no image of our own for the eye")?;
     let depth_view = depth.depth_view.unwrap_or(depth.default_view);
-    dispatch(args.cmd, colour.default_view, depth_view, &eye, &push)?;
+    let eye_view = eye.typed_storage_view().map_err(|_| "no storage view of the eye")?;
+    dispatch(args.cmd, colour.default_view, depth_view, eye_view, &push)?;
     if out.format == VK_E5B9G9R9_UFLOAT {
         let packed = own_image(out.width, out.height, DXGI_R32_UINT, "the packed RGB9E5 output")
             .ok_or("no image for packing RGB9E5")?;
@@ -247,6 +266,46 @@ fn try_record(
             depth = ?push.depth_size, "vr.late_split: the first eye recorded after the upscaler");
     }
     Ok((push, w, p, flags))
+}
+
+/// The scene plane is already display encoded. Decode to linear light before
+/// the blit into sRGB. Use only this present's copied depth and projection.
+fn record_headset(eye: xr::Warp<'_>) -> Result<(), &'static str> {
+    let cfg = pengvin_loader::settings::settings();
+    let v = eye.values;
+    let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
+    let image = eye.scene.image;
+    let [width, height] = [image.desc.width as i32, image.desc.height as i32];
+    let [x, y, end_x, end_y] = eye.scene.source.unwrap_or([0, 0, width, height]);
+    if x < 0 || y < 0 || end_x > width || end_y > height || x >= end_x || y >= end_y {
+        return Err("unsupported XR scene rectangle");
+    }
+    if image.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT == 0 {
+        return Err("XR scene cannot be sampled");
+    }
+    let source = [(end_x - x) as u32, (end_y - y) as u32];
+    let (mut push, w) = plan(
+        LateSplit::Eye2, cfg.late_split_holes, cfg.late_split_ipd_mm,
+        cfg.late_split_max_px, &p, source, v.render, 0,
+    )?;
+    push.sigma = eye.sign;
+    push.out_size = eye.target.size;
+    push.origin = [x, y];
+    push.rect = maths::eye_rect(source, w.focal_px, eye.target.tangents).ok_or("invalid XR eye field of view")?;
+    push.transfer = match eye.scene.space {
+        crate::vk::compose::Space::Pq => 2,
+        crate::vk::compose::Space::Srgb if image.format_info.is_srgb => 3,
+        crate::vk::compose::Space::Srgb => 1,
+    };
+    push.white = crate::vk::hdr_settings::settings().ui_white;
+    dispatch(eye.cmd, image.default_view, eye.depth, eye.output, &push)?;
+    static FIRST: [OnceLock<()>; 2] = [OnceLock::new(), OnceLock::new()];
+    if FIRST[usize::from(eye.sign > 0.0)].set(()).is_ok() {
+        tracing::info!(sigma = eye.sign, ?source, depth = ?push.depth_size, out = ?push.out_size,
+            rect = ?push.rect, transfer = push.transfer, fov_y_deg = p.fov_y.to_degrees(), k = push.k,
+            "vr.openxr: first eye warp");
+    }
+    Ok(())
 }
 
 struct Pipeline {
@@ -371,10 +430,9 @@ fn dispatch(
     cmd: VkCommandBuffer,
     colour: VkImageView,
     depth: VkImageView,
-    eye: &Arc<NativeImage>,
+    eye_view: VkImageView,
     push: &Push,
 ) -> Result<(), &'static str> {
-    let eye_view = eye.typed_storage_view().map_err(|_| "no storage view of the eye")?;
     let p = pipeline()?;
     let vk = backend::get().ok_or("no Vulkan backend")?;
     let ctx = vk.ctx;
@@ -468,7 +526,9 @@ mod tests {
 
     #[test]
     fn push_layout_matches_the_shader() {
-        assert_eq!(size_of::<Push>(), 40);
+        assert_eq!(size_of::<Push>(), 80);
+        assert_eq!(std::mem::offset_of!(Push, source_size), 40);
+        assert_eq!(std::mem::offset_of!(Push, rect), 64);
     }
 
     #[test]

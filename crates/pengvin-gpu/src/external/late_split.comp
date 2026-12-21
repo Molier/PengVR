@@ -17,12 +17,34 @@ layout(push_constant) uniform Push {
     float sigma;
     uint sbs;
     uint mark;
+    uvec2 source_size;
+    ivec2 origin;
+    uint transfer;
+    float white;
+    vec4 rect;
 } pc;
 
 float shift_at(int x, int y) {
-    ivec2 d = ivec2((uvec2(x, y) * pc.depth_size) / pc.out_size);
+    ivec2 d = ivec2((uvec2(x, y) * pc.depth_size) / pc.source_size);
     float stored = texelFetch(depth, d, 0).r;
     return clamp(pc.k * (stored - pc.a), 0.0, float(pc.max_px));
+}
+
+// Match the mirror's SDR convention (compose/hdr.rs). The sRGB blit
+// re-encodes linear RGB. A sampled sRGB view has already been decoded.
+vec3 linear_colour(vec3 c) {
+    if (pc.transfer == 1u) {
+        return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+    }
+    if (pc.transfer == 2u) {
+        vec3 p = pow(clamp(c, 0.0, 1.0), vec3(32.0 / 2523.0));
+        vec3 v = max(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - p * (2392.0 / 128.0));
+        vec3 light = pow(v, vec3(16384.0 / 2610.0)) * (10000.0 / pc.white);
+        return clamp(vec3(dot(light, vec3(1.6605, -0.5876, -0.0728)),
+                          dot(light, vec3(-0.1246, 1.1329, -0.0083)),
+                          dot(light, vec3(-0.0182, -0.1006, 1.1187))), 0.0, 1.0);
+    }
+    return c;
 }
 
 void main() {
@@ -30,6 +52,16 @@ void main() {
     ivec2 size = ivec2(pc.out_size);
     if (p.x >= size.x || p.y >= size.y) {
         return;
+    }
+    ivec2 dst_pixel = p;
+    if (pc.transfer != 0u) {
+        vec2 ray = pc.rect.xy + (vec2(p) + 0.5) * pc.rect.zw / vec2(pc.out_size);
+        size = ivec2(pc.source_size);
+        if (any(lessThan(ray, vec2(0.0))) || any(greaterThanEqual(ray, vec2(size)))) {
+            imageStore(dst, dst_pixel, vec4(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+        p = ivec2(ray);
     }
     int x = p.x;
     float sigma = pc.sigma;
@@ -62,12 +94,15 @@ void main() {
     }
     vec4 c;
     if (best_src >= 0) {
-        c = texelFetch(colour, ivec2(best_src, p.y), 0);
+        c = texelFetch(colour, pc.origin + ivec2(best_src, p.y), 0);
     } else if (pc.mark != 0u) {
         c = vec4(1.0, 0.0, 1.0, 1.0);
     } else {
         int s = clamp(x + dir * int(far_shift + 0.5), 0, size.x - 1);
-        c = texelFetch(colour, ivec2(s, p.y), 0);
+        c = texelFetch(colour, pc.origin + ivec2(s, p.y), 0);
     }
-    imageStore(dst, p, c);
+    if (pc.transfer != 0u) {
+        c = vec4(linear_colour(c.rgb), 1.0);
+    }
+    imageStore(dst, dst_pixel, c);
 }

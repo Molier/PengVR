@@ -118,9 +118,33 @@ pub fn wiggle_sign(frame: u64, period: u64) -> f32 {
     if (frame / period.max(1)).is_multiple_of(2) { 1.0 } else { -1.0 }
 }
 
+/// Map normalized eye pixel centres to the symmetric source in pixels. The
+/// source has square pixels, +Y down. Tangents are signed, +Y up, in OpenXR
+/// left/right/up/down order. Out-of-bounds rays have no centre sample.
+pub fn eye_rect(source: [u32; 2], focal_px: f32, [left, right, up, down]: [f32; 4]) -> Option<[f32; 4]> {
+    let [cx, cy] = source.map(|n| n as f32 * 0.5);
+    let rect = [
+        cx + left * focal_px,
+        cy - up * focal_px,
+        (right - left) * focal_px,
+        (up - down) * focal_px,
+    ];
+    (rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0).then_some(rect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asymmetric_eye_keeps_the_forward_ray_and_exposes_missing_edges() {
+        let rect = eye_rect([1600, 1000], 500.0, [-2.0, 1.0, 1.5, -0.5]).unwrap();
+        assert_eq!(rect, [-200.0, -250.0, 1500.0, 1000.0]);
+        assert_eq!(rect[0] + rect[2] * (2.0 / 3.0), 800.0);
+        assert_eq!(rect[1] + rect[3] * 0.75, 500.0);
+        assert!(eye_rect([1600, 1000], 500.0, [0.0; 4]).is_none());
+        assert!(eye_rect([1600, 1000], 500.0, [f32::NAN; 4]).is_none());
+    }
 
     fn proj(inverted: bool, infinite: bool) -> Projection {
         Projection { near: 0.1, far: 1000.0, fov_y: 60f32.to_radians(), metres: 1.0, inverted, infinite }
