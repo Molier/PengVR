@@ -41,7 +41,7 @@ struct Push {
     origin: [i32; 2],
     transfer: u32,
     white: f32,
-    rect: [f32; 4],
+    to_source: [[f32; 4]; 3],
 }
 
 /// The title's projection for the upscaling about to be recorded, set by the upscaler's HLE.
@@ -108,7 +108,7 @@ fn plan(
         origin: [0; 2],
         transfer: 0,
         white: 0.0,
-        rect: [0.0; 4],
+        to_source: [[0.0; 4]; 3],
     };
     Ok((push, w))
 }
@@ -195,13 +195,18 @@ fn tally(warped: Result<(Push, maths::Warp, Projection, u32), &'static str>) {
     s.since = Some(now);
 }
 
+/// Lets the present draw the headset's pictures with this pass.
+pub fn install_headset() {
+    xr::install(record_headset);
+}
+
 /// Called by `external::upscale` after the output is written. Records nothing when off.
 pub(super) fn record(args: &Upscale, out_va: u64, out: &NativeImageHandle) {
     let cfg = pengvin_loader::settings::settings();
     // Never overwrite the centre mirror, even when the runtime is absent.
     if cfg.openxr {
         if cfg.late_split == LateSplit::Sbs {
-            xr::install(record_headset);
+            install_headset();
         }
         return;
     }
@@ -270,13 +275,10 @@ fn try_record(
 
 /// The scene plane is already display encoded. Decode to linear light before
 /// the blit into sRGB. Use only this present's copied depth and projection.
-fn record_headset(eye: xr::Warp<'_>) -> Result<(), &'static str> {
-    let cfg = pengvin_loader::settings::settings();
-    let v = eye.values;
-    let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
-    let image = eye.scene.image;
+fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
+    let image = warp.scene.image;
     let [width, height] = [image.desc.width as i32, image.desc.height as i32];
-    let [x, y, end_x, end_y] = eye.scene.source.unwrap_or([0, 0, width, height]);
+    let [x, y, end_x, end_y] = warp.scene.source.unwrap_or([0, 0, width, height]);
     if x < 0 || y < 0 || end_x > width || end_y > height || x >= end_x || y >= end_y {
         return Err("unsupported XR scene rectangle");
     }
@@ -284,28 +286,70 @@ fn record_headset(eye: xr::Warp<'_>) -> Result<(), &'static str> {
         return Err("XR scene cannot be sampled");
     }
     let source = [(end_x - x) as u32, (end_y - y) as u32];
-    let (mut push, w) = plan(
-        LateSplit::Eye2, cfg.late_split_holes, cfg.late_split_ipd_mm,
-        cfg.late_split_max_px, &p, source, v.render, 0,
-    )?;
-    push.sigma = eye.sign;
-    push.out_size = eye.target.size;
+    let mut push = match &warp.eye {
+        Some(eye) => eye_push(eye, source, &warp.target)?,
+        None => flat_push(source, warp.target.size),
+    };
     push.origin = [x, y];
-    push.rect = maths::eye_rect(source, w.focal_px, eye.target.tangents).ok_or("invalid XR eye field of view")?;
-    push.transfer = match eye.scene.space {
+    push.transfer = match warp.scene.space {
         crate::vk::compose::Space::Pq => 2,
         crate::vk::compose::Space::Srgb if image.format_info.is_srgb => 3,
         crate::vk::compose::Space::Srgb => 1,
     };
     push.white = crate::vk::hdr_settings::settings().ui_white;
-    dispatch(eye.cmd, image.default_view, eye.depth, eye.output, &push)?;
-    static FIRST: [OnceLock<()>; 2] = [OnceLock::new(), OnceLock::new()];
-    if FIRST[usize::from(eye.sign > 0.0)].set(()).is_ok() {
-        tracing::info!(sigma = eye.sign, ?source, depth = ?push.depth_size, out = ?push.out_size,
-            rect = ?push.rect, transfer = push.transfer, fov_y_deg = p.fov_y.to_degrees(), k = push.k,
-            "vr.openxr: first eye warp");
+    let depth = warp.eye.map_or(image.default_view, |eye| eye.depth);
+    dispatch(warp.cmd, image.default_view, depth, warp.output, &push)?;
+    static FIRST: [OnceLock<()>; 3] = [const { OnceLock::new() }; 3];
+    match warp.eye {
+        Some(eye) => {
+            if FIRST[usize::from(eye.sign > 0.0)].set(()).is_ok() {
+                tracing::info!(sigma = eye.sign, ?source, depth = ?push.depth_size, out = ?push.out_size,
+                    to_source = ?push.to_source, transfer = push.transfer, fov_y_deg = eye.values.fov.to_degrees(),
+                    near = eye.values.near, far = eye.values.far, k = push.k, "vr.openxr: first eye warp");
+            }
+        }
+        None => {
+            if FIRST[2].set(()).is_ok() {
+                tracing::info!(?source, out = ?push.out_size, transfer = push.transfer, "vr.openxr: first flat picture");
+            }
+        }
     }
     Ok(())
+}
+
+fn eye_push(eye: &xr::Eye, source: [u32; 2], target: &xr::Target) -> Result<Push, &'static str> {
+    let cfg = pengvin_loader::settings::settings();
+    let v = eye.values;
+    let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
+    let (mut push, w) = plan(
+        LateSplit::Eye2, cfg.late_split_holes, cfg.late_split_ipd_mm,
+        cfg.late_split_max_px, &p, source, v.render, 0,
+    )?;
+    push.sigma = eye.sign;
+    push.out_size = target.size;
+    push.to_source = maths::eye_homography(source, w.focal_px, target.tangents, target.size, target.turn)
+        .ok_or("invalid XR eye field of view")?;
+    Ok(push)
+}
+
+/// The whole picture over the whole target: nothing moves, so what is bound as depth has no effect.
+fn flat_push(source: [u32; 2], out: [u32; 2]) -> Push {
+    let scale = |i: usize| source[i] as f32 / out[i].max(1) as f32;
+    Push {
+        out_size: out,
+        depth_size: source,
+        k: 0.0,
+        a: 0.0,
+        max_px: 0,
+        sigma: 1.0,
+        sbs: 0,
+        mark: 0,
+        source_size: source,
+        origin: [0; 2],
+        transfer: 0,
+        white: 0.0,
+        to_source: [[scale(0), 0.0, 0.0, 0.0], [0.0, scale(1), 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+    }
 }
 
 struct Pipeline {
@@ -526,9 +570,20 @@ mod tests {
 
     #[test]
     fn push_layout_matches_the_shader() {
-        assert_eq!(size_of::<Push>(), 80);
+        // Vulkan promises 128 bytes of push constants.
+        assert_eq!(size_of::<Push>(), 112);
         assert_eq!(std::mem::offset_of!(Push, source_size), 40);
-        assert_eq!(std::mem::offset_of!(Push, rect), 64);
+        assert_eq!(std::mem::offset_of!(Push, to_source), 64);
+    }
+
+    #[test]
+    fn a_flat_picture_fills_its_target_and_moves_nothing() {
+        let p = flat_push([2560, 1440], [2048, 1152]);
+        assert_eq!((p.k, p.max_px, p.depth_size, p.source_size), (0.0, 0, [2560, 1440], [2560, 1440]));
+        let last = |row: usize, n: f32| p.to_source[row][row] * (n - 0.5);
+        assert!(last(0, 2048.0) < 2560.0 && last(0, 2048.0) > 2558.0);
+        assert!(last(1, 1152.0) < 1440.0 && last(1, 1152.0) > 1438.0);
+        assert_eq!(p.to_source[2], [0.0, 0.0, 1.0, 0.0]);
     }
 
     #[test]

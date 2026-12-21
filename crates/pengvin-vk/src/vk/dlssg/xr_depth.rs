@@ -6,7 +6,13 @@ use pengvin_loader::stereo::LateSplit;
 
 static DEPTH: Mutex<Ring<OwnImage>> = Mutex::new(Ring::new());
 static COPYING: AtomicBool = AtomicBool::new(false);
+/// The head pose each copy's frame was drawn with, by the copy's image. A copy is written again only once its frame
+/// is taken or lost, so an image names one frame.
+static HEADS: Mutex<Vec<(VkImage, Head)>> = Mutex::new(Vec::new());
 static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// A frame's head pose, and whether the frame's own tag named it.
+pub(crate) type Head = (pengvin_xr::head::Rendered, bool);
 
 pub(crate) fn stop() {
     STOPPED.store(true, Ordering::Release);
@@ -55,6 +61,15 @@ pub(super) fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, valu
         }
     };
     ring.frames.last_mut().unwrap().producer = Some((cmd, turn));
+    {
+        let head = settings.head_pose.any().then(|| pengvin_xr::head::rendered(values.near, values.far)).flatten();
+        let mut heads = HEADS.lock().unwrap_or_else(|e| e.into_inner());
+        heads.retain(|(image, _)| *image != saved.image);
+        if heads.len() > 2 * RING {
+            heads.remove(0);
+        }
+        heads.extend(head.map(|head| (saved.image, head)));
+    }
     COPYING.store(true, Ordering::Release);
     drop(ring);
     let mut range = saved.range();
@@ -111,6 +126,17 @@ pub(super) fn submitted(cmds: &[VkCommandBuffer], point: (VkSemaphore, u64)) {
     }
 }
 
-pub(crate) fn take(frame: u64) -> Option<(Arc<OwnImage>, Prepare, (VkSemaphore, u64))> {
-    DEPTH.lock().unwrap_or_else(|e| e.into_inner()).take(frame)
+pub(crate) struct Taken {
+    pub depth: Arc<OwnImage>,
+    pub values: Prepare,
+    pub ready: (VkSemaphore, u64),
+    pub head: Option<Head>,
+}
+
+pub(crate) fn take(frame: u64) -> Option<Taken> {
+    let (depth, values, ready) = DEPTH.lock().unwrap_or_else(|e| e.into_inner()).take(frame)?;
+    let heads = HEADS.lock().unwrap_or_else(|e| e.into_inner());
+    let head = heads.iter().find(|(image, _)| *image == depth.image).map(|(_, head)| *head);
+    drop(heads);
+    Some(Taken { depth, values, ready, head })
 }

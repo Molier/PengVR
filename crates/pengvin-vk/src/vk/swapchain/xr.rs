@@ -6,16 +6,24 @@ use crate::vk::dlssg::{self, OwnImage, Prepare, barrier, image_barrier, xr_depth
 use crate::vk::ffi::*;
 use pengvin_loader::stereo::LateSplit;
 use pengvin_probe::MutexGuard;
-use pengvin_xr::present::{Display, Pair, Target};
+pub use pengvin_xr::present::Target;
+use pengvin_xr::present::{Content, Display, Pair, Work};
 use std::sync::{Arc, OnceLock};
 
 pub struct Warp<'a> {
     pub cmd: VkCommandBuffer,
     pub scene: Plane<'a>,
-    pub depth: VkImageView,
-    pub values: Prepare,
+    /// Which eye and from what; none fills the target with the whole picture as it is.
+    pub eye: Option<Eye>,
     pub output: VkImageView,
     pub target: Target,
+}
+
+#[derive(Clone, Copy)]
+pub struct Eye {
+    pub depth: VkImageView,
+    pub values: Prepare,
+    /// -1 the left eye, 1 the right.
     pub sign: f32,
 }
 
@@ -37,7 +45,8 @@ pub(super) struct Frame {
     ctx: &'static VkContext,
     display: MutexGuard<'static, Display>,
     pair: Option<Pair>,
-    ready: (VkSemaphore, u64),
+    /// The depth copy's timeline point; a flat picture waits for nothing of ours.
+    ready: Option<(VkSemaphore, u64)>,
     recorded: bool,
 }
 
@@ -55,12 +64,23 @@ impl Resources {
         if !display.active() {
             return None;
         }
-        let stereo = pengvin_loader::settings::settings().late_split == LateSplit::Sbs;
-        let inputs = stereo
-            .then(|| xr_depth::take(title_frame))
-            .flatten()
-            .zip(RECORD.get());
-        let pair = match display.start(stereo, inputs.is_some(), || ctx.graphics_queue().lock()) {
+        let settings = pengvin_loader::settings::settings();
+        let image = scene.image;
+        let [x, y, end_x, end_y] =
+            scene.source.unwrap_or([0, 0, image.desc.width as i32, image.desc.height as i32]);
+        let source = [end_x - x, end_y - y].map(|n| n.max(0) as u32);
+        let record = RECORD.get().filter(|_| settings.late_split == LateSplit::Sbs);
+        let taken = record.and_then(|_| xr_depth::take(title_frame));
+        let content = match (&taken, settings.late_split) {
+            (Some(taken), _) => {
+                pengvin_xr::head::set_source(source);
+                Content::Scene { fov_y: taken.values.fov, head: taken.head }
+            }
+            (None, LateSplit::Sbs) if settings.flat_quad && record.is_some() => Content::Flat(source),
+            (None, LateSplit::Sbs) => Content::Flat([0; 2]),
+            (None, _) => Content::Nothing,
+        };
+        let pair = match display.start(content, || ctx.graphics_queue().lock()) {
             Ok(pair) => pair?,
             Err(error) => {
                 xr_depth::stop();
@@ -68,27 +88,28 @@ impl Resources {
                 return None;
             }
         };
-        let ((depth, values, ready), record) = inputs.expect("pair requires prepared inputs");
-        self.held[slot] = Some(Arc::clone(&depth));
-        let targets = pair.targets;
+        let record = record.expect("only a recorder's content gets images");
+        let work = pair.work;
         let mut frame = Frame {
             ctx,
             display,
             pair: Some(pair),
-            ready,
+            ready: taken.as_ref().map(|taken| taken.ready),
             recorded: false,
         };
-        let result = self.draw(ctx, cmd, targets, |target, sign, output| {
-            record(Warp {
-                cmd,
-                scene,
-                depth: depth.view,
-                values,
-                output,
-                target,
-                sign,
-            })
-        });
+        let result = match (work, taken) {
+            (Work::Eyes([left, right]), Some(taken)) => {
+                self.held[slot] = Some(Arc::clone(&taken.depth));
+                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign });
+                self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
+                    record(Warp { cmd, scene, eye, output, target })
+                })
+            }
+            (Work::Quad(target), _) => self.draw(ctx, cmd, &[(target, None)], |target, eye, output| {
+                record(Warp { cmd, scene, eye, output, target })
+            }),
+            (Work::Eyes(_), None) => Err("eyes without a 3D picture".to_owned()),
+        };
         match result {
             Ok(()) => frame.recorded = true,
             Err(error) => {
@@ -103,14 +124,12 @@ impl Resources {
         &mut self,
         ctx: &'static VkContext,
         cmd: VkCommandBuffer,
-        [left, right]: [Target; 2],
-        record: impl Fn(Target, f32, VkImageView) -> Result<(), &'static str>,
+        targets: &[(Target, Option<Eye>)],
+        record: impl Fn(Target, Option<Eye>, VkImageView) -> Result<(), &'static str>,
     ) -> Result<(), String> {
         if self.scratch.is_none() {
-            let size = [
-                left.size[0].max(right.size[0]),
-                left.size[1].max(right.size[1]),
-            ];
+            // Any target fits: a frame in flight may still read the image, so it is never replaced.
+            let size = [pengvin_xr::present::MAX_SIDE; 2];
             self.scratch = Some(OwnImage::new(
                 ctx,
                 size,
@@ -122,8 +141,8 @@ impl Resources {
         }
         let scratch = self.scratch.as_ref().unwrap();
         barrier(ctx, cmd, scratch.to_general().as_slice());
-        for (target, sign) in [(left, -1.0), (right, 1.0)] {
-            record(target, sign, scratch.view)?;
+        for &(target, eye) in targets {
+            record(target, eye, scratch.view)?;
             let layout = |from, to| image_barrier(target.image, dlssg::COLOUR, from, to);
             barrier(
                 ctx,
@@ -159,7 +178,9 @@ impl Frame {
         waits: &mut Vec<VkSemaphoreSubmitInfo>,
         window: VkSemaphoreSubmitInfo,
     ) {
-        wait_for_depth(waits, window, self.ready);
+        if let Some(ready) = self.ready {
+            wait_for_depth(waits, window, ready);
+        }
     }
 
     pub(super) fn finish(mut self) {

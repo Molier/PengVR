@@ -21,7 +21,9 @@ layout(push_constant) uniform Push {
     ivec2 origin;
     uint transfer;
     float white;
-    vec4 rect;
+    // Eye pixel centre to source pixel, homogeneous: the eye's rectangle and its turn against the
+    // camera the picture was drawn with (vixr_core::stereo::late_split::eye_homography).
+    vec4 to_source[3];
 } pc;
 
 float shift_at(int x, int y) {
@@ -55,7 +57,10 @@ void main() {
     }
     ivec2 dst_pixel = p;
     if (pc.transfer != 0u) {
-        vec2 ray = pc.rect.xy + (vec2(p) + 0.5) * pc.rect.zw / vec2(pc.out_size);
+        vec4 at = vec4(vec2(p) + 0.5, 1.0, 0.0);
+        vec3 seen = vec3(dot(pc.to_source[0], at), dot(pc.to_source[1], at), dot(pc.to_source[2], at));
+        // Behind the camera, or beside it: far outside either way.
+        vec2 ray = seen.z > 1e-4 ? seen.xy / seen.z : vec2(-1.0);
         size = ivec2(pc.source_size);
         if (any(lessThan(ray, vec2(0.0))) || any(greaterThanEqual(ray, vec2(size)))) {
             imageStore(dst, dst_pixel, vec4(0.0, 0.0, 0.0, 1.0));
