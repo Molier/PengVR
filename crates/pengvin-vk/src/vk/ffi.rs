@@ -180,6 +180,8 @@ pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR: VkStruct
     1_000_470_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT: VkStructureType =
     1_000_482_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR: VkStructureType =
+    1_000_226_000;
 pub const VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT: VkStructureType = 1_000_482_002;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: VkStructureType = 1_000_081_001;
 
@@ -1055,6 +1057,18 @@ pub struct VkPhysicalDeviceMeshShaderFeaturesEXT {
     pub primitiveFragmentShadingRateMeshShader: VkBool32,
     pub meshShaderQueries: VkBool32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkPhysicalDeviceFragmentShadingRateFeaturesKHR {
+    pub sType: VkStructureType,
+    pub pNext: *mut c_void,
+    pub pipelineFragmentShadingRate: VkBool32,
+    pub primitiveFragmentShadingRate: VkBool32,
+    pub attachmentFragmentShadingRate: VkBool32,
+}
+
+const _: () = assert!(size_of::<VkPhysicalDeviceFragmentShadingRateFeaturesKHR>() == 32);
 
 #[repr(C)]
 #[derive(Clone, Copy)]

@@ -132,6 +132,8 @@ pub struct VkExtensions {
     pub ray_query: bool,
     pub ray_tracing_position_fetch: bool,
     pub memory_priority: bool,
+    /// VK_KHR_fragment_shading_rate requested and enabled (`[vr] shading_rate` not off).
+    pub fragment_shading_rate: bool,
 }
 
 #[derive(Clone)]
@@ -709,6 +711,9 @@ impl VkContext {
         q_mesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
         let mut q_maint5: VkPhysicalDeviceMaintenance5FeaturesKHR = unsafe { std::mem::zeroed() };
         q_maint5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+        let mut q_fsr: VkPhysicalDeviceFragmentShadingRateFeaturesKHR =
+            unsafe { std::mem::zeroed() };
+        q_fsr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
 
         let mut q_cond = VkPhysicalDeviceOneFeature {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
@@ -980,6 +985,11 @@ impl VkContext {
         if avail_dev_exts.contains("VK_KHR_maintenance5") {
             chain!(q_maint5);
         }
+        let vrs_wanted = crate::settings::settings().shading_rate
+            != crate::settings::VrShadingRate::Off;
+        if vrs_wanted && avail_dev_exts.contains("VK_KHR_fragment_shading_rate") {
+            chain!(q_fsr);
+        }
         if avail_dev_exts.contains("VK_EXT_mesh_shader") {
             chain!(q_mesh);
         }
@@ -1240,6 +1250,8 @@ impl VkContext {
         en_align.second = VK_FALSE;
         let mut en_maint5 = q_maint5;
         en_maint5.pNext = std::ptr::null_mut();
+        let mut en_fsr = q_fsr;
+        en_fsr.pNext = std::ptr::null_mut();
         let mut en_as: VkPhysicalDeviceAccelerationStructureFeaturesKHR =
             unsafe { std::mem::zeroed() };
         en_as.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
@@ -1323,6 +1335,26 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_KHR_maintenance5".as_ptr());
             exts.maintenance5 = true;
             chain_en!(en_maint5);
+        }
+        if vrs_wanted
+            && avail_dev_exts.contains("VK_KHR_fragment_shading_rate")
+            && q_fsr.pipelineFragmentShadingRate != 0
+        {
+            enabled_dev_exts.push(c"VK_KHR_fragment_shading_rate".as_ptr());
+            exts.fragment_shading_rate = true;
+            en_fsr.pipelineFragmentShadingRate = q_fsr.pipelineFragmentShadingRate;
+            en_fsr.primitiveFragmentShadingRate = VK_FALSE;
+            en_fsr.attachmentFragmentShadingRate = q_fsr.attachmentFragmentShadingRate;
+            chain_en!(en_fsr);
+            tracing::info!(
+                pipeline = en_fsr.pipelineFragmentShadingRate,
+                attachment = en_fsr.attachmentFragmentShadingRate,
+                "VK_KHR_fragment_shading_rate enabled for [vr] shading_rate"
+            );
+        } else if vrs_wanted {
+            tracing::warn!(
+                "[vr] shading_rate asked for VK_KHR_fragment_shading_rate: the device or driver does not offer pipelineFragmentShadingRate; shading rates stay 1x1"
+            );
         }
         if avail_dev_exts.contains("VK_KHR_device_address_commands") && q_addr_cmds.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_device_address_commands".as_ptr());
@@ -1784,6 +1816,7 @@ impl VkContext {
             sparse_images,
             sparse_images_missing,
             memory_priority = exts.memory_priority,
+            fragment_shading_rate = exts.fragment_shading_rate,
             "initialized unified Vulkan 1.3+ VkContext"
         );
 

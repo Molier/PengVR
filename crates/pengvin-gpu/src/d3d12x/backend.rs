@@ -755,6 +755,8 @@ type PfnCmdSetDepthBias = unsafe extern "system" fn(VkCommandBuffer, f32, f32, f
 pub(crate) type PfnCmdSetFaceU32 = unsafe extern "system" fn(VkCommandBuffer, u32, u32);
 pub(crate) type PfnCmdSetStencilOp = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32, u32, u32);
 pub(crate) type PfnCmdSetSampleMask = unsafe extern "system" fn(VkCommandBuffer, u32, *const u32);
+pub(crate) type PfnCmdSetFragmentShadingRate =
+    unsafe extern "system" fn(VkCommandBuffer, *const VkExtent2D, *const [i32; 2]);
 pub(crate) type PfnCmdSetColorU32s = unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const u32);
 pub(crate) type PfnCmdSetColorBlendEquation = unsafe extern "system" fn(VkCommandBuffer, u32, u32, *const [u32; 6]);
 type PfnCmdCopyBuffer =
@@ -1269,6 +1271,7 @@ pub(crate) struct VkFns {
     pub cmd_set_alpha_to_coverage_enable: PfnCmdSetU32,
     pub cmd_set_logic_op_enable: PfnCmdSetU32,
     pub cmd_set_sample_mask: PfnCmdSetSampleMask,
+    pub cmd_set_fragment_shading_rate: Option<PfnCmdSetFragmentShadingRate>,
     pub cmd_set_quad_mask: Option<crate::vk::ffi::PFN_vkCmdSetQuadMaskPENGVIN>,
     pub cmd_set_color_blend_enable: PfnCmdSetColorU32s,
     pub cmd_set_color_blend_equation: PfnCmdSetColorBlendEquation,
@@ -1626,6 +1629,7 @@ fn load_backend_fns(
         cmd_set_alpha_to_coverage_enable: load!(required c"vkCmdSetAlphaToCoverageEnableEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
         cmd_set_logic_op_enable: load!(required c"vkCmdSetLogicOpEnableEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
         cmd_set_sample_mask: load!(required c"vkCmdSetSampleMaskEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
+        cmd_set_fragment_shading_rate: load!(c"vkCmdSetFragmentShadingRateKHR"),
         cmd_set_quad_mask: load!(c"vkCmdSetQuadMaskPENGVIN"),
         cmd_set_color_blend_enable: load!(required c"vkCmdSetColorBlendEnableEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
         cmd_set_color_blend_equation: load!(required c"vkCmdSetColorBlendEquationEXT" => "VK_EXT_extended_dynamic_state3 or VK_EXT_shader_object"),
@@ -2665,6 +2669,12 @@ impl VkBackend {
     /// The card's own per-pixel sample mask, where the translation does not read it as a push word.
     pub(crate) fn quad_mask_on_card(&self) -> Option<crate::vk::ffi::PFN_vkCmdSetQuadMaskPENGVIN> {
         self.fns.cmd_set_quad_mask.filter(|_| !self.shader_target.quad_mask_word)
+    }
+
+    /// VK_KHR_fragment_shading_rate enabled on this device and its per-draw command resolved.
+    pub(crate) fn fragment_shading_rate(&self) -> bool {
+        self.ctx.extensions.fragment_shading_rate
+            && self.fns.cmd_set_fragment_shading_rate.is_some()
     }
 
     /// The console's rect list is drawn as triangles behind a geometry stage of ours.
