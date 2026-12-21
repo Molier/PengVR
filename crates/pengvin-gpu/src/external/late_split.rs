@@ -53,12 +53,16 @@ pub fn projection(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) {
 }
 
 fn projection_from(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) -> Projection {
+    // With inverted depth the title hands the planes over the other way round (measured: near=10000,
+    // far=0.15 with the inverted flag set): the pair is ordered here so that `near` is the near plane.
+    let inverted = flags & FFX_DEPTH_INVERTED != 0;
+    let (near, far) = if inverted && near > far { (far, near) } else { (near, far) };
     Projection {
         near,
         far,
         fov_y,
         metres,
-        inverted: flags & FFX_DEPTH_INVERTED != 0,
+        inverted,
         infinite: flags & FFX_DEPTH_INFINITE != 0,
     }
 }
@@ -465,5 +469,20 @@ mod tests {
     #[test]
     fn push_layout_matches_the_shader() {
         assert_eq!(size_of::<Push>(), 40);
+    }
+
+    #[test]
+    fn inverted_depth_planes_arrive_swapped_and_are_ordered() {
+        // What the title hands over, as logged on a run: near=10000, far=0.15, flags = HDR | inverted.
+        let q = projection_from(10000.0, 0.15, 0.6, 0.0, 9);
+        assert!(q.inverted && !q.infinite);
+        assert_eq!((q.near, q.far), (0.15, 10000.0));
+        let (a, b) = vixr_core::stereo::late_split::depth_terms(&q);
+        // Depth 1 at the near plane, 0 at the far plane.
+        assert!((a + b / 0.15 - 1.0).abs() < 1e-4);
+        assert!((a + b / 10000.0).abs() < 1e-4);
+        // An already ordered pair is left alone.
+        let r = projection_from(0.15, 10000.0, 0.6, 1.0, 9);
+        assert_eq!((r.near, r.far), (0.15, 10000.0));
     }
 }
