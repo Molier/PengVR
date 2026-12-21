@@ -42,3 +42,4 @@
 # [vr]
 # two_pass = "freeze"            # VI-XR kill tests, flat: "off", "freeze" (every other title frame on a frozen clock, K1) or "phases" (render-phase driver twice per tick, K2); default: "off"
 # two_pass_clock = "adaptive"    # with "freeze": "off" logs the title clock's ratio to wall time, "adaptive" steers it to 1; default: "off"
+# shading_rate = "title"         # fragment shading rate: "off" (upstream, every pixel shaded), "title" (translate the title's RSSetShadingRate) or "fovea_test" (main-resolution passes at 2x2, plumbing test); default: "off"

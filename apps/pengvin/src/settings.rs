@@ -1125,6 +1125,9 @@ pengvin_core::section! {
         #[title = "Clock control for two_pass freeze"]
         #[help = "Off logs the title clock's ratio to wall time; adaptive scales the live tick's clock towards 1 (egali's controller)."]
         pub two_pass_clock: pengvin_loader::stereo::TwoPassClock = pengvin_loader::stereo::TwoPassClock::Off,
+        #[title = "Fragment shading rate"]
+        #[help = "'off' keeps upstream (every pixel shaded); 'title' translates the title's variable-rate shading calls; 'fovea_test' ignores the title's rate and shades main-resolution passes at 2x2 to prove the pipeline. Default: off."]
+        pub shading_rate: pengvin_gpu::settings::VrShadingRate = pengvin_gpu::settings::VrShadingRate::Off,
     }
 }
 
@@ -2123,6 +2126,7 @@ fn gpu_settings(s: &Settings, decided: &Decided) -> pengvin_gpu::settings::Setti
         rdna1_stream_pushes: s.run.rdna1_stream_pushes,
         rdna1_compact_streams: s.run.rdna1_compact_streams,
         card: s.driver.gpu,
+        shading_rate: s.vr.shading_rate,
     }
 }
 
@@ -2756,6 +2760,26 @@ mod tests {
         let display = resolve(Some(&file), None, &[]).expect("resolves").settings.display;
         assert_eq!(display.output, Some(Output::Size(2560, 1440)));
         assert_eq!(display.upscaler, Upscaler::Title);
+    }
+
+    #[test]
+    fn vr_shading_rate_defaults_off_and_parses_via_set_flag() {
+        use pengvin_gpu::settings::VrShadingRate;
+        let defaults = Settings::default();
+        assert_eq!(defaults.vr.shading_rate, VrShadingRate::Off);
+        assert_eq!(pengvin_gpu::settings::Settings::for_tools().shading_rate, VrShadingRate::Off);
+        for (text, want) in [
+            ("vr.shading_rate=off", VrShadingRate::Off),
+            ("vr.shading_rate=title", VrShadingRate::Title),
+            ("vr.shading_rate=fovea_test", VrShadingRate::FoveaTest),
+        ] {
+            let flag = Flag::set(text).expect("vr.shading_rate flag parses");
+            let mut settings = Settings::default();
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+            assert_eq!(settings.vr.shading_rate, want, "{text}");
+            let child: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(child.vr.shading_rate, want, "{text}");
+        }
     }
 
     #[test]

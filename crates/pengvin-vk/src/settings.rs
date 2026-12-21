@@ -65,7 +65,28 @@ pub struct Settings {
     /// `dev.benchmark_allow_fg`: keep frame generation running during benchmark present sampling.
     pub benchmark_allow_fg: bool,
     pub card: Option<Card>,
+    /// `[vr] shading_rate`: fragment shading rate source. `Off` (default) requests no extension.
+    pub shading_rate: VrShadingRate,
 }
+
+/// `[vr] shading_rate`: how variable-rate shading gets its per-draw rates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VrShadingRate {
+    /// As upstream: every pixel shaded, the title's calls warn once.
+    #[default]
+    Off,
+    /// Request VK_KHR_fragment_shading_rate and translate the title's RSSetShadingRate.
+    Title,
+    /// Ignore the title's rate: shade main-resolution passes at 2x2 to prove the plumbing.
+    FoveaTest,
+}
+
+pengvin_core::choices!(VrShadingRate {
+    VrShadingRate::Off => "Off",
+    VrShadingRate::Title => "Title",
+    VrShadingRate::FoveaTest => "Fovea test",
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(into = "String", try_from = "String")]
@@ -358,6 +379,7 @@ impl Settings {
             upscaler_capture: None,
             benchmark_allow_fg: false,
             card: None,
+            shading_rate: VrShadingRate::default(),
         }
     }
 }
