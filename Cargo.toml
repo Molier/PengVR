@@ -42,6 +42,7 @@ pengvin-win32 = { path = "crates/pengvin-win32" }
 pengvin-linux = { path = "crates/pengvin-linux" }
 rico = { path = "crates/rico" }
 pengvin-probe = { path = "crates/pengvin-probe" }
+pengvin-xr = { path = "crates/pengvin-xr" }
 pengvin-profile = { path = "crates/pengvin-profile" }
 pengvin-gui = { path = "crates/pengvin-gui" }
 

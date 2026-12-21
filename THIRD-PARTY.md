@@ -661,3 +661,13 @@ Design ideas and tuning numbers only (no code, no licence to reuse code under, s
 GTAVXR — `src/comfort/physical_crouch.rs`, `src/interact/ads.rs`, `src/interact/arbiter.rs`,
 `src/interact/handoff.rs`, `src/interact/pull.rs`, `src/interact/reload.rs`, `src/motion/aim.rs`,
 `src/motion/holster.rs`, `src/motion/pointer.rs`, `src/haptics.rs`, `src/ui/wrist.rs`.
+
+## pengvin-xr (`crates/pengvin-xr`)
+
+`crates/pengvin-xr` is VI-XR's OpenXR/Vulkan layer (GPL-3.0-or-later, own code, no code
+copied in). It depends on `openxr` (the `openxrs` project,
+<https://github.com/Ralith/openxrs>, dual MIT/Apache-2.0, copyright the openxrs
+contributors), pinned to `=0.23.0` in `Cargo.lock`, built with `default-features = false,
+features = ["loaded"]` so the OpenXR loader is dlopen'd at run time and no runtime is
+statically linked. `ash` (already used by `crates/pengvin-experiments`, same MIT/Apache-2.0
+dual licence) is reused unchanged at the version the workspace already locks.
