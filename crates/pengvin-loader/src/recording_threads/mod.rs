@@ -1422,7 +1422,44 @@ mod runtime {
         });
         let original: extern "win64" fn(usize, usize, usize, usize) -> u64 =
             unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-        original(list, b, c, d)
+        // VI-XR: `[vr] two_pass = "phases"` may call the driver a second time; otherwise one call.
+        crate::stereo::run_phases(original, list, b, c, d)
+    }
+
+    static RUN_PHASES_ALONE: AtomicUsize = AtomicUsize::new(0);
+
+    extern "win64" fn run_phases_alone(list: usize, b: usize, c: usize, d: usize) -> u64 {
+        let original: extern "win64" fn(usize, usize, usize, usize) -> u64 =
+            unsafe { std::mem::transmute(RUN_PHASES_ALONE.load(Ordering::Acquire)) };
+        crate::stereo::run_phases(original, list, b, c, d)
+    }
+
+    /// VI-XR: the render-phase driver detoured on its own, for `[vr] two_pass = "phases"` when
+    /// [`install`] does not run (recording threads not raised); every call goes through
+    /// [`crate::stereo::run_phases`].
+    ///
+    /// # Safety
+    /// `base` is the mapped image whose hash is `blake3_hex`, [`install`] has not placed the
+    /// driver's detour, and no title thread runs yet.
+    pub unsafe fn detour_run_phases(blake3_hex: &str, base: usize) -> Result<(), String> {
+        let s =
+            for_build(blake3_hex).ok_or("the render-phase driver is not known for this build")?;
+        let end = unsafe { relocate::function_ends(base, &[s.run_phases as u32]) }[0]
+            .ok_or_else(|| format!("title+{:#x} is no function of the image", s.run_phases))?;
+        unsafe {
+            replay::detour_found(
+                base + s.run_phases,
+                base + end as usize,
+                run_phases_alone as *const () as usize,
+                &RUN_PHASES_ALONE,
+            )
+        }
+        .map_err(|e| {
+            format!(
+                "frame_run_render_phases at title+{:#x} not placed: {e}",
+                s.run_phases
+            )
+        })
     }
 
     static RESET: AtomicUsize = AtomicUsize::new(0);
@@ -2080,4 +2117,4 @@ mod runtime {
     }
 }
 
-pub use runtime::install;
+pub use runtime::{detour_run_phases, install};

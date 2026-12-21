@@ -545,6 +545,9 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     // VI-XR: `[vr] two_pass`, the kill tests K1 and K2; with the default `off` nothing is placed.
     let vr = &crate::settings::get().vr;
     if unsafe { pengvin_loader::stereo::install(&hash, base, vr.two_pass, vr.two_pass_clock) }? {
+        if vr.two_pass == pengvin_loader::stereo::TwoPass::Phases && threads <= pengvin_loader::recording_threads::BUILT {
+            unsafe { pengvin_loader::recording_threads::detour_run_phases(&hash, base) }.map_err(anyhow::Error::msg)?;
+        }
         println!("two_pass       {:?} ({})", vr.two_pass, pengvin_loader::stereo::places(vr.two_pass).join(", "));
     }
     if let Some(workers) = dev.streaming_budget.map(|w| w.get()) {
