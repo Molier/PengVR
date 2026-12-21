@@ -1,6 +1,6 @@
 [package]
 name = "vixr-core"
-description = "Host-testable pure VR math, gaze filtering, foveated VRS tile generation, and controller/runtime policy for VI-XR."
+description = "Host-independent core of VI-XR: pure VR math, foveated VRS tile maps, stereo modes, interaction ABI, motion and comfort policy."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
