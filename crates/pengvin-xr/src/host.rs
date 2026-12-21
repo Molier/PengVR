@@ -23,7 +23,20 @@ pub fn fallback(error: impl std::fmt::Display) {
 impl Binding {
     /// # Safety
     /// The Vulkan loader behind `get_proc` must stay loaded through session teardown.
-    pub unsafe fn discover(get_proc: ProcAddr, api: u32) -> Result<Self, XrError> {
+    ///
+    /// Returns the `Binding` together with the Vulkan `apiVersion` the caller must put in
+    /// `VkApplicationInfo` for the instance/device it asks this binding to create. That is
+    /// `api` clamped down to the runtime's own tested ceiling
+    /// (`xrGetVulkanGraphicsRequirements2KHR`'s `maxApiVersionSupported`), never the raw `api`
+    /// the host would otherwise pick. SteamVR's Linux OpenXR runtime (`vrclient.so`) only
+    /// exercises its Vulkan interop up to that reported ceiling; asking it to create (or bind)
+    /// Vulkan objects under a newer `apiVersion` than it was tested against makes it take an
+    /// internal allocation path that can fail without checking the `VkResult`, later handing a
+    /// `VK_NULL_HANDLE` `VkDeviceMemory` into `vkBindBufferMemory2` on our device inside
+    /// `xrBeginFrame` (SIGSEGV in `radv_BindBufferMemory2`, si_addr 0x90 == `mem->alloc_size` on
+    /// a null `mem`; see CRASH-X1.md). Respect the runtime's advertised range instead of only
+    /// enforcing the floor.
+    pub unsafe fn discover(get_proc: ProcAddr, api: u32) -> Result<(Self, u32), XrError> {
         let entry = instance::load_entry()?;
         let offered = instance::available_extensions(&entry)?;
         let (instance, _) = instance::create_instance(&entry, &offered, "PengVIn")?;
@@ -39,14 +52,25 @@ impl Binding {
         if version < req.min_api_version_supported {
             return Err(XrError::Unsupported("Vulkan version below runtime minimum"));
         }
+        let clamped = if version > req.max_api_version_supported {
+            let max = req.max_api_version_supported;
+            tracing::warn!(host = %version, tested_max = %max,
+                "vr.openxr: clamping Vulkan apiVersion to the runtime's tested maximum");
+            vk::make_api_version(0, max.major() as u32, max.minor() as u32, 0)
+        } else {
+            api
+        };
         // SAFETY: identical Vulkan system ABI, including dispatchable handle width.
         let gipa =
             unsafe { std::mem::transmute::<ProcAddr, vk::PFN_vkGetInstanceProcAddr>(get_proc) };
-        Ok(Self {
-            instance,
-            system,
-            gipa,
-        })
+        Ok((
+            Self {
+                instance,
+                system,
+                gipa,
+            },
+            clamped,
+        ))
     }
 
     /// # Safety
