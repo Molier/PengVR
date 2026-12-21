@@ -358,7 +358,8 @@ unsafe fn after(i: usize, cam: usize) {
             dwell.hip()
         })
     };
-    if let Some(nv) = remap(v, hip.unwrap_or(v), config::fov_degrees(row)) {
+    // The headset's view is one angle for every zoom: narrower would be a smaller window, not a closer look.
+    if let Some(nv) = crate::vr_camera::vfov().or_else(|| remap(v, hip.unwrap_or(v), config::fov_degrees(row))) {
         // SAFETY: as above.
         unsafe { p.write_volatile(nv) };
     }

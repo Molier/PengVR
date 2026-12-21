@@ -39,6 +39,7 @@ mod title;
 mod upscaler_replay;
 mod tree_lod;
 mod vignette;
+mod vr_camera;
 
 use std::os::fd::RawFd;
 use std::path::PathBuf;

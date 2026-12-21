@@ -1,0 +1,248 @@
+// The hooked routine, its address and prologue, and the camera frame's layout are from egaliTechnology/larp-vr,
+// crates/larp-hle/src/vrcam.rs at 9ead949 (GPL-3.0). See THIRD-PARTY.md and docs-vixr/XR-CAMERA.md.
+//! The headset on the title's camera: `[vr] camera_fov` and `head_pose`.
+//!
+//! Each frame the title copies its published camera frame to the stack and hands the copy to
+//! `CViewportGame::PropagateFromCamFrame`, which makes the viewport the frame is drawn with. The hook changes that copy
+//! first. The published frame and the camera objects keep the title's values, so aiming and the next frame's camera do
+//! not see the head, and nothing adds up from frame to frame. Every camera passes here, scripted shots too.
+//!
+//! | camera frame | what                                              |
+//! |--------------|---------------------------------------------------|
+//! | +0x00        | right, forward, up: unit f32x3, 16 bytes apart    |
+//! | +0x30        | position, f32x3, world metres, Z up               |
+//! | +0x50        | vertical field of view, degrees                   |
+//! | +0x54        | near plane, metres                                |
+//!
+//! The gameplay cameras' field of view is also written where the pause menu's rows are
+//! (`pengvin_menu::gameplay_fov`), so it holds without this hook.
+
+#![allow(unsafe_code)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, Once};
+use std::time::Instant;
+
+use pengvin_loader::settings::settings;
+use pengvin_loader::stereo::{CameraBase, CameraFov, LateSplit};
+use pengvin_xr::head;
+use vixr_core::comfort::recenter::quat_to_ypr;
+use vixr_core::stereo::camera::{self, Base, Basis};
+
+const PROPAGATE: usize = 0x04A2_47E0;
+/// `push r14; push rsi; push rdi; push rbx; sub rsp, 48h`.
+const PROLOGUE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48];
+const POSITION_AT: usize = 0x30;
+const VFOV_AT: usize = 0x50;
+const NEAR_AT: usize = 0x54;
+
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+/// The fields of a camera frame the headset changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Frame {
+    rows: Basis,
+    position: [f32; 3],
+    vfov: f32,
+    near: f32,
+}
+
+/// The vertical field of view (degrees) the title's cameras get for the headset; `None` leaves them the title's.
+pub fn vfov() -> Option<f32> {
+    let s = settings();
+    if !s.openxr || s.camera_fov != CameraFov::Eyes {
+        return None;
+    }
+    let (eyes, aspect) = head::screen()?;
+    let ipd_m = s.late_split_ipd_mm.max(0.0) / 1000.0;
+    camera::cover_width_vfov_deg(&eyes, aspect, ipd_m, s.camera_margin_deg)
+}
+
+/// Whether the head goes on the camera. Only with the eyes that take it back out: else it would shake the window.
+fn head_on(s: &pengvin_loader::settings::Settings) -> bool {
+    s.openxr && s.late_split == LateSplit::Sbs && s.head_pose.any()
+}
+
+/// `frame` seen from the recentred `head`; `None` when its rows are no camera.
+fn turned(frame: &Frame, keep: Base, head: &head::Pose, moves: bool) -> Option<Frame> {
+    let base = camera::base(&frame.rows, keep)?;
+    let (rows, by) = camera::compose(&base, head.orientation, if moves { head.position } else { [0.0; 3] });
+    Some(Frame { rows, position: std::array::from_fn(|i| frame.position[i] + by[i]), ..*frame })
+}
+
+#[derive(Default)]
+struct Stats {
+    since: Option<Instant>,
+    frames: u32,
+    posed: u32,
+    no_head: u32,
+    no_camera: u32,
+}
+
+static STATS: Mutex<Stats> = Mutex::new(Stats { since: None, frames: 0, posed: 0, no_head: 0, no_camera: 0 });
+
+fn apply(frame: &mut Frame) {
+    let s = settings();
+    let title = *frame;
+    let wide = vfov();
+    if let Some(wide) = wide {
+        frame.vfov = wide;
+    }
+    let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    stats.frames += 1;
+    let moves = s.head_pose == pengvin_loader::stereo::HeadPose::Full;
+    let sample = head_on(s).then(|| head::sample(moves)).flatten();
+    if let Some(sample) = &sample {
+        let keep = match s.camera_base {
+            CameraBase::Level => Base::Level,
+            CameraBase::Pitch => Base::Pitch,
+            CameraBase::Full => Base::Full,
+        };
+        if let Some(seen) = turned(frame, keep, &sample.recentred, moves) {
+            *frame = seen;
+            if frame.near.is_finite() && frame.near > 0.0 {
+                frame.near = head::stamp(frame.near, sample.rendered);
+            }
+            stats.posed += 1;
+        } else {
+            stats.no_camera += 1;
+        }
+    } else if head_on(s) {
+        stats.no_head += 1;
+    }
+    let since = *stats.since.get_or_insert_with(Instant::now);
+    if since.elapsed().as_secs_f64() < 1.0 {
+        return;
+    }
+    let Stats { frames, posed, no_head, no_camera, .. } =
+        std::mem::replace(&mut *stats, Stats { since: Some(Instant::now()), ..Stats::default() });
+    drop(stats);
+    let at = sample.map(|sample| sample.recentred);
+    let [yaw, pitch, roll] = at.map_or([0.0; 3], |at| {
+        let (yaw, pitch, roll) = quat_to_ypr(at.orientation);
+        [yaw, pitch, roll].map(f32::to_degrees)
+    });
+    let held = wide.and_then(|w| Some(camera::held_height(&head::screen()?.0, w)));
+    tracing::info!(frames, posed, no_head, no_camera, title_vfov_deg = title.vfov, vfov_deg = frame.vfov,
+        held_up_down = ?held, head_yaw = yaw, head_pitch = pitch, head_roll = roll,
+        head_at = ?at.map(|at| at.position), title_forward = ?title.rows[1], forward = ?frame.rows[1],
+        near = frame.near, "vr.camera: per second");
+}
+
+type Propagate = unsafe extern "win64" fn(*mut u8, usize, usize, usize) -> u64;
+
+unsafe extern "win64" fn hook(frame: *mut u8, cam: usize, viewport: usize, d: usize) -> u64 {
+    if frame as usize > 0x1_0000 {
+        let row = |i: usize| frame.wrapping_add(16 * i).cast::<[f32; 3]>();
+        let float = |at: usize| frame.wrapping_add(at).cast::<f32>();
+        // SAFETY: the title's own camera frame on its stack, valid for the call, which reads all of these fields.
+        unsafe {
+            let title = Frame {
+                rows: [row(0).read_unaligned(), row(1).read_unaligned(), row(2).read_unaligned()],
+                position: frame.add(POSITION_AT).cast::<[f32; 3]>().read_unaligned(),
+                vfov: float(VFOV_AT).read_unaligned(),
+                near: float(NEAR_AT).read_unaligned(),
+            };
+            let mut seen = title;
+            apply(&mut seen);
+            if seen != title {
+                for (i, r) in seen.rows.iter().enumerate() {
+                    row(i).write_unaligned(*r);
+                }
+                frame.add(POSITION_AT).cast::<[f32; 3]>().write_unaligned(seen.position);
+                float(VFOV_AT).write_unaligned(seen.vfov);
+                float(NEAR_AT).write_unaligned(seen.near);
+            }
+        }
+        static FIRST: Once = Once::new();
+        FIRST.call_once(|| tracing::info!("vr.camera: the title's first camera frame passed the hook"));
+    }
+    // SAFETY: set by the detour before the hook can be reached; the title's arguments, passed on.
+    unsafe {
+        let original: Propagate = std::mem::transmute(ORIGINAL.load(Ordering::Acquire));
+        original(frame, cam, viewport, d)
+    }
+}
+
+/// Puts the headset's hooks in, when `[vr]` asks for any.
+///
+/// # Safety
+/// `base` is the title's image, `size` bytes, mapped, and none of its code has run yet.
+pub unsafe fn install(base: usize, size: usize) {
+    let s = settings();
+    if !s.openxr {
+        return;
+    }
+    if s.late_split == LateSplit::Sbs {
+        // Before the title's first upscaling, for the menus ahead of it.
+        pengvin_gpu::external::late_split::install_headset();
+    } else if s.head_pose.any() || s.flat_quad {
+        tracing::warn!("vr.camera: head_pose and flat_quad need vr.late_split=sbs; nothing is shown in the headset");
+    }
+    if s.camera_fov == CameraFov::Title && !head_on(s) {
+        return;
+    }
+    if PROPAGATE + PROLOGUE.len() > size {
+        tracing::warn!(size, "vr.camera: another build's image; the title's camera is left alone");
+        return;
+    }
+    // SAFETY: by contract; the detour compares the prologue, which is whole instructions without relative operands.
+    match unsafe { pengvin_loader::detour::detour(base + PROPAGATE, &PROLOGUE, &[], hook as *const () as usize, &ORIGINAL) } {
+        Ok(()) => tracing::info!(at = format_args!("title+{PROPAGATE:#x}"), fov = ?s.camera_fov, head = ?s.head_pose,
+            base = ?s.camera_base, margin_deg = s.camera_margin_deg, "vr.camera: hooked"),
+        Err(why) => tracing::warn!(%why, "vr.camera: not hooked; no head pose, and field of view on gameplay cameras only"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TITLE: Frame = Frame {
+        rows: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        position: [100.0, -200.0, 30.0],
+        vfov: 49.55,
+        near: 0.15,
+    };
+
+    #[test]
+    fn a_head_turned_left_and_leaning_ahead_does_so_on_the_titles_camera() {
+        let (s, c) = 45f32.to_radians().sin_cos();
+        let head = head::Pose { orientation: [0.0, s, 0.0, c], position: [0.0, 0.0, -0.2] };
+        let seen = turned(&TITLE, Base::Level, &head, true).unwrap();
+        // Facing east, a quarter turn left is north; ahead stays east.
+        for (got, want) in [(seen.rows[1], [0.0, 1.0, 0.0]), (seen.position, [100.2, -200.0, 30.0])] {
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{got:?}");
+        }
+        assert_eq!((seen.vfov, seen.near), (TITLE.vfov, TITLE.near));
+        assert_eq!(turned(&TITLE, Base::Level, &head, false).unwrap().position, TITLE.position);
+        assert_eq!(turned(&Frame { rows: [[0.0; 3]; 3], ..TITLE }, Base::Level, &head, true), None);
+    }
+
+    #[test]
+    fn without_a_headset_the_camera_is_the_titles() {
+        let mut frame = TITLE;
+        apply(&mut frame);
+        assert_eq!(frame, TITLE);
+        assert_eq!(vfov(), None);
+    }
+
+    /// Stands in for the title's routine: what it is called with.
+    unsafe extern "win64" fn viewport(frame: *mut u8, cam: usize, vp: usize, d: usize) -> u64 {
+        // SAFETY: the test's frame.
+        let vfov = unsafe { frame.add(VFOV_AT).cast::<f32>().read_unaligned() };
+        u64::from(vfov.to_bits()) + (cam + vp + d) as u64
+    }
+
+    #[test]
+    fn the_hook_passes_everything_on() {
+        ORIGINAL.store(viewport as *const () as usize, Ordering::Release);
+        let mut frame = [0f32; 48];
+        frame[VFOV_AT / 4] = 49.55;
+        let before = frame;
+        // SAFETY: a frame of the layout above.
+        let got = unsafe { hook(frame.as_mut_ptr().cast(), 1, 2, 3) };
+        assert_eq!(got, u64::from(49.55f32.to_bits()) + 6);
+        assert_eq!(frame, before);
+    }
+}

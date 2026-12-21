@@ -4592,6 +4592,7 @@ dependencies = [
  "pengvin-profile",
  "pengvin-shader",
  "pengvin-win32",
+ "pengvin-xr",
  "pulldown-cmark",
  "rico",
  "rustix 1.1.6",
@@ -4603,6 +4604,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
+ "vixr-core",
  "walkdir",
 ]
 
@@ -4882,6 +4884,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
+ "vixr-core",
 ]
 
 [[package]]

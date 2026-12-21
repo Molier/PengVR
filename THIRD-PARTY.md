@@ -671,3 +671,15 @@ contributors), pinned to `=0.23.0` in `Cargo.lock`, built with `default-features
 features = ["loaded"]` so the OpenXR loader is dlopen'd at run time and no runtime is
 statically linked. `ash` (already used by `crates/pengvin-experiments`, same MIT/Apache-2.0
 dual licence) is reused unchanged at the version the workspace already locks.
+
+## VI-XR title camera (`apps/pengvin/src/vr_camera.rs`)
+
+From egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
+`crates/larp-hle/src/vrcam.rs`: the address and prologue of `CViewportGame::PropagateFromCamFrame` in title build
+1.0.2.1, the layout of the camera frame it takes, and yaw from the game with the head on top.
+`crates/pengvin-xr/src/head.rs` tags frames through the low bits of the near plane as larp-vr's
+`crates/larp-gpu/src/vr/mod.rs` does. The code is written anew.
+
+The camera's axes (right, forward, up rows, Z up) were checked against Villain-FPS
+(<https://github.com/Villain-GH/Villain-FPS>, GPL-3.0, `src/drivecam/game.rs`) and through it fp-drivecam
+(MIT, Copyright (c) 2026 reqlay), and against LeonidaFPV (GPL-3.0, `fpvhost/fpvhost.c`). No code is taken from them.
