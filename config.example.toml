@@ -38,3 +38,7 @@
 #
 # [title]
 # mods = "/path/to/mods"                  # loads native Linux mods from this folder (see mods/mods.md); default: ~/.local/share/PengVIn/mods (under $XDG_DATA_HOME when that is set)
+#
+# [vr]
+# two_pass = "freeze"            # VI-XR kill tests, flat: "off", "freeze" (every other title frame on a frozen clock, K1) or "phases" (render-phase driver twice per tick, K2); default: "off"
+# two_pass_clock = "adaptive"    # with "freeze": "off" logs the title clock's ratio to wall time, "adaptive" steers it to 1; default: "off"

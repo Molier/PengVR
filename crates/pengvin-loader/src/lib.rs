@@ -47,6 +47,7 @@ pub mod mods;
 pub mod screens;
 pub mod script_hook;
 pub mod settings;
+pub mod stereo;
 pub mod gate_store;
 pub mod crash;
 pub mod flight_check;
