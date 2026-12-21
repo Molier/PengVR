@@ -132,9 +132,77 @@ pub fn eye_rect(source: [u32; 2], focal_px: f32, [left, right, up, down]: [f32; 
     (rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0).then_some(rect)
 }
 
+/// [`eye_rect`] for an eye turned against the source picture: rows of the 3x3 matrix that takes an eye pixel centre
+/// `(x, y, 1)` to the source pixel, times a weight that is positive in front of the source camera. `turn` rotates a ray
+/// of the eye into the source camera (`orient::dst_to_src`). The fourth lanes pad the rows for the shader.
+pub fn eye_homography(
+    source: [u32; 2],
+    focal_px: f32,
+    [left, right, up, down]: [f32; 4],
+    out: [u32; 2],
+    turn: [f32; 4],
+) -> Option<[[f32; 4]; 3]> {
+    eye_rect(source, focal_px, [left, right, up, down])?;
+    if out.contains(&0) {
+        return None;
+    }
+    let [cx, cy] = source.map(|n| n as f32 * 0.5);
+    // Linear in the pixel: what one pixel right, one down and the constant add to the eye's ray.
+    let columns = [
+        [(right - left) / out[0] as f32, 0.0, 0.0],
+        [0.0, (down - up) / out[1] as f32, 0.0],
+        [left, up, -1.0],
+    ]
+    .map(|ray| {
+        let [x, y, z] = super::orient::qrot(turn, ray);
+        [focal_px * x - cx * z, -focal_px * y - cy * z, -z]
+    });
+    let rows: [[f32; 4]; 3] = std::array::from_fn(|r| [columns[0][r], columns[1][r], columns[2][r], 0.0]);
+    rows.as_flattened().iter().all(|v| v.is_finite()).then_some(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(m: &[[f32; 4]; 3], x: f32, y: f32) -> [f32; 3] {
+        let [u, v, w] = [0, 1, 2].map(|r| m[r][0] * x + m[r][1] * y + m[r][2]);
+        [u / w, v / w, w]
+    }
+
+    #[test]
+    fn an_unturned_eye_reads_its_rectangle() {
+        let (source, tangents) = ([2560, 1440], [-1.6, 1.2, 1.1, -1.7]);
+        let rect = eye_rect(source, 600.0, tangents).unwrap();
+        let m = eye_homography(source, 600.0, tangents, [2048, 1024], [0.0, 0.0, 0.0, 1.0]).unwrap();
+        for (x, y) in [(0.5, 0.5), (1024.0, 512.0), (2047.5, 1000.5)] {
+            let [u, v, w] = at(&m, x, y);
+            assert!((u - (rect[0] + rect[2] * x / 2048.0)).abs() < 0.01, "{u}");
+            assert!((v - (rect[1] + rect[3] * y / 1024.0)).abs() < 0.01, "{v}");
+            assert!((w - 1.0).abs() < 1e-6);
+        }
+        assert!(eye_homography(source, 600.0, tangents, [0, 1024], [0.0, 0.0, 0.0, 1.0]).is_none());
+        assert!(eye_homography(source, 600.0, tangents, [1, 1], [f32::NAN; 4]).is_none());
+    }
+
+    #[test]
+    fn a_head_that_turned_on_reads_the_picture_further_that_way() {
+        use crate::stereo::orient::dst_to_src;
+        let half = 5f32.to_radians();
+        let (left, up) = ([0.0, half.sin(), 0.0, half.cos()], [half.sin(), 0.0, 0.0, half.cos()]);
+        let still = [0.0, 0.0, 0.0, 1.0];
+        let middle = |now| {
+            let m = eye_homography([1000, 1000], 500.0, [-1.0, 1.0, 1.0, -1.0], [100, 100], dst_to_src(still, now));
+            at(&m.unwrap(), 50.0, 50.0)
+        };
+        let shift = 500.0 * 10f32.to_radians().tan();
+        let [u, v, _] = middle(left);
+        assert!((u - (500.0 - shift)).abs() < 0.01 && (v - 500.0).abs() < 0.01, "{u} {v}");
+        let [u, v, _] = middle(up);
+        assert!((u - 500.0).abs() < 0.01 && (v - (500.0 - shift)).abs() < 0.01, "{u} {v}");
+        // Facing away, nothing is read.
+        assert!(middle([0.0, 1.0, 0.0, 0.0])[2] < 0.0);
+    }
 
     #[test]
     fn asymmetric_eye_keeps_the_forward_ray_and_exposes_missing_edges() {

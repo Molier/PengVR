@@ -4,6 +4,7 @@
 //! No Windows or D3D12 types; no `unsafe`.
 
 pub mod aer;
+pub mod camera;
 pub mod cant;
 pub mod coverage;
 pub mod depth_plus;
