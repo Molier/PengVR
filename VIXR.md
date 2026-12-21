@@ -27,7 +27,7 @@ one commit per call site, so a rebase shows conflicts per seam.
 | `seam(upscaler):` | `crates/pengvin-hle/src/modules/fidelityfx.rs` session per eye | not started |
 | `seam(vrs):` | `crates/pengvin-gpu/src/d3d12x/list.rs` shading rate | not started |
 | `seam(stereo):` | loader: second pass per simulation tick | not started |
-| `seam(camera):` | head pose into the title camera | not started |
+| `seam(camera):` | `apps/pengvin/src/vr_camera.rs` (title hook), one line each in `title.rs` and `pengvin_menu/gameplay_fov.rs`: field of view and head pose on the title camera ([design](docs-vixr/XR-CAMERA.md)) | in, not run against the title |
 | `seam(settings):` | `[vr]` settings table, sandbox binds for the OpenXR runtime | not started |
 
 ## Build and test
