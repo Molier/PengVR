@@ -1153,6 +1153,21 @@ pengvin_core::section! {
         #[title = "Late split search (pixels)"]
         #[help = "Largest per-eye shift searched, in output pixels (at most 256)."]
         pub late_split_max_px: u32 = 96,
+        #[title = "Camera field of view"]
+        #[help = "With openxr on, eyes makes the title draw as wide as both eyes see; without it the picture is a small window. The output's shape decides how much height is drawn."]
+        pub camera_fov: pengvin_loader::stereo::CameraFov = pengvin_loader::stereo::CameraFov::Title,
+        #[title = "Camera margin (degrees)"]
+        #[help = "Drawn beyond the eyes' width on each side, for the head turning while a frame is made. Used with camera_fov eyes."]
+        pub camera_margin_deg: f32 = 3.0,
+        #[title = "Head on the camera"]
+        #[help = "With openxr on and late_split sbs, turns (rotation) or turns and moves (full) the title's camera with the head. Aiming stays with the title's own camera."]
+        pub head_pose: pengvin_loader::stereo::HeadPose = pengvin_loader::stereo::HeadPose::Off,
+        #[title = "Camera under the head"]
+        #[help = "What of the title's camera the head is added to: level (heading only), pitch (heading and pitch) or full (roll too)."]
+        pub camera_base: pengvin_loader::stereo::CameraBase = pengvin_loader::stereo::CameraBase::Level,
+        #[title = "Menus as a flat screen"]
+        #[help = "With openxr on and late_split sbs, shows frames without a 3D picture as a screen two metres ahead."]
+        pub flat_quad: bool = false,
     }
 }
 
@@ -2033,6 +2048,11 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         late_split_holes: s.vr.late_split_holes,
         late_split_ipd_mm: s.vr.late_split_ipd_mm,
         late_split_max_px: s.vr.late_split_max_px,
+        camera_fov: s.vr.camera_fov,
+        camera_margin_deg: s.vr.camera_margin_deg,
+        head_pose: s.vr.head_pose,
+        camera_base: s.vr.camera_base,
+        flat_quad: s.vr.flat_quad,
     };
     (loader, fly)
 }
@@ -2832,6 +2852,25 @@ mod tests {
         assert_eq!(loader.late_split_holes, LateSplitHoles::Mark);
         assert_eq!(loader.late_split_ipd_mm, 70.0);
         assert_eq!(loader.late_split_max_px, 128);
+    }
+
+    #[test]
+    fn vr_camera_defaults_to_the_titles_and_parses_via_set_flag() {
+        use pengvin_loader::stereo::{CameraBase, CameraFov, HeadPose};
+        let read = |s: &Settings| {
+            let l = loader_settings(s).0;
+            (l.camera_fov, l.camera_margin_deg, l.head_pose, l.camera_base, l.flat_quad)
+        };
+        assert_eq!(read(&Settings::default()), (CameraFov::Title, 3.0, HeadPose::Off, CameraBase::Level, false));
+        let mut settings = Settings::default();
+        for text in
+            ["vr.camera_fov=eyes", "vr.camera_margin_deg=6", "vr.head_pose=full", "vr.camera_base=pitch", "vr.flat_quad=true"]
+        {
+            let flag = Flag::set(text).expect("vr camera flag parses");
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+        }
+        let child: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(read(&child), (CameraFov::Eyes, 6.0, HeadPose::Full, CameraBase::Pitch, true));
     }
 
     #[test]

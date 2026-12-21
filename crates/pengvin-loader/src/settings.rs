@@ -35,6 +35,13 @@ pub struct Settings {
     pub late_split_ipd_mm: f32,
     /// Search clamp, output pixels; 0 means the default.
     pub late_split_max_px: u32,
+    /// `[vr] camera_*`, `head_pose` and `flat_quad`: the headset's view on the title's camera.
+    pub camera_fov: crate::stereo::CameraFov,
+    /// Added on each side of the eyes' width, degrees.
+    pub camera_margin_deg: f32,
+    pub head_pose: crate::stereo::HeadPose,
+    pub camera_base: crate::stereo::CameraBase,
+    pub flat_quad: bool,
 }
 
 /// Host session identity and completed export states.

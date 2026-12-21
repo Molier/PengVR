@@ -87,3 +87,63 @@ pengvin_core::choices!(LateSplitHoles {
     LateSplitHoles::Fill => "Fill",
     LateSplitHoles::Mark => "Mark",
 });
+
+/// `[vr] camera_fov`: how wide the title's cameras see while a headset is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraFov {
+    /// The title's own, or the pause menu's rows.
+    #[default]
+    Title,
+    /// Both eyes' width, with the height the output's shape gives.
+    Eyes,
+}
+
+pengvin_core::choices!(CameraFov {
+    CameraFov::Title => "Title default",
+    CameraFov::Eyes => "Both eyes",
+});
+
+/// `[vr] head_pose`: what of the head goes on the title's camera.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadPose {
+    /// Nothing: the picture is fixed to the head.
+    #[default]
+    Off,
+    /// Where it looks.
+    Rotation,
+    /// Where it looks and where it is.
+    Full,
+}
+
+impl HeadPose {
+    pub fn any(self) -> bool {
+        self != Self::Off
+    }
+}
+
+pengvin_core::choices!(HeadPose {
+    HeadPose::Off => "Off",
+    HeadPose::Rotation => "Rotation",
+    HeadPose::Full => "Rotation and position",
+});
+
+/// `[vr] camera_base`: what of the title's camera the head is added to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraBase {
+    /// Its heading: a level horizon.
+    #[default]
+    Level,
+    /// Its heading and pitch.
+    Pitch,
+    /// All of it, with roll.
+    Full,
+}
+
+pengvin_core::choices!(CameraBase {
+    CameraBase::Level => "Level horizon",
+    CameraBase::Pitch => "Heading and pitch",
+    CameraBase::Full => "Whole camera",
+});
