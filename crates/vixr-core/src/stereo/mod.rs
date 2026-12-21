@@ -8,6 +8,7 @@ pub mod cant;
 pub mod coverage;
 pub mod depth_plus;
 pub mod edge;
+pub mod late_split;
 pub mod orient;
 pub mod tdepth;
 
