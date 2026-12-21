@@ -20,6 +20,7 @@ pub mod capture;
 mod cut;
 pub mod replay;
 pub mod xefg;
+pub(crate) mod xr_depth;
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -961,7 +962,7 @@ fn copy(ctx: &VkContext, cmd: VkCommandBuffer, from: VkImage, to: VkImage, aspec
 }
 
 /// A same-size blit, which also swaps channel order (the swapchain's BGRA against the library's RGBA).
-fn blit(ctx: &VkContext, cmd: VkCommandBuffer, (from, from_layout): (VkImage, VkImageLayout), (to, to_layout): (VkImage, VkImageLayout), size: [u32; 2]) {
+pub(super) fn blit(ctx: &VkContext, cmd: VkCommandBuffer, (from, from_layout): (VkImage, VkImageLayout), (to, to_layout): (VkImage, VkImageLayout), size: [u32; 2]) {
     let layers = VkImageSubresourceLayers { aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 };
     let corners = [VkOffset3D::default(), VkOffset3D { x: size[0] as i32, y: size[1] as i32, z: 1 }];
     let region = VkImageBlit2 {
@@ -1217,6 +1218,7 @@ fn release_inputs() {
 /// buffer right after the upscaling, for the present of this title frame. The images are the title's, in GENERAL.
 /// The copies run in the title's list, before the present that reads them waits for that frame's work.
 pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &crate::upscaler::Image, values: Prepare) {
+    xr_depth::prepare(cmd, depth, values);
     if !active() || crate::frame::pauses_frame_generation() || super::framegen::rate_paused() {
         return;
     }
@@ -1283,6 +1285,7 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
 }
 
 pub fn enqueued(queue: usize, cmds: &[VkCommandBuffer]) {
+    xr_depth::enqueued(queue, cmds);
     if RECORDING.load(Ordering::Acquire) {
         RING_STATE
             .lock()
@@ -1292,12 +1295,14 @@ pub fn enqueued(queue: usize, cmds: &[VkCommandBuffer]) {
 }
 
 pub fn present_enqueued(queue: usize, title_frame: u64) {
+    xr_depth::presented(queue, title_frame);
     if active() {
         RING_STATE.lock().unwrap_or_else(|e| e.into_inner()).presented_on(queue, title_frame);
     }
 }
 
 pub fn submitted(cmds: &[VkCommandBuffer], point: (VkSemaphore, u64)) {
+    xr_depth::submitted(cmds, point);
     if cmds.is_empty() || !RECORDING.load(Ordering::Acquire) {
         return;
     }
