@@ -218,6 +218,8 @@ macro_rules! shaders {
             println!("cargo:rerun-if-changed=build.rs");
             println!("cargo:rerun-if-changed=src/external/e5b9.comp");
             compile("e5b9", "src/external/e5b9.comp", &[], &[]);
+            println!("cargo:rerun-if-changed=src/external/late_split.comp");
+            compile("late_split", "src/external/late_split.comp", &[], &[]);
             println!("cargo:rerun-if-changed=src/d3d12x/radiance.comp");
             compile("radiance", "src/d3d12x/radiance.comp", &[], &[]);
             println!("cargo:rerun-if-changed=src/d3d12x/mesh_grid.comp");

@@ -4658,6 +4658,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "tracing",
+ "vixr-core",
  "zlib-rs",
  "zstd",
 ]

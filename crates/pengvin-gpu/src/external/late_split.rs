@@ -1,0 +1,469 @@
+//! VI-XR late split (E1): after the upscaler, an eye made from the centre view by a depth warp.
+//!
+//! `[vr] late_split` is off by default; then `record` returns at its first line and no command is
+//! recorded, so the title's picture is exactly upstream's. Otherwise, after the upscaler has written
+//! the title's output (and after `after`, so capture and frame generation still see the centre
+//! view), one compute pass reads the output and the title's depth and writes the chosen eye(s) into
+//! an image of our own, which is then blitted (or, for RGB9E5, packed) back into the output.
+//! Maths in `vixr_core::stereo::late_split`. Ours.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use pengvin_loader::stereo::{LateSplit, LateSplitHoles};
+use vixr_core::stereo::late_split::{self as maths, Projection};
+
+use super::{DXGI_R16G16B16A16_FLOAT, DXGI_R32_UINT, Upscale, VK_E5B9G9R9_UFLOAT, blit, handle, own_image};
+use crate::d3d12x::backend::{self, NativeImageHandle};
+use crate::d3d12x::{sync, textures};
+use crate::vk::NativeImage;
+use crate::vk::ffi::*;
+
+const GROUP: u32 = 8;
+const WIGGLE_PERIOD: u64 = 8;
+const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/late_split.raw.spv"));
+const FFX_DEPTH_INVERTED: u32 = 1 << 3;
+const FFX_DEPTH_INFINITE: u32 = 1 << 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Push {
+    out_size: [u32; 2],
+    depth_size: [u32; 2],
+    k: f32,
+    a: f32,
+    max_px: u32,
+    sigma: f32,
+    sbs: u32,
+    mark: u32,
+}
+
+/// The title's projection for the upscaling about to be recorded, set by the upscaler's HLE.
+static PROJECTION: Mutex<Option<(Projection, u32)>> = Mutex::new(None);
+
+/// Remembers the projection of the upscaling being recorded: near, far, vertical fov (radians),
+/// metres per view unit, and the upscaler's context flags (depth inverted / infinite).
+pub fn projection(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) {
+    if pengvin_loader::settings::settings().late_split == LateSplit::Off {
+        return;
+    }
+    let p = projection_from(near, far, fov_y, metres, flags);
+    *PROJECTION.lock().unwrap_or_else(|e| e.into_inner()) = Some((p, flags));
+}
+
+fn projection_from(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) -> Projection {
+    Projection {
+        near,
+        far,
+        fov_y,
+        metres,
+        inverted: flags & FFX_DEPTH_INVERTED != 0,
+        infinite: flags & FFX_DEPTH_INFINITE != 0,
+    }
+}
+
+/// The push constants for one frame, or why there are none. Pure, for the tests.
+fn plan(
+    mode: LateSplit,
+    holes: LateSplitHoles,
+    ipd_mm: f32,
+    max_px: u32,
+    p: &Projection,
+    out: [u32; 2],
+    depth: [u32; 2],
+    frame: u64,
+) -> Result<(Push, maths::Warp), &'static str> {
+    let sigma = match mode {
+        LateSplit::Off => return Err("off"),
+        LateSplit::Eye2 | LateSplit::Sbs => 1.0,
+        LateSplit::Wiggle => maths::wiggle_sign(frame, WIGGLE_PERIOD),
+    };
+    if depth[0] == 0 || depth[1] == 0 {
+        return Err("empty depth");
+    }
+    let ipd = if ipd_mm > 0.0 { ipd_mm } else { maths::DEFAULT_IPD_MM };
+    let max_px = if max_px == 0 { 96 } else { max_px };
+    let w = maths::warp(p, out[1], ipd, max_px).map_err(maths::NoWarp::as_str)?;
+    let push = Push {
+        out_size: out,
+        depth_size: depth,
+        k: w.k,
+        a: w.a,
+        max_px: w.max_px,
+        sigma,
+        sbs: u32::from(mode == LateSplit::Sbs),
+        mark: u32::from(holes == LateSplitHoles::Mark),
+    };
+    Ok((push, w))
+}
+
+#[derive(Default)]
+struct Stats {
+    upscalings: u64,
+    warps: u64,
+    skipped: u64,
+    last_skip: &'static str,
+    last: Option<(Push, maths::Warp, Projection, u32)>,
+    since: Option<Instant>,
+}
+
+static STATS: Mutex<Stats> = Mutex::new(Stats {
+    upscalings: 0,
+    warps: 0,
+    skipped: 0,
+    last_skip: "",
+    last: None,
+    since: None,
+});
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+fn tally(warped: Result<(Push, maths::Warp, Projection, u32), &'static str>) {
+    let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    s.upscalings += 1;
+    match warped {
+        Ok(last) => {
+            s.warps += 1;
+            s.last = Some(last);
+        }
+        Err(why) => {
+            s.skipped += 1;
+            if s.last_skip != why {
+                tracing::warn!(why, "vr.late_split: an upscaling was left as it is");
+            }
+            s.last_skip = why;
+        }
+    }
+    let now = Instant::now();
+    let since = *s.since.get_or_insert(now);
+    let secs = now.duration_since(since).as_secs_f64();
+    if secs < 1.0 {
+        return;
+    }
+    let mode = pengvin_loader::settings::settings().late_split;
+    match s.last {
+        Some((push, w, p, flags)) => tracing::info!(
+            ?mode,
+            upscalings_per_s = s.upscalings as f64 / secs,
+            warps = s.warps,
+            skipped = s.skipped,
+            last_skip = s.last_skip,
+            out = ?push.out_size,
+            depth = ?push.depth_size,
+            k = push.k,
+            a = push.a,
+            max_px = push.max_px,
+            sigma = push.sigma,
+            near = p.near,
+            far = p.far,
+            fov_y_deg = p.fov_y.to_degrees(),
+            metres = p.metres,
+            flags,
+            focal_px = w.focal_px,
+            flat_beyond = w.depth_for_shift(0.5),
+            one_px_at = w.depth_for_shift(1.0),
+            clamp_at = w.depth_for_shift(w.max_px as f32),
+            "vr.late_split: per second"
+        ),
+        None => tracing::info!(
+            ?mode,
+            upscalings = s.upscalings,
+            warps = s.warps,
+            skipped = s.skipped,
+            last_skip = s.last_skip,
+            "vr.late_split: per second, nothing warped"
+        ),
+    }
+    s.upscalings = 0;
+    s.warps = 0;
+    s.skipped = 0;
+    s.since = Some(now);
+}
+
+/// Called by `external::upscale` after the output is written. Records nothing when off.
+pub(super) fn record(args: &Upscale, out_va: u64, out: &NativeImageHandle) {
+    let cfg = pengvin_loader::settings::settings();
+    if cfg.late_split == LateSplit::Off {
+        return;
+    }
+    let frame = FRAME.fetch_add(1, Ordering::Relaxed);
+    tally(try_record(cfg, args, out_va, out, frame));
+}
+
+fn try_record(
+    cfg: &pengvin_loader::settings::Settings,
+    args: &Upscale,
+    out_va: u64,
+    out: &NativeImageHandle,
+    frame: u64,
+) -> Result<(Push, maths::Warp, Projection, u32), &'static str> {
+    let (p, flags) = PROJECTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .ok_or("no projection from the upscaler call")?;
+    let depth_va = args.input_addresses[2];
+    let (depth, _) = textures::native_at(depth_va, args.depth.image).ok_or("no image of the depth")?;
+    let (colour, _) = textures::native_at(out_va, out.image).ok_or("no image of the output")?;
+    if depth.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT == 0 {
+        return Err("the depth cannot be sampled");
+    }
+    if colour.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT == 0 {
+        return Err("the output cannot be sampled");
+    }
+    let (push, w) = plan(
+        cfg.late_split,
+        cfg.late_split_holes,
+        cfg.late_split_ipd_mm,
+        cfg.late_split_max_px,
+        &p,
+        [out.width, out.height],
+        [depth.desc.width, depth.desc.height],
+        frame,
+    )?;
+    let eye = own_image(out.width, out.height, DXGI_R16G16B16A16_FLOAT, "the late-split eye")
+        .ok_or("no image of our own for the eye")?;
+    let depth_view = depth.depth_view.unwrap_or(depth.default_view);
+    dispatch(args.cmd, colour.default_view, depth_view, &eye, &push)?;
+    if out.format == VK_E5B9G9R9_UFLOAT {
+        let packed = own_image(out.width, out.height, DXGI_R32_UINT, "the packed RGB9E5 output")
+            .ok_or("no image for packing RGB9E5")?;
+        super::e5b9::record(args.cmd, &eye, &packed, out).map_err(|e| {
+            tracing::warn!(%e, "vr.late_split: packing the eye failed");
+            "packing the eye as RGB9E5 failed"
+        })?;
+    } else {
+        blit(args.cmd, &handle(&eye), out);
+    }
+    sync::memory_barrier(args.cmd);
+    sync::hold(args.cmd, (depth, colour, eye));
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        tracing::info!(mode = ?cfg.late_split, out_format = out.format, out = ?push.out_size,
+            depth = ?push.depth_size, "vr.late_split: the first eye recorded after the upscaler");
+    }
+    Ok((push, w, p, flags))
+}
+
+struct Pipeline {
+    layout: VkPipelineLayout,
+    pipeline: VkPipeline,
+}
+
+fn pipeline() -> Result<&'static Pipeline, &'static str> {
+    static MADE: OnceLock<Result<Pipeline, String>> = OnceLock::new();
+    MADE.get_or_init(build).as_ref().map_err(|e| {
+        static SAID: OnceLock<()> = OnceLock::new();
+        if SAID.set(()).is_ok() {
+            tracing::warn!(%e, "vr.late_split: no pipeline");
+        }
+        "no pipeline"
+    })
+}
+
+fn build() -> Result<Pipeline, String> {
+    let vk = backend::get().ok_or("no Vulkan backend")?;
+    let ctx = vk.ctx;
+    if !ctx.extensions.push_descriptor || ctx.dev.cmd_push_descriptor_set_khr.is_none() {
+        return Err("VK_KHR_push_descriptor is missing".into());
+    }
+    let binding = |n: u32, kind| VkDescriptorSetLayoutBinding {
+        binding: n,
+        descriptorType: kind,
+        descriptorCount: 1,
+        stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+        pImmutableSamplers: std::ptr::null(),
+    };
+    let bindings = [
+        binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+        binding(1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+        binding(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+    ];
+    let dsl_info = VkDescriptorSetLayoutCreateInfo {
+        sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
+        bindingCount: bindings.len() as u32,
+        pBindings: bindings.as_ptr(),
+    };
+    let mut set_layout = VK_NULL_HANDLE;
+    // SAFETY: the device is live; the structs live for the call.
+    if unsafe { (ctx.dev.create_descriptor_set_layout)(ctx.device, &dsl_info, std::ptr::null(), &mut set_layout) }
+        != VK_SUCCESS
+    {
+        return Err("vkCreateDescriptorSetLayout failed".into());
+    }
+    let range = VkPushConstantRange {
+        stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+        offset: 0,
+        size: size_of::<Push>() as u32,
+    };
+    let pl_info = VkPipelineLayoutCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        setLayoutCount: 1,
+        pSetLayouts: &set_layout,
+        pushConstantRangeCount: 1,
+        pPushConstantRanges: &range,
+    };
+    let mut layout = VK_NULL_HANDLE;
+    // SAFETY: as above; the set layout is no longer needed once the pipeline layout holds it.
+    let made = unsafe { (ctx.dev.create_pipeline_layout)(ctx.device, &pl_info, std::ptr::null(), &mut layout) };
+    // SAFETY: made above and used by nothing else.
+    unsafe { (ctx.dev.destroy_descriptor_set_layout)(ctx.device, set_layout, std::ptr::null()) };
+    if made != VK_SUCCESS {
+        return Err("vkCreatePipelineLayout failed".into());
+    }
+    let code: Vec<u32> = SPV.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    let sm_info = VkShaderModuleCreateInfo {
+        sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        codeSize: code.len() * 4,
+        pCode: code.as_ptr(),
+    };
+    let mut module = VK_NULL_HANDLE;
+    // SAFETY: the code lives for the call.
+    if unsafe { (ctx.dev.create_shader_module)(ctx.device, &sm_info, std::ptr::null(), &mut module) } != VK_SUCCESS {
+        // SAFETY: made above and used by nothing else.
+        unsafe { (ctx.dev.destroy_pipeline_layout)(ctx.device, layout, std::ptr::null()) };
+        return Err("vkCreateShaderModule failed".into());
+    }
+    let cp_info = VkComputePipelineCreateInfo {
+        sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        stage: VkPipelineShaderStageCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_COMPUTE_BIT,
+            module,
+            pName: c"main".as_ptr(),
+            pSpecializationInfo: std::ptr::null(),
+        },
+        layout,
+        basePipelineHandle: VK_NULL_HANDLE,
+        basePipelineIndex: -1,
+    };
+    let mut pipeline = VK_NULL_HANDLE;
+    // SAFETY: as above.
+    let made = unsafe {
+        (ctx.dev.create_compute_pipelines)(ctx.device, ctx.pipeline_cache(), 1, &cp_info, std::ptr::null(), &mut pipeline)
+    };
+    // SAFETY: the pipeline, if made, no longer needs the module.
+    unsafe { (ctx.dev.destroy_shader_module)(ctx.device, module, std::ptr::null()) };
+    if made != VK_SUCCESS {
+        // SAFETY: made above and used by nothing else.
+        unsafe { (ctx.dev.destroy_pipeline_layout)(ctx.device, layout, std::ptr::null()) };
+        return Err("vkCreateComputePipelines failed".into());
+    }
+    crate::vk::probe::ours("VI-XR late split: an eye warped from the centre view", false, pipeline, true);
+    Ok(Pipeline { layout, pipeline })
+}
+
+fn dispatch(
+    cmd: VkCommandBuffer,
+    colour: VkImageView,
+    depth: VkImageView,
+    eye: &Arc<NativeImage>,
+    push: &Push,
+) -> Result<(), &'static str> {
+    let eye_view = eye.typed_storage_view().map_err(|_| "no storage view of the eye")?;
+    let p = pipeline()?;
+    let vk = backend::get().ok_or("no Vulkan backend")?;
+    let ctx = vk.ctx;
+    let push_set = ctx.dev.cmd_push_descriptor_set_khr.ok_or("vkCmdPushDescriptorSetKHR is missing")?;
+    let info = |view| VkDescriptorImageInfo { sampler: VK_NULL_HANDLE, imageView: view, imageLayout: VK_IMAGE_LAYOUT_GENERAL };
+    let images = [info(colour), info(depth), info(eye_view)];
+    let kinds = [VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE];
+    let write = |n: usize| VkWriteDescriptorSet {
+        sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        pNext: std::ptr::null(),
+        dstSet: VK_NULL_HANDLE,
+        dstBinding: n as u32,
+        dstArrayElement: 0,
+        descriptorCount: 1,
+        descriptorType: kinds[n],
+        pImageInfo: &images[n],
+        pBufferInfo: std::ptr::null(),
+        pTexelBufferView: std::ptr::null(),
+    };
+    let writes = [write(0), write(1), write(2)];
+    sync::memory_barrier(cmd);
+    // SAFETY: `cmd` is the title's list, recording outside a render pass (as for the upscaler); the
+    // images are held until the list has run; the structs live for the calls.
+    unsafe {
+        (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+        push_set(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, writes.len() as u32, writes.as_ptr());
+        (ctx.dev.cmd_push_constants)(
+            cmd,
+            p.layout,
+            VK_SHADER_STAGE_COMPUTE_BIT,
+            0,
+            size_of::<Push>() as u32,
+            (push as *const Push).cast(),
+        );
+        (ctx.dev.cmd_dispatch)(cmd, push.out_size[0].div_ceil(GROUP), push.out_size[1].div_ceil(GROUP), 1);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p() -> Projection {
+        projection_from(0.1, 10000.0, 60f32.to_radians(), 1.0, FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE)
+    }
+
+    #[test]
+    fn off_plans_nothing() {
+        assert_eq!(
+            plan(LateSplit::Off, LateSplitHoles::Fill, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0).map(|_| ()),
+            Err("off")
+        );
+    }
+
+    #[test]
+    fn modes_choose_eye_and_layout() {
+        let go = |mode, frame| plan(mode, LateSplitHoles::Mark, 63.0, 96, &p(), [3840, 2160], [1920, 1080], frame).unwrap().0;
+        let e = go(LateSplit::Eye2, 0);
+        assert_eq!((e.sigma, e.sbs, e.mark), (1.0, 0, 1));
+        assert_eq!(go(LateSplit::Sbs, 0).sbs, 1);
+        assert_eq!(go(LateSplit::Wiggle, 0).sigma, 1.0);
+        assert_eq!(go(LateSplit::Wiggle, WIGGLE_PERIOD).sigma, -1.0);
+    }
+
+    #[test]
+    fn flags_pick_the_depth_convention_and_match_pengvins_projection() {
+        let q = p();
+        assert!(q.inverted && q.infinite);
+        let (a, b) = maths::depth_terms(&q);
+        let m = crate::vk::dlssg::view_to_clip(q.fov_y, 16.0 / 9.0, q.near, q.far, true, true);
+        assert_eq!((a, b), (m[2][2], m[3][2]));
+        let fin = projection_from(0.1, 1000.0, 1.0, 1.0, 0);
+        let (a, b) = maths::depth_terms(&fin);
+        let m = crate::vk::dlssg::view_to_clip(1.0, 1.0, 0.1, 1000.0, false, false);
+        assert!((a - m[2][2]).abs() < 1e-6 && (b - m[3][2]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn defaults_fill_in_for_zero_settings_and_bad_projection_is_refused() {
+        let (push, _) = plan(LateSplit::Eye2, LateSplitHoles::Fill, 0.0, 0, &p(), [3840, 2160], [1920, 1080], 0).unwrap();
+        assert_eq!(push.max_px, 96);
+        let mut bad = p();
+        bad.near = 0.0;
+        assert!(plan(LateSplit::Eye2, LateSplitHoles::Fill, 63.0, 96, &bad, [3840, 2160], [1920, 1080], 0).is_err());
+        assert_eq!(
+            plan(LateSplit::Eye2, LateSplitHoles::Fill, 63.0, 96, &p(), [3840, 2160], [0, 1080], 0).map(|_| ()),
+            Err("empty depth")
+        );
+    }
+
+    #[test]
+    fn push_layout_matches_the_shader() {
+        assert_eq!(size_of::<Push>(), 40);
+    }
+}

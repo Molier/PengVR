@@ -1,0 +1,73 @@
+#version 450
+// VI-XR late split (E1): an eye made from the upscaled centre view by a horizontal depth warp.
+// A texel of stored depth d moves shift(d) = clamp(k * (d - a), 0, max_px) output pixels: left for
+// the right eye (sigma +1), right for the left eye (sigma -1). Gather: the output pixel x of an eye
+// takes the nearest centre texel s = x + sigma * t whose own shift is t; none means a hole.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D colour;
+layout(binding = 1) uniform texture2D depth;
+layout(binding = 2, rgba16f) writeonly uniform image2D dst;
+layout(push_constant) uniform Push {
+    uvec2 out_size;
+    uvec2 depth_size;
+    float k;
+    float a;
+    uint max_px;
+    float sigma;
+    uint sbs;
+    uint mark;
+} pc;
+
+float shift_at(int x, int y) {
+    ivec2 d = ivec2((uvec2(x, y) * pc.depth_size) / pc.out_size);
+    float stored = texelFetch(depth, d, 0).r;
+    return clamp(pc.k * (stored - pc.a), 0.0, float(pc.max_px));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(pc.out_size);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+    int x = p.x;
+    float sigma = pc.sigma;
+    if (pc.sbs != 0u) {
+        int half_width = size.x / 2;
+        if (p.x < half_width) {
+            x = p.x * 2;
+            sigma = -1.0;
+        } else {
+            x = (p.x - half_width) * 2;
+            sigma = 1.0;
+        }
+        x = min(x, size.x - 1);
+    }
+    int dir = sigma > 0.0 ? 1 : -1;
+    float best = -1.0;
+    int best_src = -1;
+    float far_shift = 1e9;
+    for (int t = 0; t <= int(pc.max_px); ++t) {
+        int s = x + dir * t;
+        if (s < 0 || s >= size.x) {
+            break;
+        }
+        float sh = shift_at(s, p.y);
+        if (abs(sh - float(t)) <= 0.5 && sh > best) {
+            best = sh;
+            best_src = s;
+        }
+        far_shift = min(far_shift, sh);
+    }
+    vec4 c;
+    if (best_src >= 0) {
+        c = texelFetch(colour, ivec2(best_src, p.y), 0);
+    } else if (pc.mark != 0u) {
+        c = vec4(1.0, 0.0, 1.0, 1.0);
+    } else {
+        int s = clamp(x + dir * int(far_shift + 0.5), 0, size.x - 1);
+        c = texelFetch(colour, ivec2(s, p.y), 0);
+    }
+    imageStore(dst, p, c);
+}
