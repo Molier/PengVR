@@ -301,6 +301,7 @@ impl UmCaps {
 }
 
 pub struct VkContext {
+    pub(super) xr: Option<Mutex<pengvin_xr::present::Display>>,
     pub lib: VulkanLibrary,
     pub instance: VkInstance,
     pub physical_device: VkPhysicalDevice,
@@ -389,6 +390,7 @@ pub fn wait_gpu(timeout_ns: u64, why: &'static str, mut wait: impl FnMut(u64) ->
 }
 
 struct Selection {
+    xr: Option<pengvin_xr::host::Binding>,
     lib: VulkanLibrary,
     inst: VkInstanceFns,
     instance: VkInstance,
@@ -411,7 +413,7 @@ impl VkContext {
         }
     }
 
-    fn select() -> Result<Selection, VkError> {
+    fn select(headset: bool) -> Result<Selection, VkError> {
         let lib = VulkanLibrary::load().map_err(VkError::Loader)?;
 
         let mut instance_api = VK_API_VERSION_1_3;
@@ -489,8 +491,18 @@ impl VkContext {
             enabledExtensionCount: enabled_inst_exts.len() as u32,
             ppEnabledExtensionNames: enabled_inst_exts.as_ptr(),
         };
-        let mut instance: VkInstance = 0;
-        let mut res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
+        // The shader identity probe never opens the headset. On failure, retry the
+        // unmodified host create path, including its optional layer fallback.
+        let mut xr = headset.then(|| unsafe {
+            pengvin_xr::host::Binding::discover(lib.get_instance_proc_addr, requested_api)
+                .inspect_err(|error| pengvin_xr::host::fallback(error)).ok()
+        }).flatten();
+        let mut instance = pengvin_xr::host::attempt(&mut xr, |binding| unsafe {
+            binding.create_instance(&inst_info)
+        }).unwrap_or(0);
+        let mut res = if instance != 0 { VK_SUCCESS } else {
+            unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) }
+        };
         if res != VK_SUCCESS && dlssg_layer.is_some() {
             super::dlssg::nv_unavailable(&format!("vkCreateInstance with nvxrt failed ({res})"));
             inst_info.enabledLayerCount = 0;
@@ -506,6 +518,7 @@ impl VkContext {
             (inst.destroy_instance)(instance, std::ptr::null());
         })?;
         Ok(Selection {
+            xr,
             lib,
             inst,
             instance,
@@ -520,7 +533,7 @@ impl VkContext {
     }
 
     pub fn shader_identity() -> Result<(u32, u32, [u8; 16], u32), VkError> {
-        let selected = Self::select()?;
+        let selected = Self::select(false)?;
         let mut binary = VkPhysicalDeviceShaderObjectPropertiesEXT {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT,
             pNext: std::ptr::null_mut(),
@@ -546,6 +559,7 @@ impl VkContext {
 
     pub fn create() -> Result<Self, VkError> {
         let Selection {
+            mut xr,
             lib,
             inst,
             instance,
@@ -556,7 +570,7 @@ impl VkContext {
             hdr_requested,
             hdr10_colorspace,
             surface_capabilities2,
-        } = Self::select()?;
+        } = Self::select(pengvin_loader::settings::settings().openxr)?;
         let device_name = c_bytes_to_string(&props.deviceName);
         let api_version = props.apiVersion.min(requested_api);
         if api_version < VK_API_VERSION_1_3 {
@@ -1580,8 +1594,12 @@ impl VkContext {
             pEnabledFeatures: std::ptr::null(),
         };
 
-        let mut device: VkDevice = 0;
-        let mut res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
+        let mut device = pengvin_xr::host::attempt(&mut xr, |binding| unsafe {
+            binding.create_device(instance, physical_device, &dev_info)
+        }).unwrap_or(0);
+        let mut res = if device != 0 { VK_SUCCESS } else {
+            unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) }
+        };
         if res != VK_SUCCESS && dlssg_extensions {
             super::dlssg::nv_unavailable(&format!("vkCreateDevice with NVX extensions failed ({res})"));
             dev_info.enabledExtensionCount -= super::dlssg::EXTENSIONS.len() as u32;
@@ -1787,7 +1805,12 @@ impl VkContext {
             "initialized unified Vulkan 1.3+ VkContext"
         );
 
+        let xr = xr.and_then(|binding| unsafe {
+            binding.bind(instance, physical_device, device, queue_plan.graphics)
+                .inspect_err(|error| pengvin_xr::host::fallback(error)).ok().map(Mutex::new)
+        });
         Ok(Self {
+            xr,
             lib,
             instance,
             physical_device,
@@ -2701,6 +2724,7 @@ impl VkContext {
 impl Drop for VkContext {
     fn drop(&mut self) {
         let _ = unsafe { (self.dev.device_wait_idle)(self.device) };
+        drop(self.xr.take());
         self.descriptors.destroy_all();
         if let Ok(Provider::Arena(memory)) = &self.title_provider {
             unsafe { memory.destroy() };
