@@ -27,7 +27,15 @@ pub struct KeepaliveConfig {
 
 impl Default for KeepaliveConfig {
     fn default() -> Self {
-        Self { enabled: true, nudge: 0.2, motion_window_ms: 5_000, period_ms: 8_000, head_deg: 2.0, head_m: 0.02, hand_m: 0.03 }
+        Self {
+            enabled: true,
+            nudge: 0.2,
+            motion_window_ms: 5_000,
+            period_ms: 8_000,
+            head_deg: 2.0,
+            head_m: 0.02,
+            hand_m: 0.03,
+        }
     }
 }
 
@@ -36,7 +44,10 @@ impl KeepaliveConfig {
     pub fn from_env(keepalive: Option<&str>, nudge: Option<&str>) -> Self {
         let mut c = Self::default();
         c.enabled = !matches!(keepalive.map(str::trim), Some("0" | "off" | "false"));
-        if let Some(v) = nudge.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()) {
+        if let Some(v) = nudge
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+        {
             c.nudge = v.clamp(0.01, 0.24);
         }
         c
@@ -74,7 +85,10 @@ pub struct IdleKeepalive {
 
 impl IdleKeepalive {
     pub fn new(cfg: KeepaliveConfig) -> Self {
-        Self { cfg, ..Default::default() }
+        Self {
+            cfg,
+            ..Default::default()
+        }
     }
 
     /// One poll: `sample` (if tracked), whether the real pad/controllers press anything now. Returns the stick value
@@ -92,7 +106,10 @@ impl IdleKeepalive {
                         (Some(x), Some(y)) => dist(x, y) > self.cfg.hand_m,
                         _ => false,
                     };
-                    if quat_angle_deg(a.head_q, s.head_q) > self.cfg.head_deg || dist(a.head_p, s.head_p) > self.cfg.head_m || hand {
+                    if quat_angle_deg(a.head_q, s.head_q) > self.cfg.head_deg
+                        || dist(a.head_p, s.head_p) > self.cfg.head_m
+                        || hand
+                    {
                         self.last_motion_ms = Some(now_ms);
                         self.anchor = Some(s);
                     }
@@ -112,7 +129,11 @@ impl IdleKeepalive {
         self.last_nudge_ms = Some(now_ms);
         self.sign = !self.sign;
         self.nudges += 1;
-        Some(if self.sign { self.cfg.nudge } else { -self.cfg.nudge })
+        Some(if self.sign {
+            self.cfg.nudge
+        } else {
+            -self.cfg.nudge
+        })
     }
 
     /// ms since the real pad last pressed anything (for the per-second log), if ever.
@@ -132,7 +153,11 @@ mod tests {
 
     fn s(yaw_deg: f32, x: f32) -> Sample {
         let h = (yaw_deg.to_radians() * 0.5).sin_cos();
-        Sample { head_q: [0.0, h.0, 0.0, h.1], head_p: [x, 1.6, 0.0], hand_p: None }
+        Sample {
+            head_q: [0.0, h.0, 0.0, h.1],
+            head_p: [x, 1.6, 0.0],
+            hand_p: None,
+        }
     }
 
     #[test]
@@ -147,7 +172,11 @@ mod tests {
             }
         }
         assert!(got.len() >= 3, "{got:?}");
-        assert!(got.windows(2).all(|w| w[1].0 - w[0].0 >= 8_000 && w[0].1 == -w[1].1), "{got:?}");
+        assert!(
+            got.windows(2)
+                .all(|w| w[1].0 - w[0].0 >= 8_000 && w[0].1 == -w[1].1),
+            "{got:?}"
+        );
         assert!(got.iter().all(|(_, v)| v.abs() < 0.25));
     }
 
@@ -168,7 +197,10 @@ mod tests {
     fn motion_stops_then_nudges_stop() {
         let mut k = IdleKeepalive::new(KeepaliveConfig::default());
         k.poll(0, Some(s(0.0, 0.0)), false);
-        assert_eq!(k.poll(100, Some(s(10.0, 0.0)), false).map(f32::abs), Some(0.2));
+        assert_eq!(
+            k.poll(100, Some(s(10.0, 0.0)), false).map(f32::abs),
+            Some(0.2)
+        );
         assert_eq!(k.poll(9_000, Some(s(10.0, 0.0)), false), None);
         assert_eq!(k.since_motion_ms(9_000), Some(8_900));
     }

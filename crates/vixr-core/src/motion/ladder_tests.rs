@@ -1,7 +1,7 @@
 //! VI-XR's tests for the ported ladder climber (`ladder.rs` from cyberpunk-vr-port ships without tests). Kept out of
 //! `ladder.rs` so that file can be regenerated from the upstream source unchanged.
 
-use super::ladder::{closest, Climber, Frame, Geometry, Vec};
+use super::ladder::{Climber, Frame, Geometry, Vec, closest};
 
 fn v(x: f32, y: f32, z: f32) -> Vec {
     Vec { x, y, z }

@@ -170,7 +170,11 @@ impl SceneCutDetector {
         // Leaving the theatre arms a reset; hysteresis settles it.
         if self.was_theatre {
             self.was_theatre = false;
-            self.pending = Some(Pending { reason: SceneCutReason::TheatreExit, stable: 0, age: 0.0 });
+            self.pending = Some(Pending {
+                reason: SceneCutReason::TheatreExit,
+                stable: 0,
+                age: 0.0,
+            });
             self.prev = Some(sample);
             return None;
         }
@@ -197,7 +201,11 @@ impl SceneCutDetector {
                 self.cooldown = self.config.cooldown_s;
                 return Some(reason);
             }
-            self.pending = Some(Pending { reason, stable: 0, age: 0.0 });
+            self.pending = Some(Pending {
+                reason,
+                stable: 0,
+                age: 0.0,
+            });
             return None;
         }
 
@@ -264,7 +272,11 @@ fn angle_deg(a: [f32; 3], b: [f32; 3]) -> f32 {
     }
     let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let c = (dot / (la * lb)).clamp(-1.0, 1.0);
-    if c.is_finite() { c.acos().to_degrees() } else { 0.0 }
+    if c.is_finite() {
+        c.acos().to_degrees()
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -407,7 +419,10 @@ mod tests {
         let mut a = s([0.0; 3], fwd(0.0), 0.016);
         a.theatre = true;
         assert_eq!(d.observe(true, a), None);
-        let b = calm(SceneCutSample { theatre: false, ..a });
+        let b = calm(SceneCutSample {
+            theatre: false,
+            ..a
+        });
         assert_eq!(d.observe(true, b), None, "exit arms pending");
         assert_eq!(d.observe(true, b), None, "one calm frame");
         assert_eq!(d.observe(true, b), Some(SceneCutReason::TheatreExit));
@@ -447,7 +462,10 @@ mod tests {
         let mut b = a;
         b.director_id = 5;
         assert_eq!(d.observe(true, b), None, "pending cut");
-        let paused = SceneCutSample { in_play: false, ..b };
+        let paused = SceneCutSample {
+            in_play: false,
+            ..b
+        };
         assert_eq!(d.observe(true, paused), None);
         assert_eq!(d.observe(true, b), None, "resume re-establishes baseline");
         assert_eq!(d.observe(true, b), None);
@@ -483,7 +501,10 @@ mod tests {
 
     #[test]
     fn zero_stable_frames_fires_immediately() {
-        let config = SceneCutConfig { stable_frames: 0, ..SceneCutConfig::default() };
+        let config = SceneCutConfig {
+            stable_frames: 0,
+            ..SceneCutConfig::default()
+        };
         let mut d = SceneCutDetector::new(config);
         let mut a = s([0.0; 3], fwd(0.0), 0.016);
         a.director_id = 1;

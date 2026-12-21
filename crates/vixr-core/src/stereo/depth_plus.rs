@@ -163,13 +163,18 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 ///
 /// Mirrors the HLSL edge-matting step in `WARP_PLUS_PS`.
 pub fn edge_matte_alpha(c_fg: [f32; 3], c_fg_in: [f32; 3], c_bg: [f32; 3], spatial_w: f32) -> f32 {
-    let diff = [c_fg_in[0] - c_bg[0], c_fg_in[1] - c_bg[1], c_fg_in[2] - c_bg[2]];
+    let diff = [
+        c_fg_in[0] - c_bg[0],
+        c_fg_in[1] - c_bg[1],
+        c_fg_in[2] - c_bg[2],
+    ];
     let len2 = diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2];
     if !len2.is_finite() || len2 <= 0.008 {
         return spatial_w.clamp(0.0, 1.0);
     }
     let delta = [c_fg[0] - c_bg[0], c_fg[1] - c_bg[1], c_fg[2] - c_bg[2]];
-    let proj = ((delta[0] * diff[0] + delta[1] * diff[1] + delta[2] * diff[2]) / len2).clamp(0.0, 1.0);
+    let proj =
+        ((delta[0] * diff[0] + delta[1] * diff[1] + delta[2] * diff[2]) / len2).clamp(0.0, 1.0);
     smoothstep(0.08, 0.92, proj)
 }
 
@@ -338,7 +343,10 @@ mod tests {
 
                 let src_depth = warp_sample_uv(scene_uv_depth, dir, disp_uv);
                 let src_depth_plus = warp_sample_uv(scene_uv_depth_plus, dir, disp_uv);
-                assert_eq!(src_depth, src_depth_plus, "no-disocclusion sample UV must match exactly");
+                assert_eq!(
+                    src_depth, src_depth_plus,
+                    "no-disocclusion sample UV must match exactly"
+                );
             }
         }
 
@@ -348,7 +356,10 @@ mod tests {
         let centre = [0.5, 0.5];
         let mapped_narrow = eye_to_scene(centre, tanx, tany, narrow_rect);
         let mapped_legacy = eye_to_scene(centre, tanx, tany, legacy_rect);
-        assert_ne!(mapped_narrow, mapped_legacy, "an off-centre eye rect must shift the scene uv");
+        assert_ne!(
+            mapped_narrow, mapped_legacy,
+            "an off-centre eye rect must shift the scene uv"
+        );
     }
 
     #[test]

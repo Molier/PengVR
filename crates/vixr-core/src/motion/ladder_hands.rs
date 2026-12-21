@@ -176,11 +176,7 @@ pub fn adjustment_limit(finger: usize, channel: usize) -> f32 {
     if channel == PALM_BEND {
         return if finger == 0 { 60.0 } else { 35.0 };
     }
-    if channel == MIDDLE_BEND {
-        75.0
-    } else {
-        60.0
-    }
+    if channel == MIDDLE_BEND { 75.0 } else { 60.0 }
 }
 pub fn clamp_adjustment(finger: usize, channel: usize, degrees: f32) -> f32 {
     let limit = adjustment_limit(finger, channel);

@@ -126,9 +126,18 @@ fn four_way_symmetry_all_schedules() {
                 let diag = map
                     .get(map.tiles_w - 1 - tx, map.tiles_h - 1 - ty)
                     .expect("valid rate");
-                assert_eq!(a, lr, "LR mismatch ({tx},{ty}) allow_4x4={allow_4x4} aniso={anisotropic_mid}");
-                assert_eq!(a, tb, "TB mismatch ({tx},{ty}) allow_4x4={allow_4x4} aniso={anisotropic_mid}");
-                assert_eq!(a, diag, "Diag mismatch ({tx},{ty}) allow_4x4={allow_4x4} aniso={anisotropic_mid}");
+                assert_eq!(
+                    a, lr,
+                    "LR mismatch ({tx},{ty}) allow_4x4={allow_4x4} aniso={anisotropic_mid}"
+                );
+                assert_eq!(
+                    a, tb,
+                    "TB mismatch ({tx},{ty}) allow_4x4={allow_4x4} aniso={anisotropic_mid}"
+                );
+                assert_eq!(
+                    a, diag,
+                    "Diag mismatch ({tx},{ty}) allow_4x4={allow_4x4} aniso={anisotropic_mid}"
+                );
             }
         }
     }
@@ -145,11 +154,7 @@ fn monotonic_rates_centered_offaxis_corner_and_asymmetric_fov() {
             down: -52.0_f32.to_radians(),
         },
     ];
-    let gaze_dirs = [
-        [0.0, 0.0, -1.0],
-        [0.35, -0.20, -1.0],
-        [-0.85, 0.70, -1.0],
-    ];
+    let gaze_dirs = [[0.0, 0.0, -1.0], [0.35, -0.20, -1.0], [-0.85, 0.70, -1.0]];
     for fov in fovs {
         for dir in gaze_dirs {
             for allow_4x4 in [false, true] {
@@ -243,7 +248,11 @@ fn fov_border_and_beyond_border_gaze_edge_cases() {
         (uv_to_ray([0.5, 0.01], fov), (32, 0), (32, 63)),
         (uv_to_ray([0.5, 0.99], fov), (32, 63), (32, 0)),
         (
-            [55.0_f32.to_radians().sin(), 0.0, -55.0_f32.to_radians().cos()],
+            [
+                55.0_f32.to_radians().sin(),
+                0.0,
+                -55.0_f32.to_radians().cos(),
+            ],
             (63, 32),
             (0, 32),
         ),
@@ -254,7 +263,10 @@ fn fov_border_and_beyond_border_gaze_edge_cases() {
         assert!(gaze.uv[0].is_finite() && gaze.uv[1].is_finite());
         let map = generate_tile_map(1024, 1024, fov, &gaze, &cfg);
         assert!(map.data.iter().all(|&b| ShadingRate::from_u8(b).is_some()));
-        assert_eq!(map.get(near_tile.0, near_tile.1), Some(ShadingRate::Rate1x1));
+        assert_eq!(
+            map.get(near_tile.0, near_tile.1),
+            Some(ShadingRate::Rate1x1)
+        );
         assert_eq!(map.get(far_tile.0, far_tile.1), Some(ShadingRate::Rate4x4));
     }
 }
@@ -292,14 +304,22 @@ fn pitched_upload_writer_matches_dense_map_and_preserves_padding() {
                 "padding corrupted on row {ty}"
             );
         }
-        assert!(buf[row_pitch * dense.tiles_h as usize..].iter().all(|&b| b == 0xA5));
+        assert!(
+            buf[row_pitch * dense.tiles_h as usize..]
+                .iter()
+                .all(|&b| b == 0xA5)
+        );
     }
 }
 
 #[test]
 fn pitched_upload_writer_short_buffer_falls_back_gracefully() {
     let fov = FovAngles::default();
-    let cfg = FoveaConfig { mode: FoveaMode::Fixed, tile_size: 8, ..Default::default() };
+    let cfg = FoveaConfig {
+        mode: FoveaMode::Fixed,
+        tile_size: 8,
+        ..Default::default()
+    };
     let gaze = direct_gaze_state([0.0, 0.0, -1.0], fov, &cfg);
 
     let mut tiny = [0x5Au8; 16];
@@ -330,7 +350,10 @@ fn gaze_filter_fixation_deadband_suppresses_subtile_jitter() {
     for (dx_deg, dy_deg) in [(0.15_f32, 0.0), (-0.2, 0.1), (0.0, -0.25), (0.18, -0.18)] {
         let jittered = apply_gaze_offset([0.0, 0.0, -1.0], [dx_deg, dy_deg]).unwrap();
         let next = filter.update(Some(eye_sample(jittered)), 1.0 / 90.0, &cfg, fov);
-        assert_eq!(next.dir_view, base.dir_view, "deadband failed on ({dx_deg},{dy_deg})");
+        assert_eq!(
+            next.dir_view, base.dir_view,
+            "deadband failed on ({dx_deg},{dy_deg})"
+        );
         assert!(!next.in_saccade);
         let next_map = generate_tile_map(1920, 1080, fov, &next, &cfg);
         assert_eq!(next_map.data, base_map.data);
@@ -353,7 +376,11 @@ fn gaze_filter_saccade_detects_expands_snaps_and_decays_slowly() {
     assert!(!s0.in_saccade);
     assert!((s0.effective_inner_deg - 10.0).abs() < 1e-4);
 
-    let target = [22.0_f32.to_radians().sin(), 0.0, -22.0_f32.to_radians().cos()];
+    let target = [
+        22.0_f32.to_radians().sin(),
+        0.0,
+        -22.0_f32.to_radians().cos(),
+    ];
     let s1 = filter.update(Some(eye_sample(target)), 1.0 / 90.0, &cfg, fov);
     assert!(s1.in_saccade);
     assert!((s1.effective_inner_deg - 18.0).abs() < 1e-3);
@@ -431,19 +458,47 @@ fn gaze_filter_rejects_corrupt_nan_inf_backward_extreme_and_low_confidence() {
     }
 
     let bad_samples = [
-        GazeSample { dir_view: [f32::NAN, 0.0, -1.0], ..eye_sample(good_dir) },
-        GazeSample { dir_view: [f32::INFINITY, 0.0, -1.0], ..eye_sample(good_dir) },
-        GazeSample { dir_view: [0.0, 0.0, 0.0], ..eye_sample(good_dir) },
-        GazeSample { dir_view: [0.0, 0.0, 1.0], ..eye_sample(good_dir) },
-        GazeSample { dir_view: [0.0, 0.0, -0.01], ..eye_sample(good_dir) },
-        // 80 deg off-axis (> 70 deg rejection cap).
         GazeSample {
-            dir_view: [80.0_f32.to_radians().sin(), 0.0, -80.0_f32.to_radians().cos()],
+            dir_view: [f32::NAN, 0.0, -1.0],
             ..eye_sample(good_dir)
         },
-        GazeSample { confidence: 0.2, ..eye_sample([0.0, 0.0, -1.0]) },
-        GazeSample { confidence: f32::NAN, ..eye_sample([0.0, 0.0, -1.0]) },
-        GazeSample { valid: false, ..eye_sample([0.0, 0.0, -1.0]) },
+        GazeSample {
+            dir_view: [f32::INFINITY, 0.0, -1.0],
+            ..eye_sample(good_dir)
+        },
+        GazeSample {
+            dir_view: [0.0, 0.0, 0.0],
+            ..eye_sample(good_dir)
+        },
+        GazeSample {
+            dir_view: [0.0, 0.0, 1.0],
+            ..eye_sample(good_dir)
+        },
+        GazeSample {
+            dir_view: [0.0, 0.0, -0.01],
+            ..eye_sample(good_dir)
+        },
+        // 80 deg off-axis (> 70 deg rejection cap).
+        GazeSample {
+            dir_view: [
+                80.0_f32.to_radians().sin(),
+                0.0,
+                -80.0_f32.to_radians().cos(),
+            ],
+            ..eye_sample(good_dir)
+        },
+        GazeSample {
+            confidence: 0.2,
+            ..eye_sample([0.0, 0.0, -1.0])
+        },
+        GazeSample {
+            confidence: f32::NAN,
+            ..eye_sample([0.0, 0.0, -1.0])
+        },
+        GazeSample {
+            valid: false,
+            ..eye_sample([0.0, 0.0, -1.0])
+        },
     ];
 
     for bad in bad_samples {
@@ -479,14 +534,20 @@ fn gaze_filter_fixed_and_off_modes_ignore_eye_samples() {
     let fov = FovAngles::symmetric_vfov(96.0_f32.to_radians(), 1.0);
     let off_axis = eye_sample(normalize3([0.4, -0.3, -1.0]).unwrap());
 
-    let fixed_cfg = FoveaConfig { mode: FoveaMode::Fixed, ..Default::default() };
+    let fixed_cfg = FoveaConfig {
+        mode: FoveaMode::Fixed,
+        ..Default::default()
+    };
     let mut f = GazeFilter::new();
     let st = f.update(Some(off_axis), 1.0 / 90.0, &fixed_cfg, fov);
     assert!(!st.active_eye);
     assert_eq!(st.dir_view, [0.0, 0.0, -1.0]);
     assert!((st.uv[0] - 0.5).abs() < 1e-6 && (st.uv[1] - 0.5).abs() < 1e-6);
 
-    let off_cfg = FoveaConfig { mode: FoveaMode::Off, ..Default::default() };
+    let off_cfg = FoveaConfig {
+        mode: FoveaMode::Off,
+        ..Default::default()
+    };
     let st_off = f.update(Some(off_axis), 1.0 / 90.0, &off_cfg, fov);
     let map = generate_tile_map(256, 256, fov, &st_off, &off_cfg);
     assert!(map.data.iter().all(|&b| b == ShadingRate::Rate1x1.to_u8()));
@@ -543,8 +604,14 @@ fn stereo_eye_projection_asymmetric_frustums_and_invalid_inputs() {
     assert!((near_l[1] - near_r[1]).abs() < 1e-6);
 
     // Backward or non-finite ray returns None.
-    assert_eq!(project_gaze_to_eye_uv([0.0; 3], [0.0, 0.0, 1.0], 0.0, 2.0, left_fov), None);
-    assert_eq!(project_gaze_to_eye_uv([0.0; 3], [f32::NAN, 0.0, -1.0], 0.0, 2.0, left_fov), None);
+    assert_eq!(
+        project_gaze_to_eye_uv([0.0; 3], [0.0, 0.0, 1.0], 0.0, 2.0, left_fov),
+        None
+    );
+    assert_eq!(
+        project_gaze_to_eye_uv([0.0; 3], [f32::NAN, 0.0, -1.0], 0.0, 2.0, left_fov),
+        None
+    );
 }
 
 #[test]
@@ -567,7 +634,11 @@ fn anisotropic_mid_ring_uses_radial_2x1_and_1x2_orientation() {
 
     // Sample a point 16 deg horizontally right of centre -> must be Rate2x1.
     let horiz_uv = project_ray_to_uv(
-        [16.0_f32.to_radians().sin(), 0.0, -16.0_f32.to_radians().cos()],
+        [
+            16.0_f32.to_radians().sin(),
+            0.0,
+            -16.0_f32.to_radians().cos(),
+        ],
         fov,
     )
     .unwrap();
@@ -577,7 +648,11 @@ fn anisotropic_mid_ring_uses_radial_2x1_and_1x2_orientation() {
 
     // Sample a point 16 deg vertically above centre -> must be Rate1x2.
     let vert_uv = project_ray_to_uv(
-        [0.0, 16.0_f32.to_radians().sin(), -16.0_f32.to_radians().cos()],
+        [
+            0.0,
+            16.0_f32.to_radians().sin(),
+            -16.0_f32.to_radians().cos(),
+        ],
         fov,
     )
     .unwrap();
@@ -653,8 +728,14 @@ fn shading_rate_combine_aspect_ratio_guard_and_all_encodings() {
         }
     }
     // Combining 4x2 with 1x1 via min stays valid (never produces illegal 4x1 or 1x4).
-    assert_eq!(ShadingRate::Rate4x2.combine_min(ShadingRate::Rate2x1), ShadingRate::Rate2x1);
-    assert_eq!(ShadingRate::Rate2x4.combine_max(ShadingRate::Rate4x2), ShadingRate::Rate4x4);
+    assert_eq!(
+        ShadingRate::Rate4x2.combine_min(ShadingRate::Rate2x1),
+        ShadingRate::Rate2x1
+    );
+    assert_eq!(
+        ShadingRate::Rate2x4.combine_max(ShadingRate::Rate4x2),
+        ShadingRate::Rate4x4
+    );
     assert!(ShadingRate::Rate4x4.is_additional());
     assert!(ShadingRate::Rate4x2.is_additional());
     assert!(ShadingRate::Rate2x4.is_additional());
@@ -717,7 +798,11 @@ fn warp_step_scale_matches_three_rings_and_respects_kill_switches() {
     assert_eq!(warp_step_scale([0.5, 0.5], fov, &gaze, &cfg), 1.0);
     // 15 deg off-axis -> 0.5
     let mid_uv = project_ray_to_uv(
-        [15.0_f32.to_radians().sin(), 0.0, -15.0_f32.to_radians().cos()],
+        [
+            15.0_f32.to_radians().sin(),
+            0.0,
+            -15.0_f32.to_radians().cos(),
+        ],
         fov,
     )
     .unwrap();
@@ -726,9 +811,15 @@ fn warp_step_scale_matches_three_rings_and_respects_kill_switches() {
     assert_eq!(warp_step_scale([0.02, 0.02], fov, &gaze, &cfg), 0.25);
 
     // Kill switches force 1.0 everywhere.
-    let no_warp = FoveaConfig { foveated_warp: false, ..cfg };
+    let no_warp = FoveaConfig {
+        foveated_warp: false,
+        ..cfg
+    };
     assert_eq!(warp_step_scale([0.02, 0.02], fov, &gaze, &no_warp), 1.0);
-    let off = FoveaConfig { mode: FoveaMode::Off, ..cfg };
+    let off = FoveaConfig {
+        mode: FoveaMode::Off,
+        ..cfg
+    };
     assert_eq!(warp_step_scale([0.02, 0.02], fov, &gaze, &off), 1.0);
 }
 
@@ -736,21 +827,84 @@ fn warp_step_scale_matches_three_rings_and_respects_kill_switches() {
 fn classify_pass_reaches_every_skip_reason_variant() {
     let b = scene_pass_base();
     let cases = [
-        (PassDescriptor { mode: FoveaMode::Off, ..b }, SkipReason::ModeOff),
-        (PassDescriptor { vrs_tier2_ready: false, ..b }, SkipReason::HardwareUnsupported),
-        (PassDescriptor { is_compute: true, ..b }, SkipReason::Compute),
-        (PassDescriptor { has_pixel_shader: false, ..b }, SkipReason::NoPixelShader),
-        (PassDescriptor { rtv_count: 0, ..b }, SkipReason::DepthOnly),
-        (PassDescriptor { is_presented_target: true, ..b }, SkipReason::PresentedTarget),
-        (PassDescriptor { is_ui_composite: true, ..b }, SkipReason::UiComposite),
-        (PassDescriptor { render_size: [0, 0], ..b }, SkipReason::RenderSizeUnknown),
-        (PassDescriptor { target_size: [960, 540], ..b }, SkipReason::SizeMismatch),
         (
-            PassDescriptor { viewport_size: Some([960.0, 540.0]), ..b },
+            PassDescriptor {
+                mode: FoveaMode::Off,
+                ..b
+            },
+            SkipReason::ModeOff,
+        ),
+        (
+            PassDescriptor {
+                vrs_tier2_ready: false,
+                ..b
+            },
+            SkipReason::HardwareUnsupported,
+        ),
+        (
+            PassDescriptor {
+                is_compute: true,
+                ..b
+            },
+            SkipReason::Compute,
+        ),
+        (
+            PassDescriptor {
+                has_pixel_shader: false,
+                ..b
+            },
+            SkipReason::NoPixelShader,
+        ),
+        (PassDescriptor { rtv_count: 0, ..b }, SkipReason::DepthOnly),
+        (
+            PassDescriptor {
+                is_presented_target: true,
+                ..b
+            },
+            SkipReason::PresentedTarget,
+        ),
+        (
+            PassDescriptor {
+                is_ui_composite: true,
+                ..b
+            },
+            SkipReason::UiComposite,
+        ),
+        (
+            PassDescriptor {
+                render_size: [0, 0],
+                ..b
+            },
+            SkipReason::RenderSizeUnknown,
+        ),
+        (
+            PassDescriptor {
+                target_size: [960, 540],
+                ..b
+            },
+            SkipReason::SizeMismatch,
+        ),
+        (
+            PassDescriptor {
+                viewport_size: Some([960.0, 540.0]),
+                ..b
+            },
             SkipReason::ViewportMismatch,
         ),
-        (PassDescriptor { target_array_size: 6, ..b }, SkipReason::ArrayOrMultisample),
-        (PassDescriptor { target_samples: 8, ..b }, SkipReason::ArrayOrMultisample),
+        (
+            PassDescriptor {
+                target_array_size: 6,
+                ..b
+            },
+            SkipReason::ArrayOrMultisample,
+        ),
+        (
+            PassDescriptor {
+                target_samples: 8,
+                ..b
+            },
+            SkipReason::ArrayOrMultisample,
+        ),
         (
             PassDescriptor {
                 rtv_count: 1,
@@ -761,10 +915,21 @@ fn classify_pass_reaches_every_skip_reason_variant() {
             SkipReason::FullscreenPostNoDepth,
         ),
         (
-            PassDescriptor { rtv_count: 1, has_depth: false, ..b },
+            PassDescriptor {
+                rtv_count: 1,
+                has_depth: false,
+                ..b
+            },
             SkipReason::SingleTargetNoDepth,
         ),
-        (PassDescriptor { has_quad_mask: true, quad_pixels: 0b1001, ..b }, SkipReason::QuadMaskActive),
+        (
+            PassDescriptor {
+                has_quad_mask: true,
+                quad_pixels: 0b1001,
+                ..b
+            },
+            SkipReason::QuadMaskActive,
+        ),
     ];
     for (desc, expected) in cases {
         assert_eq!(classify_pass(&desc), PassDecision::Skip(expected));
@@ -784,27 +949,43 @@ fn classify_pass_scene_vs_all_render_and_size_tolerance_boundaries() {
         PassDecision::ApplyFovea
     );
     assert_eq!(
-        classify_pass(&PassDescriptor { target_size: [1937, 1080], ..b }),
+        classify_pass(&PassDescriptor {
+            target_size: [1937, 1080],
+            ..b
+        }),
         PassDecision::Skip(SkipReason::SizeMismatch)
     );
     assert_eq!(
-        classify_pass(&PassDescriptor { viewport_size: Some([1937.0, 1080.0]), ..b }),
+        classify_pass(&PassDescriptor {
+            viewport_size: Some([1937.0, 1080.0]),
+            ..b
+        }),
         PassDecision::Skip(SkipReason::ViewportMismatch)
     );
     assert_eq!(
-        classify_pass(&PassDescriptor { viewport_size: Some([f32::NAN, 1080.0]), ..b }),
+        classify_pass(&PassDescriptor {
+            viewport_size: Some([f32::NAN, 1080.0]),
+            ..b
+        }),
         PassDecision::Skip(SkipReason::ViewportMismatch)
     );
 
     // 4x MSAA is valid on RADV GFX12; 8x is rejected.
     assert_eq!(
-        classify_pass(&PassDescriptor { target_samples: 4, ..b }),
+        classify_pass(&PassDescriptor {
+            target_samples: 4,
+            ..b
+        }),
         PassDecision::ApplyFovea
     );
 
     // MRT GBuffer without depth is eligible even in conservative Scene policy.
     assert_eq!(
-        classify_pass(&PassDescriptor { rtv_count: 3, has_depth: false, ..b }),
+        classify_pass(&PassDescriptor {
+            rtv_count: 3,
+            has_depth: false,
+            ..b
+        }),
         PassDecision::ApplyFovea
     );
 
@@ -870,7 +1051,10 @@ fn cost_model_sanity_steam_frame_110x100_matches_analytical_bounds() {
         map_b.stats.shading_savings_pct
     );
 
-    let full_4x4 = FoveaConfig { allow_4x4: true, ..rdna4 };
+    let full_4x4 = FoveaConfig {
+        allow_4x4: true,
+        ..rdna4
+    };
     let map_a = generate_tile_map(2160, 2160, fov, &gaze, &full_4x4);
     // Analytical model (151): ~90.1% savings with 4x4 hardware.
     assert!(
@@ -883,7 +1067,10 @@ fn cost_model_sanity_steam_frame_110x100_matches_analytical_bounds() {
 #[test]
 fn gaze_filter_reset_restores_initial_state() {
     let fov = FovAngles::default();
-    let cfg = FoveaConfig { mode: FoveaMode::Eye, ..Default::default() };
+    let cfg = FoveaConfig {
+        mode: FoveaMode::Eye,
+        ..Default::default()
+    };
     let mut filter = GazeFilter::new();
     let shifted = normalize3([0.3, 0.2, -1.0]).unwrap();
     for _ in 0..20 {

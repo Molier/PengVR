@@ -92,12 +92,7 @@ impl HeightCrouchState {
     /// offset, otherwise `-crouch_offset_m`. Non-finite or non-positive
     /// `dt_s` holds the current value; a non-positive `tau_s` snaps straight
     /// to the target.
-    pub fn crouch_delta_m(
-        &mut self,
-        crouch_offset_m: f32,
-        in_vehicle: bool,
-        dt_s: f32,
-    ) -> f32 {
+    pub fn crouch_delta_m(&mut self, crouch_offset_m: f32, in_vehicle: bool, dt_s: f32) -> f32 {
         let offset = sanitize_clamped(crouch_offset_m, CROUCH_OFFSET_MIN_M, CROUCH_OFFSET_MAX_M);
         let target = if in_vehicle || !self.crouched || offset <= 0.0 {
             0.0
@@ -237,10 +232,7 @@ mod tests {
     fn zero_tau_steps_instantly() {
         let mut state = HeightCrouchState::with_tau(0.0);
         state.set_crouched(true);
-        assert!(close(
-            state.crouch_delta_m(0.3, false, 1.0 / 90.0),
-            -0.3
-        ));
+        assert!(close(state.crouch_delta_m(0.3, false, 1.0 / 90.0), -0.3));
         state.set_crouched(false);
         assert_eq!(state.crouch_delta_m(0.3, false, 1.0 / 90.0), 0.0);
     }
@@ -251,11 +243,7 @@ mod tests {
         state.set_crouched(true);
         let delta = state.crouch_delta_m(0.4, false, 0.05);
         for dt in [0.0, -0.1, f32::NAN, f32::INFINITY] {
-            assert_eq!(
-                state.crouch_delta_m(0.4, false, dt),
-                delta,
-                "dt {dt}"
-            );
+            assert_eq!(state.crouch_delta_m(0.4, false, dt), delta, "dt {dt}");
         }
     }
 

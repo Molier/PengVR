@@ -167,7 +167,10 @@ mod tests {
             HudMode::HeadLocked
         );
         assert!(lock.is_locked());
-        assert_eq!(lock.update(HudMode::Follow, true, false, 0.1), HudMode::Follow);
+        assert_eq!(
+            lock.update(HudMode::Follow, true, false, 0.1),
+            HudMode::Follow
+        );
         assert!(!lock.is_locked());
     }
 
@@ -202,8 +205,14 @@ mod tests {
     fn live_base_change_is_respected_after_unlock() {
         let mut lock = AimHudLock::with_release_tail(0.05);
         lock.update(HudMode::Follow, true, true, 0.016);
-        assert_eq!(lock.update(HudMode::Follow, true, false, 0.06), HudMode::Follow);
-        assert_eq!(lock.update(HudMode::Flat, true, false, 0.016), HudMode::Flat);
+        assert_eq!(
+            lock.update(HudMode::Follow, true, false, 0.06),
+            HudMode::Follow
+        );
+        assert_eq!(
+            lock.update(HudMode::Flat, true, false, 0.016),
+            HudMode::Flat
+        );
         assert_eq!(
             lock.update(HudMode::HeadLocked, true, false, 0.016),
             HudMode::HeadLocked
@@ -214,13 +223,7 @@ mod tests {
     fn zero_negative_and_non_finite_dt_hold_the_tail() {
         let mut lock = AimHudLock::with_release_tail(0.1);
         lock.update(HudMode::Follow, true, true, 0.016);
-        for dt in [
-            0.0,
-            -1.0,
-            f32::NAN,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-        ] {
+        for dt in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(
                 lock.update(HudMode::Follow, true, false, dt),
                 HudMode::HeadLocked,
@@ -228,7 +231,10 @@ mod tests {
             );
             assert!(lock.is_locked());
         }
-        assert_eq!(lock.update(HudMode::Follow, true, false, 0.1), HudMode::Follow);
+        assert_eq!(
+            lock.update(HudMode::Follow, true, false, 0.1),
+            HudMode::Follow
+        );
     }
 
     #[test]
@@ -238,7 +244,10 @@ mod tests {
         lock.reset();
         assert!(!lock.is_locked());
         assert_eq!(lock.tail_left_s, 0.0);
-        assert_eq!(lock.update(HudMode::Follow, true, false, 0.016), HudMode::Follow);
+        assert_eq!(
+            lock.update(HudMode::Follow, true, false, 0.016),
+            HudMode::Follow
+        );
     }
 
     #[test]
@@ -248,7 +257,10 @@ mod tests {
             lock.update(HudMode::Follow, true, true, 0.016),
             HudMode::HeadLocked
         );
-        assert_eq!(lock.update(HudMode::Follow, true, false, 0.016), HudMode::Follow);
+        assert_eq!(
+            lock.update(HudMode::Follow, true, false, 0.016),
+            HudMode::Follow
+        );
         assert!(!lock.is_locked());
     }
 }

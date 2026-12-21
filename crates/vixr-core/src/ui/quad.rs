@@ -19,7 +19,13 @@ pub fn yaw_quat(yaw: f32) -> [f32; 4] {
 pub fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     let [x, y, z, w] = q;
     let u = [x, y, z];
-    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
     let t = cross(u, v).map(|c| 2.0 * c);
     let ut = cross(u, t);
     std::array::from_fn(|i| v[i] + w * t[i] + ut[i])
@@ -32,10 +38,18 @@ pub fn yaw_of(q: [f32; 4]) -> f32 {
 }
 
 /// The quad's pose `dist` m ahead of `head` (at the head's height), its front (+Z) facing the head.
-pub fn facing_pose(head_orientation: [f32; 4], head_position: [f32; 3], dist: f32) -> ([f32; 4], [f32; 3]) {
+pub fn facing_pose(
+    head_orientation: [f32; 4],
+    head_position: [f32; 3],
+    dist: f32,
+) -> ([f32; 4], [f32; 3]) {
     let yaw = yaw_of(head_orientation);
     let forward = [-yaw.sin(), 0.0, -yaw.cos()];
-    let position = [head_position[0] + forward[0] * dist, head_position[1], head_position[2] + forward[2] * dist];
+    let position = [
+        head_position[0] + forward[0] * dist,
+        head_position[1],
+        head_position[2] + forward[2] * dist,
+    ];
     (yaw_quat(yaw), position)
 }
 
@@ -58,7 +72,11 @@ pub const REPLACE_DEG: f32 = 35.0;
 /// the runtime sees the front face (drawn), <= 0 the back face (not drawn: black).
 pub fn front_facing_dot(quad_orientation: [f32; 4], quad_position: [f32; 3], eye: [f32; 3]) -> f32 {
     let n = rotate(quad_orientation, [0.0, 0.0, 1.0]);
-    let d = [eye[0] - quad_position[0], eye[1] - quad_position[1], eye[2] - quad_position[2]];
+    let d = [
+        eye[0] - quad_position[0],
+        eye[1] - quad_position[1],
+        eye[2] - quad_position[2],
+    ];
     let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
     (n[0] * d[0] + n[1] * d[1] + n[2] * d[2]) / l
 }
@@ -109,7 +127,13 @@ mod tests {
     #[test]
     fn replace_rule_matches_session_13_deltas() {
         // live session 13 yaw_delta_deg -47/-7/-53/-34/-31 at 2.5 m: re-anchor on the 47 and 53.
-        let want = [(-47.0, true), (-7.0, false), (-53.0, true), (-34.0, false), (-31.0, false)];
+        let want = [
+            (-47.0, true),
+            (-7.0, false),
+            (-53.0, true),
+            (-34.0, false),
+            (-31.0, false),
+        ];
         for (d, r) in want {
             assert_eq!(needs_replace(d, 2.5, REPLACE_DEG, 4.0), r, "delta {d}");
         }

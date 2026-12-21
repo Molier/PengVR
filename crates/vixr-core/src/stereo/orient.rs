@@ -33,16 +33,30 @@ pub fn qconj(q: [f32; 4]) -> [f32; 4] {
 /// `q v q*` (the same formula as the warp's HLSL).
 pub fn qrot(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     let u = [q[0], q[1], q[2]];
-    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
     let t = cross(u, v).map(|x| 2.0 * x);
     let ut = cross(u, t);
-    [v[0] + q[3] * t[0] + ut[0], v[1] + q[3] * t[1] + ut[1], v[2] + q[3] * t[2] + ut[2]]
+    [
+        v[0] + q[3] * t[0] + ut[0],
+        v[1] + q[3] * t[1] + ut[1],
+        v[2] + q[3] * t[2] + ut[2],
+    ]
 }
 
 /// Unit quaternion (identity when degenerate).
 pub fn qnorm(q: [f32; 4]) -> [f32; 4] {
     let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if n > 1e-8 && n.is_finite() { q.map(|x| x / n) } else { [0.0, 0.0, 0.0, 1.0] }
+    if n > 1e-8 && n.is_finite() {
+        q.map(|x| x / n)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
 }
 
 /// The rotation that takes a ray in the destination (submitted) eye frame into the source (rendered) eye
@@ -103,15 +117,21 @@ pub fn anchor_from_env(raw: Option<&str>) -> Option<Anchor> {
     if !env_on(raw) {
         return None;
     }
-    Some(match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("newest") => Anchor::Newest,
-        _ => Anchor::Left,
-    })
+    Some(
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("newest") => Anchor::Newest,
+            _ => Anchor::Left,
+        },
+    )
 }
 
 /// The eye to turn and the orientation to turn it into, after eye `drawn` (0 left) was drawn; `raw` = the
 /// orientation each eye's pristine image was rendered with. `None`: nothing to turn yet.
-pub fn turn_target(anchor: Anchor, drawn: usize, raw: [Option<[f32; 4]>; 2]) -> Option<(usize, [f32; 4])> {
+pub fn turn_target(
+    anchor: Anchor,
+    drawn: usize,
+    raw: [Option<[f32; 4]>; 2],
+) -> Option<(usize, [f32; 4])> {
     let drawn = drawn.min(1);
     match anchor {
         Anchor::Newest => {
@@ -128,7 +148,10 @@ pub fn turn_target(anchor: Anchor, drawn: usize, raw: [Option<[f32; 4]>; 2]) -> 
 
 /// `VIXR_AER_COMMON_ORIENT` (default on): `0`/`off`/`false` disables.
 pub fn env_on(raw: Option<&str>) -> bool {
-    !matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 #[cfg(test)]
@@ -155,20 +178,35 @@ mod tests {
         assert_eq!(anchor_from_env(Some("off")), None);
         let (l, r) = (yaw(1.0), yaw(2.0));
         // Left anchor: always the right eye, into the left's orientation, whichever eye was drawn.
-        assert_eq!(turn_target(Anchor::Left, 0, [Some(l), Some(r)]), Some((1, l)));
-        assert_eq!(turn_target(Anchor::Left, 1, [Some(l), Some(r)]), Some((1, l)));
+        assert_eq!(
+            turn_target(Anchor::Left, 0, [Some(l), Some(r)]),
+            Some((1, l))
+        );
+        assert_eq!(
+            turn_target(Anchor::Left, 1, [Some(l), Some(r)]),
+            Some((1, l))
+        );
         assert_eq!(turn_target(Anchor::Left, 1, [None, Some(r)]), None);
         assert_eq!(turn_target(Anchor::Left, 0, [Some(l), None]), None);
         // Newest anchor: the other eye, into the drawn eye's orientation.
-        assert_eq!(turn_target(Anchor::Newest, 0, [Some(l), Some(r)]), Some((1, l)));
-        assert_eq!(turn_target(Anchor::Newest, 1, [Some(l), Some(r)]), Some((0, r)));
+        assert_eq!(
+            turn_target(Anchor::Newest, 0, [Some(l), Some(r)]),
+            Some((1, l))
+        );
+        assert_eq!(
+            turn_target(Anchor::Newest, 1, [Some(l), Some(r)]),
+            Some((0, r))
+        );
     }
     #[test]
     fn identity_is_identity() {
         let rel = dst_to_src(yaw(12.0), yaw(12.0));
         for uv in [[0.1, 0.2], [0.5, 0.5], [0.9, 0.7]] {
             let s = remap(rel, RECT, uv).unwrap();
-            assert!((s[0] - uv[0]).abs() < 1e-5 && (s[1] - uv[1]).abs() < 1e-5, "{s:?} {uv:?}");
+            assert!(
+                (s[0] - uv[0]).abs() < 1e-5 && (s[1] - uv[1]).abs() < 1e-5,
+                "{s:?} {uv:?}"
+            );
         }
         assert!(plan(yaw(3.0), Some(yaw(3.0))).is_none());
         assert!(plan(yaw(3.0), None).is_none());
@@ -183,7 +221,10 @@ mod tests {
         let rel = dst_to_src(yaw(0.0), yaw(1.0));
         assert!((angle_deg(rel) - 1.0).abs() < 1e-3);
         // uv of the straight-ahead ray (tx = 0, ty = 0).
-        let c = [(0.0 - RECT[0]) / (RECT[1] - RECT[0]), (RECT[2] - 0.0) / (RECT[2] - RECT[3])];
+        let c = [
+            (0.0 - RECT[0]) / (RECT[1] - RECT[0]),
+            (RECT[2] - 0.0) / (RECT[2] - RECT[3]),
+        ];
         let s = remap(rel, RECT, c).unwrap();
         assert!(s[0] < c[0], "{s:?} vs {c:?}");
         // tan(1 deg) of the rect's width.
@@ -196,7 +237,10 @@ mod tests {
     fn pitch_sign_head_up_reads_higher() {
         // Common orientation pitched 1 deg up: the target reads the source ABOVE itself (smaller v).
         let rel = dst_to_src(pitch(0.0), pitch(1.0));
-        let c = [(0.0 - RECT[0]) / (RECT[1] - RECT[0]), (RECT[2] - 0.0) / (RECT[2] - RECT[3])];
+        let c = [
+            (0.0 - RECT[0]) / (RECT[1] - RECT[0]),
+            (RECT[2] - 0.0) / (RECT[2] - RECT[3]),
+        ];
         let s = remap(rel, RECT, c).unwrap();
         assert!(s[1] < c[1], "{s:?} vs {c:?}");
     }
@@ -204,12 +248,19 @@ mod tests {
     #[test]
     fn world_ray_preserved() {
         // The world ray of a target pixel (q_dst d_dst) equals the world ray of the source pixel it reads.
-        let (q_src, q_dst) = (qnorm(qmul(yaw(30.0), pitch(-4.0))), qnorm(qmul(yaw(30.8), pitch(-3.7))));
+        let (q_src, q_dst) = (
+            qnorm(qmul(yaw(30.0), pitch(-4.0))),
+            qnorm(qmul(yaw(30.8), pitch(-3.7))),
+        );
         let rel = dst_to_src(q_src, q_dst);
         for uv in [[0.2f32, 0.3f32], [0.7, 0.8]] {
             let s = remap(rel, RECT, uv).unwrap();
             let ray = |q: [f32; 4], uv: [f32; 2]| {
-                let d = [RECT[0] + (RECT[1] - RECT[0]) * uv[0], RECT[2] + (RECT[3] - RECT[2]) * uv[1], -1.0];
+                let d = [
+                    RECT[0] + (RECT[1] - RECT[0]) * uv[0],
+                    RECT[2] + (RECT[3] - RECT[2]) * uv[1],
+                    -1.0,
+                ];
                 let w = qrot(q, d);
                 let n = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
                 w.map(|x| x / n)

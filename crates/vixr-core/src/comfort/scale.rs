@@ -154,7 +154,10 @@ mod tests {
         for world_scale in [0.5, 0.75, 1.0, 1.25, 1.7, 2.0] {
             let back = unscale_offset(scale_offset(offset, world_scale), world_scale);
             for axis in 0..3 {
-                assert!(close(back[axis], offset[axis]), "axis {axis} at {world_scale}");
+                assert!(
+                    close(back[axis], offset[axis]),
+                    "axis {axis} at {world_scale}"
+                );
             }
         }
     }

@@ -50,14 +50,22 @@ pub fn compute_eye_size(base_w: u32, base_h: u32, limits: EyeLimits, scale: f32)
     let cap_w = if limits.max_width > 0 {
         limits.max_width.min(FALLBACK_MAX_DIM)
     } else if limits.recommended_width > 0 {
-        limits.recommended_width.saturating_mul(2).max(base_w).min(FALLBACK_MAX_DIM)
+        limits
+            .recommended_width
+            .saturating_mul(2)
+            .max(base_w)
+            .min(FALLBACK_MAX_DIM)
     } else {
         FALLBACK_MAX_DIM
     };
     let cap_h = if limits.max_height > 0 {
         limits.max_height.min(FALLBACK_MAX_DIM)
     } else if limits.recommended_height > 0 {
-        limits.recommended_height.saturating_mul(2).max(base_h).min(FALLBACK_MAX_DIM)
+        limits
+            .recommended_height
+            .saturating_mul(2)
+            .max(base_h)
+            .min(FALLBACK_MAX_DIM)
     } else {
         FALLBACK_MAX_DIM
     };
@@ -79,7 +87,11 @@ pub fn compute_eye_size(base_w: u32, base_h: u32, limits: EyeLimits, scale: f32)
 /// Sanitizes a sharpening strength to `[0, 1]` (`0.0` when non-finite).
 #[must_use]
 pub fn clamp_sharpen(strength: f32) -> f32 {
-    if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 }
+    if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// CAS weighting peak: `-1 / (8 - 3 * saturate(strength))`.
@@ -141,18 +153,31 @@ mod tests {
 
     #[test]
     fn clamps_to_runtime_max_preserving_aspect() {
-        let limits = EyeLimits { recommended_width: 0, recommended_height: 0, max_width: 1000, max_height: 8192 };
+        let limits = EyeLimits {
+            recommended_width: 0,
+            recommended_height: 0,
+            max_width: 1000,
+            max_height: 8192,
+        };
         let (w, h) = compute_eye_size(2000, 1000, limits, 1.0);
         assert_eq!((w, h), (1000, 500));
         let base_ratio = 2000.0 / 1000.0;
         let got_ratio = w as f32 / h as f32;
-        assert!((got_ratio - base_ratio).abs() < 1e-6, "aspect preserved: {got_ratio} vs {base_ratio}");
+        assert!(
+            (got_ratio - base_ratio).abs() < 1e-6,
+            "aspect preserved: {got_ratio} vs {base_ratio}"
+        );
     }
 
     #[test]
     fn zero_max_falls_back_to_recommended_or_hard_cap() {
         // Recommended caps the eye at 2x the recommendation (never below base).
-        let limits = EyeLimits { recommended_width: 500, recommended_height: 400, max_width: 0, max_height: 0 };
+        let limits = EyeLimits {
+            recommended_width: 500,
+            recommended_height: 400,
+            max_width: 0,
+            max_height: 0,
+        };
         assert_eq!(compute_eye_size(2000, 1000, limits, 2.0), (2000, 1000));
         // Nothing known at all: the hard fallback cap applies.
         let none = EyeLimits::default();
@@ -161,8 +186,14 @@ mod tests {
 
     #[test]
     fn zero_base_is_guarded() {
-        assert_eq!(compute_eye_size(0, 800, EyeLimits::default(), 1.0), (MIN_EYE_DIM, MIN_EYE_DIM));
-        assert_eq!(compute_eye_size(800, 0, EyeLimits::default(), 1.0), (MIN_EYE_DIM, MIN_EYE_DIM));
+        assert_eq!(
+            compute_eye_size(0, 800, EyeLimits::default(), 1.0),
+            (MIN_EYE_DIM, MIN_EYE_DIM)
+        );
+        assert_eq!(
+            compute_eye_size(800, 0, EyeLimits::default(), 1.0),
+            (MIN_EYE_DIM, MIN_EYE_DIM)
+        );
     }
 
     #[test]
@@ -182,7 +213,12 @@ mod tests {
         let flat = [[0.5, 0.25, 0.75]; 4];
         assert_eq!(cas_sharpen_5tap(center, flat, 0.0), center);
         assert_eq!(cas_sharpen_5tap(center, flat, 1.0), center);
-        let edge = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let edge = [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
         assert_eq!(cas_sharpen_5tap(center, edge, 0.0), center);
     }
 
@@ -192,7 +228,12 @@ mod tests {
         let ring = [[0.5, 0.5, 0.5]; 4];
         let out = cas_sharpen_5tap(center, ring, 1.0);
         for c in 0..3 {
-            assert!(out[c] > center[c], "channel {c}: {} should exceed {}", out[c], center[c]);
+            assert!(
+                out[c] > center[c],
+                "channel {c}: {} should exceed {}",
+                out[c],
+                center[c]
+            );
             assert!((0.0..=1.0).contains(&out[c]));
         }
     }
@@ -204,9 +245,16 @@ mod tests {
         let hdr_center = [5.0, 0.0, 2.5];
         let hdr_ring = [[5.0, 0.0, 2.5]; 4];
         let flat = cas_sharpen_5tap(hdr_center, hdr_ring, 1.0);
-        assert!(flat.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(
+            flat.iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
         let mixed = cas_sharpen_5tap([5.0; 3], [[0.0; 3]; 4], 1.0);
-        assert!(mixed.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(
+            mixed
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
     }
 
     #[test]
@@ -215,8 +263,14 @@ mod tests {
         assert!((cas_peak(1.0) - (-0.2)).abs() < 1e-7);
         let lerp = |s: f32| 8.0 + (5.0 - 8.0) * s;
         for s in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            assert!((cas_peak(s) - (-1.0 / lerp(s))).abs() < 1e-7, "strength {s}");
+            assert!(
+                (cas_peak(s) - (-1.0 / lerp(s))).abs() < 1e-7,
+                "strength {s}"
+            );
         }
-        assert!((cas_peak(f32::NAN) - (-0.125)).abs() < 1e-7, "NaN strength behaves like 0");
+        assert!(
+            (cas_peak(f32::NAN) - (-0.125)).abs() < 1e-7,
+            "NaN strength behaves like 0"
+        );
     }
 }

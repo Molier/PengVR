@@ -38,7 +38,13 @@ pub fn needed_window(eyes: &[[f32; 4]; 2], ipd_m: f32, near_m: f32) -> [f32; 4] 
 
 /// Per eye, per edge (`[left, right, up, down]`): whether a symmetric picture of half tangents
 /// `tanx`, `tany` holds that edge including the parallax at `near_m`.
-pub fn covered(eyes: &[[f32; 4]; 2], tanx: f32, tany: f32, ipd_m: f32, near_m: f32) -> [[bool; 4]; 2] {
+pub fn covered(
+    eyes: &[[f32; 4]; 2],
+    tanx: f32,
+    tany: f32,
+    ipd_m: f32,
+    near_m: f32,
+) -> [[bool; 4]; 2] {
     let p = parallax_tan(ipd_m, near_m);
     let eps = 1e-4;
     std::array::from_fn(|e| {
@@ -77,7 +83,15 @@ pub fn cover_vfov_deg(eyes: &[[f32; 4]; 2], margin_deg: f32) -> f32 {
 
 /// The output aspect (`tan x / tan y`) a symmetric camera of `vfov_deg` needs to hold both
 /// eyes' outer edges plus the parallax at `near_m` plus `margin_deg`, clamped to `[min, max]`.
-pub fn cover_aspect(eyes: &[[f32; 4]; 2], vfov_deg: f32, ipd_m: f32, near_m: f32, margin_deg: f32, min: f32, max: f32) -> f32 {
+pub fn cover_aspect(
+    eyes: &[[f32; 4]; 2],
+    vfov_deg: f32,
+    ipd_m: f32,
+    near_m: f32,
+    margin_deg: f32,
+    min: f32,
+    max: f32,
+) -> f32 {
     let w = needed_window(eyes, ipd_m, near_m);
     let half_x = (w[0].max(w[1]).atan() + margin_deg.max(0.0).to_radians()).min(89f32.to_radians());
     let ty = (vfov_deg.to_radians() * 0.5).tan().max(1e-3);
@@ -89,7 +103,11 @@ pub fn cover_aspect(eyes: &[[f32; 4]; 2], vfov_deg: f32, ipd_m: f32, near_m: f32
 pub fn nearest_covered_m(eyes: &[[f32; 4]; 2], tanx: f32, ipd_m: f32) -> f32 {
     let outer = (-eyes[0][0]).max(eyes[1][1]);
     let room = tanx - outer;
-    if room <= 0.0 { f32::INFINITY } else { (ipd_m.max(0.0) * 0.5) / room }
+    if room <= 0.0 {
+        f32::INFINITY
+    } else {
+        (ipd_m.max(0.0) * 0.5) / room
+    }
 }
 
 #[cfg(test)]
@@ -98,7 +116,10 @@ mod tests {
 
     /// The Steam Frame's located FOVs (radians) from live run 4, as tangents.
     fn frame() -> [[f32; 4]; 2] {
-        let a = [[-1.0325792f32, 0.8781621, 0.86442477, -1.045708], [-0.87682676, 1.0321136, 0.8663101, -1.0417538]];
+        let a = [
+            [-1.0325792f32, 0.8781621, 0.86442477, -1.045708],
+            [-0.87682676, 1.0321136, 0.8663101, -1.0417538],
+        ];
         a.map(|e| e.map(f32::tan))
     }
     const IPD: f32 = 0.0618584;

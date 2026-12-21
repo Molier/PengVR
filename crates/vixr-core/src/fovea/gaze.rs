@@ -22,9 +22,17 @@ impl FovAngles {
 
     /// Constructs a symmetric frustum from vertical FOV (radians) and `width / height` aspect.
     pub fn symmetric_vfov(vfov_rad: f32, aspect: f32) -> Self {
-        let vfov = if vfov_rad.is_finite() { vfov_rad } else { FRAC_PI_2 }
-            .clamp(5.0_f32.to_radians(), 170.0_f32.to_radians());
-        let aspect = if aspect.is_finite() && aspect > 0.05 { aspect } else { 16.0 / 9.0 };
+        let vfov = if vfov_rad.is_finite() {
+            vfov_rad
+        } else {
+            FRAC_PI_2
+        }
+        .clamp(5.0_f32.to_radians(), 170.0_f32.to_radians());
+        let aspect = if aspect.is_finite() && aspect > 0.05 {
+            aspect
+        } else {
+            16.0 / 9.0
+        };
         let half_v = (vfov * 0.5).clamp(0.01, Self::MAX_ANGLE_RAD);
         let tan_v = half_v.tan();
         let half_h = (tan_v * aspect).atan().clamp(0.01, Self::MAX_ANGLE_RAD);
@@ -49,8 +57,16 @@ impl FovAngles {
         let (tl, tr) = (l.tan(), r.tan());
         let (td, tu) = (d.tan(), u.tan());
         // Guarantee non-degenerate positive width and height.
-        let (tl, tr) = if tr - tl > 1e-4 { (tl, tr) } else { (-1.0, 1.0) };
-        let (td, tu) = if tu - td > 1e-4 { (td, tu) } else { (-1.0, 1.0) };
+        let (tl, tr) = if tr - tl > 1e-4 {
+            (tl, tr)
+        } else {
+            (-1.0, 1.0)
+        };
+        let (td, tu) = if tu - td > 1e-4 {
+            (td, tu)
+        } else {
+            (-1.0, 1.0)
+        };
         (tl, tr, tu, td)
     }
 
@@ -293,9 +309,19 @@ impl GazeFilter {
     }
 
     /// Steps the filter by `dt_s` seconds using `sample`, `cfg`, and `fov`.
-    pub fn update(&mut self, sample: Option<GazeSample>, dt_s: f32, cfg: &FoveaConfig, fov: FovAngles) -> GazeState {
+    pub fn update(
+        &mut self,
+        sample: Option<GazeSample>,
+        dt_s: f32,
+        cfg: &FoveaConfig,
+        fov: FovAngles,
+    ) -> GazeState {
         let cfg = cfg.sanitized();
-        let dt_s = if dt_s.is_finite() { dt_s.clamp(0.0, 0.25) } else { 1.0 / 90.0 };
+        let dt_s = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            1.0 / 90.0
+        };
         let dt_ms = dt_s * 1000.0;
 
         if cfg.mode != FoveaMode::Eye {
@@ -382,7 +408,8 @@ impl GazeFilter {
             }
             if self.lost_for_ms <= cfg.gaze_timeout_ms && self.active_eye {
                 // Hold last valid fixation seamlessly across a brief blink.
-                confidence = (1.0 - self.lost_for_ms / cfg.gaze_timeout_ms.max(1.0)).clamp(0.0, 1.0);
+                confidence =
+                    (1.0 - self.lost_for_ms / cfg.gaze_timeout_ms.max(1.0)).clamp(0.0, 1.0);
             } else {
                 // Return smoothly to centre fixed foveation.
                 self.active_eye = false;
@@ -459,8 +486,14 @@ mod tests {
             for v in [0.0, 0.2, 0.5, 0.8, 1.0] {
                 let ray = uv_to_ray([u, v], fov);
                 let back = project_ray_to_uv(ray, fov).expect("forward ray");
-                assert!((back[0] - u).abs() < 1e-5, "u mismatch: {back:?} vs ({u},{v})");
-                assert!((back[1] - v).abs() < 1e-5, "v mismatch: {back:?} vs ({u},{v})");
+                assert!(
+                    (back[0] - u).abs() < 1e-5,
+                    "u mismatch: {back:?} vs ({u},{v})"
+                );
+                assert!(
+                    (back[1] - v).abs() < 1e-5,
+                    "v mismatch: {back:?} vs ({u},{v})"
+                );
             }
         }
     }
@@ -498,9 +531,16 @@ mod tests {
         assert!((s0.effective_inner_deg - cfg.inner_radius_deg).abs() < 1e-4);
 
         // Saccade 20 deg to the right.
-        let right_20 = [20.0_f32.to_radians().sin(), 0.0, -20.0_f32.to_radians().cos()];
+        let right_20 = [
+            20.0_f32.to_radians().sin(),
+            0.0,
+            -20.0_f32.to_radians().cos(),
+        ];
         let s1 = filter.update(
-            Some(GazeSample { dir_view: right_20, ..center_sample }),
+            Some(GazeSample {
+                dir_view: right_20,
+                ..center_sample
+            }),
             1.0 / 90.0,
             &cfg,
             fov,
@@ -513,7 +553,10 @@ mod tests {
         let mut settled = s1;
         for _ in 0..30 {
             settled = filter.update(
-                Some(GazeSample { dir_view: right_20, ..center_sample }),
+                Some(GazeSample {
+                    dir_view: right_20,
+                    ..center_sample
+                }),
                 1.0 / 90.0,
                 &cfg,
                 fov,
@@ -542,7 +585,10 @@ mod tests {
     #[test]
     fn gaze_filter_rejects_nan_and_backward_rays() {
         let fov = FovAngles::default();
-        let cfg = FoveaConfig { mode: FoveaMode::Eye, ..Default::default() };
+        let cfg = FoveaConfig {
+            mode: FoveaMode::Eye,
+            ..Default::default()
+        };
         let mut filter = GazeFilter::new();
 
         let bad = GazeSample {
@@ -556,7 +602,10 @@ mod tests {
         assert!(!st.active_eye);
         assert!(st.uv[0].is_finite() && st.uv[1].is_finite());
 
-        let backward = GazeSample { dir_view: [0.0, 0.0, 1.0], ..bad };
+        let backward = GazeSample {
+            dir_view: [0.0, 0.0, 1.0],
+            ..bad
+        };
         let st2 = filter.update(Some(backward), 1.0 / 90.0, &cfg, fov);
         assert!(!st2.active_eye);
     }

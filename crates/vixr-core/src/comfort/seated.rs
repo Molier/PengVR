@@ -209,7 +209,10 @@ mod tests {
     fn choice_parsing_defaults_to_off() {
         assert_eq!(SeatedMode::from_choice(0), SeatedMode::Off);
         assert_eq!(SeatedMode::from_choice(1), SeatedMode::OnCrouchMapped);
-        assert_eq!(SeatedMode::from_choice(2), SeatedMode::OnStickCrouchDisabled);
+        assert_eq!(
+            SeatedMode::from_choice(2),
+            SeatedMode::OnStickCrouchDisabled
+        );
         assert_eq!(SeatedMode::from_choice(9), SeatedMode::Off);
         assert_eq!(SeatedMode::default(), SeatedMode::Off);
     }
@@ -227,7 +230,10 @@ mod tests {
     #[test]
     fn seated_origin_is_head_height_and_ignores_height_test() {
         let head = [0.1, 1.2, -0.3];
-        assert_eq!(reference_origin(head, SeatedMode::OnCrouchMapped, 0.5), head);
+        assert_eq!(
+            reference_origin(head, SeatedMode::OnCrouchMapped, 0.5),
+            head
+        );
         let standing = reference_origin(head, SeatedMode::Off, 0.5);
         assert!(close(standing[0], 0.1));
         assert!(close(standing[1], 1.7));
@@ -249,7 +255,10 @@ mod tests {
     #[test]
     fn vertical_settle_is_disabled_when_seated() {
         assert_eq!(vertical_settle_tau(0.2, SeatedMode::OnCrouchMapped), 0.0);
-        assert_eq!(vertical_settle_tau(0.2, SeatedMode::OnStickCrouchDisabled), 0.0);
+        assert_eq!(
+            vertical_settle_tau(0.2, SeatedMode::OnStickCrouchDisabled),
+            0.0
+        );
         assert!(close(vertical_settle_tau(0.2, SeatedMode::Off), 0.2));
         assert_eq!(vertical_settle_tau(-1.0, SeatedMode::Off), 0.0);
         assert_eq!(vertical_settle_tau(f32::NAN, SeatedMode::Off), 0.0);

@@ -136,7 +136,8 @@ impl CameraHistory {
     /// Upstream `prediction.rs:74-97`.
     pub fn offset(&self, now_ms: u64, age_ms: u64) -> Option<([f32; 3], [f32; 3])> {
         let last = self.last?;
-        if self.ready < 2 || now_ms.saturating_sub(last.time_ms) > MAX_GAP_MS || age_ms > MAX_GAP_MS {
+        if self.ready < 2 || now_ms.saturating_sub(last.time_ms) > MAX_GAP_MS || age_ms > MAX_GAP_MS
+        {
             return None;
         }
         let dt = age_ms.min(MAX_AGE_MS) as f32 * 0.001;

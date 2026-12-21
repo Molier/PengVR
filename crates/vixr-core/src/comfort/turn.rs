@@ -71,7 +71,12 @@ impl SnapTurnState {
 
     #[must_use]
     pub fn new() -> Self {
-        Self { dir: 0.0, armed: true, start_yaw: None, elapsed_s: 0.0 }
+        Self {
+            dir: 0.0,
+            armed: true,
+            start_yaw: None,
+            elapsed_s: 0.0,
+        }
     }
 
     /// Whether a snap turn is in progress.
@@ -113,16 +118,32 @@ impl SnapTurnState {
         if self.dir == 0.0 {
             return (0.0, false);
         }
-        let fx = if forward_xy[0].is_finite() { forward_xy[0] } else { 0.0 };
-        let fy = if forward_xy[1].is_finite() { forward_xy[1] } else { 0.0 };
+        let fx = if forward_xy[0].is_finite() {
+            forward_xy[0]
+        } else {
+            0.0
+        };
+        let fy = if forward_xy[1].is_finite() {
+            forward_xy[1]
+        } else {
+            0.0
+        };
         let yaw = fy.atan2(fx);
         let yaw0 = *self.start_yaw.get_or_insert(yaw);
-        let dt = if dt_s.is_finite() && dt_s > 0.0 { dt_s } else { 0.0 };
+        let dt = if dt_s.is_finite() && dt_s > 0.0 {
+            dt_s
+        } else {
+            0.0
+        };
         self.elapsed_s += dt;
 
         // Turned to the right (yaw about +z decreases), in the asked direction.
         let turned = -wrap_pi(yaw - yaw0) * self.dir;
-        let target = if snap_deg.is_finite() { snap_deg.max(0.0).to_radians() } else { 0.0 };
+        let target = if snap_deg.is_finite() {
+            snap_deg.max(0.0).to_radians()
+        } else {
+            0.0
+        };
         if turned >= target - Self::DONE_TOL_DEG.to_radians() || self.elapsed_s > Self::TIMEOUT_S {
             self.dir = 0.0;
             self.start_yaw = None;
@@ -198,7 +219,10 @@ mod tests {
         assert!(hold.abs() < 1e-6, "first frame holds at the start");
         let (hold, done) = st.step_frame(fwd(-20.0), 45.0, 0.016);
         assert!(!done);
-        assert!((hold - 20f32.to_radians()).abs() < 1e-4, "holds back what the title turned: {hold}");
+        assert!(
+            (hold - 20f32.to_radians()).abs() < 1e-4,
+            "holds back what the title turned: {hold}"
+        );
     }
 
     #[test]
@@ -219,7 +243,11 @@ mod tests {
         st.step_frame(fwd(0.0), 45.0, 0.016);
         assert!(st.step_frame(fwd(-45.0), 45.0, 0.016).1);
         assert_eq!(st.step_stick(0.8, 45.0), 0.0, "still held: no re-arm");
-        assert_eq!(st.step_stick(0.1, 45.0), 0.0, "released: armed, no flick yet");
+        assert_eq!(
+            st.step_stick(0.1, 45.0),
+            0.0,
+            "released: armed, no flick yet"
+        );
         assert_eq!(st.step_stick(0.8, 45.0), 1.0, "second flick fires");
     }
 

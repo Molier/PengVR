@@ -32,7 +32,11 @@ pub fn fill_from_env(v: Option<&str>) -> bool {
 pub fn guard_deg_from_env(v: Option<&str>) -> f32 {
     match v.map(str::trim) {
         Some("off" | "false") => 0.0,
-        Some(s) => s.parse::<f32>().ok().filter(|d| d.is_finite()).map_or(GUARD_DEG_DEFAULT, |d| d.clamp(0.0, GUARD_DEG_MAX)),
+        Some(s) => s
+            .parse::<f32>()
+            .ok()
+            .filter(|d| d.is_finite())
+            .map_or(GUARD_DEG_DEFAULT, |d| d.clamp(0.0, GUARD_DEG_MAX)),
         None => GUARD_DEG_DEFAULT,
     }
 }
@@ -46,7 +50,12 @@ pub fn guard_rect(rect: [f32; 4], deg: f32) -> [f32; 4] {
     let g = deg.to_radians();
     let lim = EDGE_LIMIT_DEG.to_radians();
     let out = |t: f32, sign: f32| (t.atan() + sign * g).clamp(-lim, lim).tan();
-    [out(rect[0], -1.0), out(rect[1], 1.0), out(rect[2], 1.0), out(rect[3], -1.0)]
+    [
+        out(rect[0], -1.0),
+        out(rect[1], 1.0),
+        out(rect[2], 1.0),
+        out(rect[3], -1.0),
+    ]
 }
 
 /// How much wider and taller (tangent span ratio) the guarded rect is than `rect`: the eye image's
@@ -56,7 +65,10 @@ pub fn guard_scale(rect: [f32; 4], guarded: [f32; 4]) -> (f32, f32) {
     if !(w0 > 0.0 && h0 > 0.0) {
         return (1.0, 1.0);
     }
-    (((guarded[1] - guarded[0]) / w0).max(1.0), ((guarded[2] - guarded[3]) / h0).max(1.0))
+    (
+        ((guarded[1] - guarded[0]) / w0).max(1.0),
+        ((guarded[2] - guarded[3]) / h0).max(1.0),
+    )
 }
 
 /// The larger size factor of both eyes (one eye texture size serves both eyes).

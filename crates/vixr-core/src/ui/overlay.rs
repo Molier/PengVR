@@ -29,7 +29,11 @@ fn dot(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 fn len(a: V3) -> f32 {
     dot(a, a).sqrt()
@@ -64,7 +68,11 @@ pub fn hud_quad(centre: V3, half_u: V3, half_v: V3) -> Option<QuadPlace> {
     // The plane's normal toward the viewer (the panel is built with u x v = -forward).
     let z = normalize(cross(x, y0))?;
     let y = cross(z, x);
-    Some(QuadPlace { orientation: quat_from_axes(x, y, z), position: centre, size: [2.0 * wu, 2.0 * wv] })
+    Some(QuadPlace {
+        orientation: quat_from_axes(x, y, z),
+        position: centre,
+        size: [2.0 * wu, 2.0 * wv],
+    })
 }
 
 /// The laser beam as a thin quad: from `origin` along unit `dir` for `length` m, `width` m wide,
@@ -83,21 +91,32 @@ pub fn beam_quad(origin: V3, dir: V3, length: f32, width: f32, eye: V3) -> Optio
         .or_else(|| normalize(cross(x, [0.0, 1.0, 0.0])))
         .or_else(|| normalize(cross(x, [1.0, 0.0, 0.0])))?;
     let y = cross(z, x);
-    Some(QuadPlace { orientation: quat_from_axes(x, y, z), position: centre, size: [length, width] })
+    Some(QuadPlace {
+        orientation: quat_from_axes(x, y, z),
+        position: centre,
+        size: [length, width],
+    })
 }
 
 /// A square quad of side `size` m at `at`, its front toward `eye` (the laser's dot), its up kept
 /// near world up. `None` if `eye` is at `at`.
 pub fn dot_quad(at: V3, size: f32, eye: V3) -> Option<QuadPlace> {
     let z = normalize(sub(eye, at))?;
-    let x = normalize(cross([0.0, 1.0, 0.0], z)).or_else(|| normalize(cross([0.0, 0.0, -1.0], z)))?;
+    let x =
+        normalize(cross([0.0, 1.0, 0.0], z)).or_else(|| normalize(cross([0.0, 0.0, -1.0], z)))?;
     let y = cross(z, x);
-    Some(QuadPlace { orientation: quat_from_axes(x, y, z), position: at, size: [size, size] })
+    Some(QuadPlace {
+        orientation: quat_from_axes(x, y, z),
+        position: at,
+        size: [size, size],
+    })
 }
 
 /// The laser's beam length (m): the resolved hit if any, else `fallback`, clamped to `0.05..=max`.
 pub fn beam_length(hit: Option<f32>, fallback: f32, max: f32) -> f32 {
-    hit.filter(|h| h.is_finite() && *h > 0.0).unwrap_or(fallback).clamp(0.05, max.max(0.05))
+    hit.filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(fallback)
+        .clamp(0.05, max.max(0.05))
 }
 
 /// The dot's side (m) at `dist` m: the eye shader's glow radius `2.2 * (0.0025 + 0.0022 d)`, doubled.
@@ -137,11 +156,19 @@ pub fn laser_texels() -> Vec<u8> {
     let side = DOT_SIDE as usize;
     for y in 0..side {
         for x in 0..side.min(w) {
-            let d = (((x as f32 + 0.5) / side as f32 - 0.5).powi(2) + ((y as f32 + 0.5) / side as f32 - 0.5).powi(2)).sqrt()
+            let d = (((x as f32 + 0.5) / side as f32 - 0.5).powi(2)
+                + ((y as f32 + 0.5) / side as f32 - 0.5).powi(2))
+            .sqrt()
                 * 2.0
                 * 2.2;
             // d in units of the core radius (the quad spans the glow radius 2.2 r).
-            let a = if d < 1.0 { (1.4 * (1.0 - d)).min(1.0).max(0.6) } else if d < 2.2 { 0.22 * (1.0 - d / 2.2) } else { 0.0 };
+            let a = if d < 1.0 {
+                (1.4 * (1.0 - d)).min(1.0).max(0.6)
+            } else if d < 2.2 {
+                0.22 * (1.0 - d / 2.2)
+            } else {
+                0.0
+            };
             put(x, BEAM_ROWS as usize + y, [1.0, 0.30, 0.25], a);
         }
     }
@@ -166,7 +193,8 @@ impl HudHold {
     }
 
     pub fn visible(&self, now_ms: u64, hold_ms: u64) -> bool {
-        self.last_seen_ms.is_some_and(|t| now_ms.saturating_sub(t) <= hold_ms)
+        self.last_seen_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= hold_ms)
     }
 }
 
@@ -210,8 +238,16 @@ mod tests {
         assert!((p.size[0] - 3.0).abs() < 1e-5 && (p.size[1] - 1.68).abs() < 1e-5);
         assert!(super::super::quad::front_facing_dot(p.orientation, p.position, [0.0; 3]) > 0.99);
         // Right stays right (no mirrored HUD), up stays up.
-        assert!(near(rotate(p.orientation, [1.0, 0.0, 0.0]), [1.0, 0.0, 0.0], 1e-5));
-        assert!(near(rotate(p.orientation, [0.0, 1.0, 0.0]), [0.0, 1.0, 0.0], 1e-5));
+        assert!(near(
+            rotate(p.orientation, [1.0, 0.0, 0.0]),
+            [1.0, 0.0, 0.0],
+            1e-5
+        ));
+        assert!(near(
+            rotate(p.orientation, [0.0, 1.0, 0.0]),
+            [0.0, 1.0, 0.0],
+            1e-5
+        ));
     }
 
     #[test]
@@ -233,7 +269,10 @@ mod tests {
         let eye = [0.0, 0.0, 0.0];
         let q = beam_quad(o, d, 10.0, 0.004, eye).unwrap();
         // The quad's -X end is the origin.
-        let start = sub(q.position, scale(rotate(q.orientation, [1.0, 0.0, 0.0]), 0.5 * q.size[0]));
+        let start = sub(
+            q.position,
+            scale(rotate(q.orientation, [1.0, 0.0, 0.0]), 0.5 * q.size[0]),
+        );
         assert!(near(start, o, 1e-4), "{start:?}");
         assert!(near(rotate(q.orientation, [1.0, 0.0, 0.0]), d, 1e-5));
         // Front face toward the eye.
@@ -245,7 +284,14 @@ mod tests {
 
     #[test]
     fn beam_straight_at_the_eye_is_still_placed() {
-        let q = beam_quad([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], 0.5, 0.004, [0.0, 0.0, 0.0]).unwrap();
+        let q = beam_quad(
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            0.5,
+            0.004,
+            [0.0, 0.0, 0.0],
+        )
+        .unwrap();
         assert!(q.orientation.iter().all(|v| v.is_finite()));
         assert!(beam_quad([0.0; 3], [0.0, 0.0, -1.0], 0.0, 0.004, [0.0; 3]).is_none());
         assert!(beam_quad([0.0; 3], [0.0; 3], 1.0, 0.004, [0.0; 3]).is_none());

@@ -122,13 +122,7 @@ pub fn grip_target(
     if !first_person_origin(origin) {
         return None;
     }
-    let local = |v: V3| -> V3 {
-        [
-            dot3(&axes[0], &v),
-            dot3(&axes[1], &v),
-            dot3(&axes[2], &v),
-        ]
-    };
+    let local = |v: V3| -> V3 { [dot3(&axes[0], &v), dot3(&axes[1], &v), dot3(&axes[2], &v)] };
     // Camera basis (+x right, +y up, -z ahead) to world.
     let game = |v: V3| add(scale(r, v[0]), sub(scale(u, v[1]), scale(f, v[2])));
     let ahead = normalize(local(game(grip.forward)))?;
@@ -142,7 +136,12 @@ pub fn grip_target(
 
 /// `vr/mod.rs:5551-5552` (`update_grips`): grip samples are only used with live tracking, arms enabled, on foot
 /// (not in a vehicle, not third person).
-pub fn grip_tracking_active(tracking_live: bool, arms_enabled: bool, in_vehicle: bool, third_person: bool) -> bool {
+pub fn grip_tracking_active(
+    tracking_live: bool,
+    arms_enabled: bool,
+    in_vehicle: bool,
+    third_person: bool,
+) -> bool {
     tracking_live && arms_enabled && !in_vehicle && !third_person
 }
 
@@ -252,7 +251,10 @@ mod tests {
     fn tracking_gate_and_offset_validity() {
         assert!(grip_tracking_active(true, true, false, false));
         assert!(!grip_tracking_active(true, true, true, false), "vehicle");
-        assert!(!grip_tracking_active(true, true, false, true), "third person");
+        assert!(
+            !grip_tracking_active(true, true, false, true),
+            "third person"
+        );
         assert!(!grip_tracking_active(false, true, false, false));
         assert!(!grip_tracking_active(true, false, false, false));
         assert!(grip_offset_valid([0.2, -0.3, -0.4]));
@@ -269,17 +271,26 @@ mod tests {
         // Positive pitch tilts the pointing axis (-z) upward (README: positive = upward).
         let q = wrist_tilt(30.0, false);
         let fwd = quat_rotate_vec(&q, &[0.0, 0.0, -1.0]);
-        assert!((fwd[1] - 30.0_f32.to_radians().sin()).abs() < 1e-5, "{fwd:?}");
+        assert!(
+            (fwd[1] - 30.0_f32.to_radians().sin()).abs() < 1e-5,
+            "{fwd:?}"
+        );
         assert!(fwd[2] < 0.0);
         // Negative pitch tilts it downward.
         let q = wrist_tilt(-30.0, false);
         assert!(quat_rotate_vec(&q, &[0.0, 0.0, -1.0])[1] < 0.0);
         // The right hand adds a -10 degree yaw; the left does not.
         let l = wrist_tilt(0.0, false);
-        assert!(close(quat_rotate_vec(&l, &[0.0, 0.0, -1.0]), [0.0, 0.0, -1.0]));
+        assert!(close(
+            quat_rotate_vec(&l, &[0.0, 0.0, -1.0]),
+            [0.0, 0.0, -1.0]
+        ));
         let r = wrist_tilt(0.0, true);
         let fwd = quat_rotate_vec(&r, &[0.0, 0.0, -1.0]);
-        assert!((fwd[0] - 10.0_f32.to_radians().sin()).abs() < 1e-4, "{fwd:?}");
+        assert!(
+            (fwd[0] - 10.0_f32.to_radians().sin()).abs() < 1e-4,
+            "{fwd:?}"
+        );
         assert!((fwd[2] + 10.0_f32.to_radians().cos()).abs() < 1e-4);
         // A zero pitch, left hand is the identity.
         assert_eq!(wrist_tilt(0.0, false), [0.0, 0.0, 0.0, 1.0]);

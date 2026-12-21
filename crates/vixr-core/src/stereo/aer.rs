@@ -132,7 +132,14 @@ pub struct TagStats {
 
 impl<P: Copy> TagQueue<P> {
     pub fn new(cap: usize) -> Self {
-        Self { q: VecDeque::new(), cap: cap.max(1), stats: TagStats::default(), last_popped: None, pops: 0, max_lag: None }
+        Self {
+            q: VecDeque::new(),
+            cap: cap.max(1),
+            stats: TagStats::default(),
+            last_popped: None,
+            pops: 0,
+            max_lag: None,
+        }
     }
 
     /// Mitigation (off by default): at a present, tags older than `max_lag` presents are dropped while a newer one is
@@ -166,7 +173,11 @@ impl<P: Copy> TagQueue<P> {
             Some((_, _, at)) => {
                 let lag = self.pops - at;
                 let s = &mut self.stats;
-                s.lag_min = if s.popped - s.empty == 1 { lag } else { s.lag_min.min(lag) };
+                s.lag_min = if s.popped - s.empty == 1 {
+                    lag
+                } else {
+                    s.lag_min.min(lag)
+                };
                 s.lag_max = s.lag_max.max(lag);
                 s.lag_sum += lag;
             }
@@ -209,7 +220,10 @@ pub struct ShownEyes<P> {
 
 impl<P: Copy> Default for ShownEyes<P> {
     fn default() -> Self {
-        Self { poses: [None, None], frames: [None, None] }
+        Self {
+            poses: [None, None],
+            frames: [None, None],
+        }
     }
 }
 
@@ -237,7 +251,11 @@ pub struct HistoryGate {
 
 impl HistoryGate {
     pub const fn new(max_gap: u64) -> Self {
-        Self { last: [None, None], pending: [false, false], max_gap }
+        Self {
+            last: [None, None],
+            pending: [false, false],
+            max_gap,
+        }
     }
 
     /// The dispatch of title frame `frame` for `eye` (title reset flag `title_reset`): whether
@@ -285,7 +303,17 @@ mod tests {
     fn eyes_alternate_starting_left() {
         let mut a = Alternator::new();
         let seq: Vec<Eye> = (0..6).map(|_| a.next_eye()).collect();
-        assert_eq!(seq, [Eye::Left, Eye::Right, Eye::Left, Eye::Right, Eye::Left, Eye::Right]);
+        assert_eq!(
+            seq,
+            [
+                Eye::Left,
+                Eye::Right,
+                Eye::Left,
+                Eye::Right,
+                Eye::Left,
+                Eye::Right
+            ]
+        );
         assert_eq!(a.frames(), 6);
         assert_eq!(Eye::Left.other(), Eye::Right);
         assert_eq!(Eye::from_index(1), Eye::Right);
@@ -323,7 +351,15 @@ mod tests {
         q.pop();
         q.push(Some(2), Some(a.next_eye()));
         q.pop();
-        assert_eq!(q.take_stats(), TagStats { pushed: 2, popped: 2, max_len: 1, ..TagStats::default() });
+        assert_eq!(
+            q.take_stats(),
+            TagStats {
+                pushed: 2,
+                popped: 2,
+                max_len: 1,
+                ..TagStats::default()
+            }
+        );
         // Three setups for one present: the oldest is dropped, the eyes presented next no longer alternate.
         q.push(Some(3), Some(a.next_eye())); // L
         q.push(Some(4), Some(a.next_eye())); // R
@@ -332,7 +368,12 @@ mod tests {
         q.pop();
         q.pop(); // a present without a setup
         let s = q.take_stats();
-        assert_eq!((s.pushed, s.popped, s.overflow, s.empty, s.same_eye, s.max_len), (3, 3, 1, 1, 1, 3));
+        assert_eq!(
+            (
+                s.pushed, s.popped, s.overflow, s.empty, s.same_eye, s.max_len
+            ),
+            (3, 3, 1, 1, 1, 3)
+        );
         assert_eq!(q.take_stats(), TagStats::default());
     }
 
@@ -423,7 +464,10 @@ mod tests {
                 let prev1 = uv(other, px, z);
                 let prev2 = uv(same, px, z);
                 let fixed = prev1 + mv_eye_delta_uv(eye, ipd, tan_x, z);
-                assert!((fixed - prev2).abs() < 1e-6, "{eye:?} px {px} z {z}: {fixed} vs {prev2}");
+                assert!(
+                    (fixed - prev2).abs() < 1e-6,
+                    "{eye:?} px {px} z {z}: {fixed} vs {prev2}"
+                );
             }
         }
         assert_eq!(mv_eye_delta_uv(Eye::Left, ipd, tan_x, 0.0), 0.0);

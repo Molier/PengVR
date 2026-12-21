@@ -184,7 +184,10 @@ mod tests {
         assert_eq!(t, at);
         assert_eq!(back.dir_view, g.dir_view);
         assert_eq!(back.origin_view, g.origin_view);
-        assert_eq!((back.confidence, back.valid, back.tracked), (0.6, true, false));
+        assert_eq!(
+            (back.confidence, back.valid, back.tracked),
+            (0.6, true, false)
+        );
         let st = GazeState {
             dir_view: [0.0, 0.0, -1.0],
             uv: [0.4, 0.55],

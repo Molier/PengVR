@@ -85,7 +85,11 @@ pub fn write_frame(buf: &mut [u8], h: &MaskHeader, f: u32, rates: &[u8]) -> bool
     if buf.len() < need || rates.len() < (h.tiles_w * h.tiles_h) as usize {
         return false;
     }
-    for (y, row) in rates.chunks_exact(h.tiles_w as usize).take(h.tiles_h as usize).enumerate() {
+    for (y, row) in rates
+        .chunks_exact(h.tiles_w as usize)
+        .take(h.tiles_h as usize)
+        .enumerate()
+    {
         let dst = &mut buf[at + y * pitch..at + y * pitch + pitch];
         dst[..row.len()].copy_from_slice(row);
         dst[row.len()..].fill(0);
@@ -97,17 +101,27 @@ pub fn write_frame(buf: &mut [u8], h: &MaskHeader, f: u32, rates: &[u8]) -> bool
 /// `FoveaMaskRate`, for tests and the planner): the rate at pixel `(x, y)` of a target of
 /// `target` size (scaled onto the map's render size, so half-size passes read it too).
 pub fn rate_at(buf: &[u8], x: u32, y: u32, target: [u32; 2]) -> ShadingRate {
-    let word = |i: usize| buf.get(i * 4..i * 4 + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let word = |i: usize| {
+        buf.get(i * 4..i * 4 + 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
     if word(0) != FOVEA_MASK_MAGIC {
         return ShadingRate::Rate1x1;
     }
-    let (tiles_w, tiles_h, tile, rw, rh, fb) = (word(2), word(3), word(4).max(1), word(5), word(6), word(7));
+    let (tiles_w, tiles_h, tile, rw, rh, fb) =
+        (word(2), word(3), word(4).max(1), word(5), word(6), word(7));
     let current = word(1) % MASK_FRAMES;
     let sx = (u64::from(x) * u64::from(rw) / u64::from(target[0].max(1))) as u32;
     let sy = (u64::from(y) * u64::from(rh) / u64::from(target[1].max(1))) as u32;
-    let (tx, ty) = ((sx / tile).min(tiles_w.saturating_sub(1)), (sy / tile).min(tiles_h.saturating_sub(1)));
+    let (tx, ty) = (
+        (sx / tile).min(tiles_w.saturating_sub(1)),
+        (sy / tile).min(tiles_h.saturating_sub(1)),
+    );
     let at = HEADER_BYTES + current * fb + ty * tiles_w.next_multiple_of(4) + tx;
-    buf.get(at as usize).copied().and_then(ShadingRate::from_u8).unwrap_or(ShadingRate::Rate1x1)
+    buf.get(at as usize)
+        .copied()
+        .and_then(ShadingRate::from_u8)
+        .unwrap_or(ShadingRate::Rate1x1)
 }
 
 #[cfg(test)]
@@ -133,7 +147,10 @@ mod tests {
         assert_eq!(h.buffer_bytes(), 64 + 3 * 24);
         assert_eq!(h.frame_offset(4), 64 + 24);
         let w = h.to_words();
-        assert_eq!((w[0], w[2], w[3], w[4], w[7]), (FOVEA_MASK_MAGIC, 5, 3, 16, 24));
+        assert_eq!(
+            (w[0], w[2], w[3], w[4], w[7]),
+            (FOVEA_MASK_MAGIC, 5, 3, 16, 24)
+        );
         assert_eq!(f32::from_bits(w[8]), 0.5);
     }
 
@@ -141,13 +158,22 @@ mod tests {
     fn shader_twin_reads_the_current_frame_at_any_target_size() {
         let mut h = header();
         let mut buf = vec![0u8; h.buffer_bytes() as usize];
-        assert_eq!(rate_at(&buf, 0, 0, [80, 48]), ShadingRate::Rate1x1, "no magic: full rate");
+        assert_eq!(
+            rate_at(&buf, 0, 0, [80, 48]),
+            ShadingRate::Rate1x1,
+            "no magic: full rate"
+        );
         let mut rates = [ShadingRate::Rate1x1.to_u8(); 15];
         rates[4] = ShadingRate::Rate2x2.to_u8(); // tile (4, 0)
         rates[10] = ShadingRate::Rate4x4.to_u8(); // tile (0, 2)
         assert!(write_frame(&mut buf, &h, 1, &rates));
         h.current = 1;
-        buf[..64].copy_from_slice(&h.to_words().iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        buf[..64].copy_from_slice(
+            &h.to_words()
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
         assert_eq!(rate_at(&buf, 79, 0, [80, 48]), ShadingRate::Rate2x2);
         assert_eq!(rate_at(&buf, 0, 47, [80, 48]), ShadingRate::Rate4x4);
         assert_eq!(rate_at(&buf, 40, 20, [80, 48]), ShadingRate::Rate1x1);

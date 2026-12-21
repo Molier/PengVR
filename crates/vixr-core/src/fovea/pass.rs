@@ -192,7 +192,9 @@ pub struct SkipCounters {
 
 impl SkipCounters {
     pub const fn new() -> Self {
-        Self { counts: [const { AtomicU64::new(0) }; SkipReason::COUNT] }
+        Self {
+            counts: [const { AtomicU64::new(0) }; SkipReason::COUNT],
+        }
     }
 
     /// Counts one draw skipped for `reason`.
@@ -256,7 +258,10 @@ impl SkipHistogram {
 
     /// `(reason, count)` for every reason that fired, in discriminant order.
     pub fn non_zero(&self) -> impl Iterator<Item = (SkipReason, u64)> + '_ {
-        SkipReason::ALL.into_iter().map(|r| (r, self.get(r))).filter(|&(_, n)| n != 0)
+        SkipReason::ALL
+            .into_iter()
+            .map(|r| (r, self.get(r)))
+            .filter(|&(_, n)| n != 0)
     }
 
     /// Compact one-line form for the telemetry log (`Reason:count,...`, zeroes omitted).
@@ -330,7 +335,10 @@ impl PsVrsHazards {
     }
 
     /// From the system values (`D3D_NAME`) of a pixel stage's input and output signature rows.
-    pub fn from_system_values(inputs: impl IntoIterator<Item = u32>, outputs: impl IntoIterator<Item = u32>) -> Self {
+    pub fn from_system_values(
+        inputs: impl IntoIterator<Item = u32>,
+        outputs: impl IntoIterator<Item = u32>,
+    ) -> Self {
         let mut bits = 0;
         for v in inputs {
             // D3D_NAME_SAMPLE_INDEX
@@ -387,7 +395,10 @@ impl PsVrsHazards {
 /// The system value (`D3D_NAME`) of each row of an `ISG1`/`OSG1` part: `u32` count, `u32`
 /// rows offset, then 32-byte rows (`stream`, `name_at`, `semantic_index`, `system_value`, ...).
 pub fn signature_system_values(part: &[u8]) -> Vec<u32> {
-    let u32_at = |at: usize| part.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let u32_at = |at: usize| {
+        part.get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
     let (Some(count), Some(base)) = (u32_at(0), u32_at(4)) else {
         return Vec::new();
     };
@@ -418,7 +429,12 @@ pub fn quad_rate_cap(pixels: u32) -> Option<ShadingRate> {
 /// usual tolerance), or with `classes` the render or output size over 1, 2 or 4 (half-res SSAO,
 /// quarter-res bloom, post-upscale passes). Square shadow maps, atlases and cube faces never
 /// match (wrong aspect), so they keep `SizeMismatch`.
-pub fn screen_size_class(target: [u32; 2], render: [u32; 2], output: [u32; 2], classes: bool) -> bool {
+pub fn screen_size_class(
+    target: [u32; 2],
+    render: [u32; 2],
+    output: [u32; 2],
+    classes: bool,
+) -> bool {
     let near = |base: [u32; 2], div: u32, tol: u32| {
         base[0] >= 64
             && base[1] >= 64
@@ -431,7 +447,10 @@ pub fn screen_size_class(target: [u32; 2], render: [u32; 2], output: [u32; 2], c
     if !classes || target[0] < 32 || target[1] < 32 {
         return false;
     }
-    [1, 2, 4].iter().any(|&div| near(render, div, (SIZE_TOLERANCE_PX / div).max(2)) || near(output, div, (SIZE_TOLERANCE_PX / div).max(2)))
+    [1, 2, 4].iter().any(|&div| {
+        near(render, div, (SIZE_TOLERANCE_PX / div).max(2))
+            || near(output, div, (SIZE_TOLERANCE_PX / div).max(2))
+    })
 }
 
 /// Tolerance (pixels) when comparing target / viewport dimensions to `render_size`
@@ -475,9 +494,15 @@ pub fn classify_pass(d: &PassDescriptor) -> PassDecision {
     if !screen_size_class(d.target_size, d.render_size, d.output_size, d.size_classes) {
         // Near a screen size (a class, or within 64 px of the render size): a mismatch, not an
         // off-screen target.
-        let near_render = d.target_size[0].abs_diff(d.render_size[0]) <= 64 && d.target_size[1].abs_diff(d.render_size[1]) <= 64;
-        let screen = near_render || screen_size_class(d.target_size, d.render_size, d.output_size, true);
-        return PassDecision::Skip(if screen { SkipReason::SizeMismatch } else { SkipReason::OffscreenTarget });
+        let near_render = d.target_size[0].abs_diff(d.render_size[0]) <= 64
+            && d.target_size[1].abs_diff(d.render_size[1]) <= 64;
+        let screen =
+            near_render || screen_size_class(d.target_size, d.render_size, d.output_size, true);
+        return PassDecision::Skip(if screen {
+            SkipReason::SizeMismatch
+        } else {
+            SkipReason::OffscreenTarget
+        });
     }
     // If a viewport is bound, it must span the full render target (excludes sub-rect / atlas /
     // picture-in-picture / split draws whose UV does not match HMD gaze coordinates).
@@ -490,7 +515,11 @@ pub fn classify_pass(d: &PassDescriptor) -> PassDecision {
     if let Some([vw, vh]) = d.viewport_size {
         let vdw = (vw - span[0] as f32).abs();
         let vdh = (vh - span[1] as f32).abs();
-        if !vw.is_finite() || !vh.is_finite() || vdw > SIZE_TOLERANCE_PX as f32 || vdh > SIZE_TOLERANCE_PX as f32 {
+        if !vw.is_finite()
+            || !vh.is_finite()
+            || vdw > SIZE_TOLERANCE_PX as f32
+            || vdh > SIZE_TOLERANCE_PX as f32
+        {
             return PassDecision::Skip(SkipReason::ViewportMismatch);
         }
     }
@@ -499,7 +528,9 @@ pub fn classify_pass(d: &PassDescriptor) -> PassDecision {
     if d.ps_hazards.has(PsVrsHazards::SAMPLE_RATE) {
         return PassDecision::Skip(SkipReason::SampleRateShading);
     }
-    if d.ps_hazards.has(PsVrsHazards::DEPTH_OUT | PsVrsHazards::STENCIL_OUT) {
+    if d.ps_hazards
+        .has(PsVrsHazards::DEPTH_OUT | PsVrsHazards::STENCIL_OUT)
+    {
         return PassDecision::Skip(SkipReason::ShaderDepthStencilExport);
     }
     if d.ps_hazards.has(PsVrsHazards::COVERAGE_OUT) && !d.shader_sample_mask_ok {
@@ -568,7 +599,11 @@ mod tests {
         let gbuf = scene_base();
         assert_eq!(classify_pass(&gbuf), PassDecision::ApplyFovea);
 
-        let transparent = PassDescriptor { rtv_count: 1, has_depth: true, ..gbuf };
+        let transparent = PassDescriptor {
+            rtv_count: 1,
+            has_depth: true,
+            ..gbuf
+        };
         assert_eq!(classify_pass(&transparent), PassDecision::ApplyFovea);
     }
 
@@ -576,42 +611,74 @@ mod tests {
     fn excludes_depth_only_ui_post_compute_and_wrong_size() {
         let base = scene_base();
         assert_eq!(
-            classify_pass(&PassDescriptor { rtv_count: 0, ..base }),
+            classify_pass(&PassDescriptor {
+                rtv_count: 0,
+                ..base
+            }),
             PassDecision::Skip(SkipReason::DepthOnly)
         );
         assert_eq!(
-            classify_pass(&PassDescriptor { is_compute: true, ..base }),
+            classify_pass(&PassDescriptor {
+                is_compute: true,
+                ..base
+            }),
             PassDecision::Skip(SkipReason::Compute)
         );
         assert_eq!(
-            classify_pass(&PassDescriptor { has_pixel_shader: false, ..base }),
+            classify_pass(&PassDescriptor {
+                has_pixel_shader: false,
+                ..base
+            }),
             PassDecision::Skip(SkipReason::NoPixelShader)
         );
         assert_eq!(
-            classify_pass(&PassDescriptor { is_presented_target: true, ..base }),
+            classify_pass(&PassDescriptor {
+                is_presented_target: true,
+                ..base
+            }),
             PassDecision::Skip(SkipReason::PresentedTarget)
         );
         assert_eq!(
-            classify_pass(&PassDescriptor { is_ui_composite: true, ..base }),
+            classify_pass(&PassDescriptor {
+                is_ui_composite: true,
+                ..base
+            }),
             PassDecision::Skip(SkipReason::UiComposite)
         );
         // Post-upscale 1440p UI/post target when render res is 1080p:
         assert_eq!(
-            classify_pass(&PassDescriptor { target_size: [2560, 1440], viewport_size: Some([2560.0, 1440.0]), ..base }),
+            classify_pass(&PassDescriptor {
+                target_size: [2560, 1440],
+                viewport_size: Some([2560.0, 1440.0]),
+                ..base
+            }),
             PassDecision::Skip(SkipReason::SizeMismatch)
         );
         // Half-res bloom/SSAO:
         assert_eq!(
-            classify_pass(&PassDescriptor { target_size: [960, 540], viewport_size: Some([960.0, 540.0]), ..base }),
+            classify_pass(&PassDescriptor {
+                target_size: [960, 540],
+                viewport_size: Some([960.0, 540.0]),
+                ..base
+            }),
             PassDecision::Skip(SkipReason::SizeMismatch)
         );
         // A shadow atlas or probe is no screen size at all:
         assert_eq!(
-            classify_pass(&PassDescriptor { target_size: [1024, 4096], viewport_size: Some([1024.0, 4096.0]), ..base }),
+            classify_pass(&PassDescriptor {
+                target_size: [1024, 4096],
+                viewport_size: Some([1024.0, 4096.0]),
+                ..base
+            }),
             PassDecision::Skip(SkipReason::OffscreenTarget)
         );
         assert_eq!(
-            classify_pass(&PassDescriptor { target_size: [256, 256], viewport_size: None, size_classes: true, ..base }),
+            classify_pass(&PassDescriptor {
+                target_size: [256, 256],
+                viewport_size: None,
+                size_classes: true,
+                ..base
+            }),
             PassDecision::Skip(SkipReason::OffscreenTarget)
         );
         // Fullscreen post-process triangle without depth at render res:
@@ -625,15 +692,29 @@ mod tests {
             PassDecision::Skip(SkipReason::FullscreenPostNoDepth)
         );
         // Single-target draw without depth skipped in Scene mode, allowed in AllRender mode:
-        let tiled_light = PassDescriptor { rtv_count: 1, has_depth: false, ..base };
-        assert_eq!(classify_pass(&tiled_light), PassDecision::Skip(SkipReason::SingleTargetNoDepth));
+        let tiled_light = PassDescriptor {
+            rtv_count: 1,
+            has_depth: false,
+            ..base
+        };
         assert_eq!(
-            classify_pass(&PassDescriptor { policy: PassPolicy::AllRender, ..tiled_light }),
+            classify_pass(&tiled_light),
+            PassDecision::Skip(SkipReason::SingleTargetNoDepth)
+        );
+        assert_eq!(
+            classify_pass(&PassDescriptor {
+                policy: PassPolicy::AllRender,
+                ..tiled_light
+            }),
             PassDecision::ApplyFovea
         );
         // Quad-mask stipple fade: a diagonal (checkerboard) pattern stays excluded:
         assert_eq!(
-            classify_pass(&PassDescriptor { has_quad_mask: true, quad_pixels: 0b1001, ..base }),
+            classify_pass(&PassDescriptor {
+                has_quad_mask: true,
+                quad_pixels: 0b1001,
+                ..base
+            }),
             PassDecision::Skip(SkipReason::QuadMaskActive)
         );
     }
@@ -643,12 +724,20 @@ mod tests {
         let base = scene_base();
         // Top row kept (bits 0, 1): equal along x, so 2 wide is right.
         assert_eq!(
-            classify_pass(&PassDescriptor { has_quad_mask: true, quad_pixels: 0b0011, ..base }),
+            classify_pass(&PassDescriptor {
+                has_quad_mask: true,
+                quad_pixels: 0b0011,
+                ..base
+            }),
             PassDecision::ApplyFoveaCapped(ShadingRate::Rate2x1)
         );
         // Left column kept (bits 0, 2): equal along y, so 2 tall is right.
         assert_eq!(
-            classify_pass(&PassDescriptor { has_quad_mask: true, quad_pixels: 0b0101, ..base }),
+            classify_pass(&PassDescriptor {
+                has_quad_mask: true,
+                quad_pixels: 0b0101,
+                ..base
+            }),
             PassDecision::ApplyFoveaCapped(ShadingRate::Rate1x2)
         );
         // Three of four: neither axis is uniform.
@@ -657,7 +746,11 @@ mod tests {
         assert_eq!(quad_rate_cap(0b1111), Some(ShadingRate::Rate4x4));
         // Whole quad: no cap at all.
         assert_eq!(
-            classify_pass(&PassDescriptor { has_quad_mask: true, quad_pixels: 0b1111, ..base }),
+            classify_pass(&PassDescriptor {
+                has_quad_mask: true,
+                quad_pixels: 0b1111,
+                ..base
+            }),
             PassDecision::ApplyFovea
         );
         assert!(PassDecision::ApplyFoveaCapped(ShadingRate::Rate2x1).apply());
@@ -668,7 +761,9 @@ mod tests {
     #[test]
     fn quad_rate_cap_never_merges_pixels_with_different_kills() {
         for pixels in 0..16u32 {
-            let Some(cap) = quad_rate_cap(pixels) else { continue };
+            let Some(cap) = quad_rate_cap(pixels) else {
+                continue;
+            };
             if cap == ShadingRate::Rate4x4 {
                 assert!(pixels == 0 || pixels == 0b1111);
                 continue;
@@ -691,9 +786,19 @@ mod tests {
     #[test]
     fn coverage_depth_and_sample_rate_pixel_stages_stay_full_rate() {
         let base = scene_base();
-        let with = |bits, ok| PassDescriptor { ps_hazards: PsVrsHazards(bits), shader_sample_mask_ok: ok, ..base };
-        assert_eq!(classify_pass(&with(PsVrsHazards::COVERAGE_OUT, false)), PassDecision::Skip(SkipReason::ShaderSampleMask));
-        assert_eq!(classify_pass(&with(PsVrsHazards::COVERAGE_OUT, true)), PassDecision::ApplyFovea);
+        let with = |bits, ok| PassDescriptor {
+            ps_hazards: PsVrsHazards(bits),
+            shader_sample_mask_ok: ok,
+            ..base
+        };
+        assert_eq!(
+            classify_pass(&with(PsVrsHazards::COVERAGE_OUT, false)),
+            PassDecision::Skip(SkipReason::ShaderSampleMask)
+        );
+        assert_eq!(
+            classify_pass(&with(PsVrsHazards::COVERAGE_OUT, true)),
+            PassDecision::ApplyFovea
+        );
         assert_eq!(
             classify_pass(&with(PsVrsHazards::DEPTH_OUT, true)),
             PassDecision::Skip(SkipReason::ShaderDepthStencilExport)
@@ -702,7 +807,10 @@ mod tests {
             classify_pass(&with(PsVrsHazards::STENCIL_OUT, true)),
             PassDecision::Skip(SkipReason::ShaderDepthStencilExport)
         );
-        assert_eq!(classify_pass(&with(PsVrsHazards::SAMPLE_RATE, true)), PassDecision::Skip(SkipReason::SampleRateShading));
+        assert_eq!(
+            classify_pass(&with(PsVrsHazards::SAMPLE_RATE, true)),
+            PassDecision::Skip(SkipReason::SampleRateShading)
+        );
     }
 
     /// A signature part as the DXBC container lays it out.
@@ -724,12 +832,19 @@ mod tests {
     fn hazards_come_from_signature_system_values() {
         // SV_Target (64) only: nothing.
         let target = sig_part(&[64, 64]);
-        assert_eq!(PsVrsHazards::from_signature_parts(None, Some(&target)), PsVrsHazards(0));
+        assert_eq!(
+            PsVrsHazards::from_signature_parts(None, Some(&target)),
+            PsVrsHazards(0)
+        );
         // SV_Target + SV_Coverage + SV_Depth out, SV_Position + SV_SampleIndex in.
         let outs = sig_part(&[64, 66, 65]);
         let ins = sig_part(&[1, 10]);
         let h = PsVrsHazards::from_signature_parts(Some(&ins), Some(&outs));
-        assert!(h.has(PsVrsHazards::COVERAGE_OUT) && h.has(PsVrsHazards::DEPTH_OUT) && h.has(PsVrsHazards::SAMPLE_RATE));
+        assert!(
+            h.has(PsVrsHazards::COVERAGE_OUT)
+                && h.has(PsVrsHazards::DEPTH_OUT)
+                && h.has(PsVrsHazards::SAMPLE_RATE)
+        );
         assert!(!h.has(PsVrsHazards::STENCIL_OUT));
         // Truncated part: the rows that fit.
         assert_eq!(signature_system_values(&outs[..8 + 32 + 16]), vec![64, 66]);
@@ -738,14 +853,35 @@ mod tests {
 
     #[test]
     fn hazards_come_from_native_pixel_state() {
-        assert_eq!(PsVrsHazards::from_native_ps(0, 1 << 1 | 1 << 8), PsVrsHazards(0));
+        assert_eq!(
+            PsVrsHazards::from_native_ps(0, 1 << 1 | 1 << 8),
+            PsVrsHazards(0)
+        );
         // Kill (bit 6) and depth-before-shader (bit 12) are fine at coarse rates.
-        assert_eq!(PsVrsHazards::from_native_ps(1 << 6 | 1 << 12, 0), PsVrsHazards(0));
-        assert_eq!(PsVrsHazards::from_native_ps(1, 0), PsVrsHazards(PsVrsHazards::DEPTH_OUT));
-        assert_eq!(PsVrsHazards::from_native_ps(0b100, 0), PsVrsHazards(PsVrsHazards::STENCIL_OUT));
-        assert_eq!(PsVrsHazards::from_native_ps(1 << 8, 0), PsVrsHazards(PsVrsHazards::COVERAGE_OUT));
-        assert_eq!(PsVrsHazards::from_native_ps(0, 1 << 4), PsVrsHazards(PsVrsHazards::SAMPLE_RATE));
-        assert_eq!(PsVrsHazards::from_native_ps(0, 1), PsVrsHazards(PsVrsHazards::SAMPLE_RATE));
+        assert_eq!(
+            PsVrsHazards::from_native_ps(1 << 6 | 1 << 12, 0),
+            PsVrsHazards(0)
+        );
+        assert_eq!(
+            PsVrsHazards::from_native_ps(1, 0),
+            PsVrsHazards(PsVrsHazards::DEPTH_OUT)
+        );
+        assert_eq!(
+            PsVrsHazards::from_native_ps(0b100, 0),
+            PsVrsHazards(PsVrsHazards::STENCIL_OUT)
+        );
+        assert_eq!(
+            PsVrsHazards::from_native_ps(1 << 8, 0),
+            PsVrsHazards(PsVrsHazards::COVERAGE_OUT)
+        );
+        assert_eq!(
+            PsVrsHazards::from_native_ps(0, 1 << 4),
+            PsVrsHazards(PsVrsHazards::SAMPLE_RATE)
+        );
+        assert_eq!(
+            PsVrsHazards::from_native_ps(0, 1),
+            PsVrsHazards(PsVrsHazards::SAMPLE_RATE)
+        );
     }
 
     #[test]
@@ -754,10 +890,25 @@ mod tests {
         let o = [3840, 2160];
         assert!(screen_size_class([2560, 1440], r, o, false));
         assert!(!screen_size_class([1280, 720], r, o, false));
-        for t in [[1280, 720], [640, 360], [3840, 2160], [1920, 1080], [960, 540], [1920, 1088]] {
+        for t in [
+            [1280, 720],
+            [640, 360],
+            [3840, 2160],
+            [1920, 1080],
+            [960, 540],
+            [1920, 1088],
+        ] {
             assert!(screen_size_class(t, r, o, true), "{t:?}");
         }
-        for t in [[1024, 4096], [1024, 1024], [256, 256], [30, 16], [120, 67], [480, 270], [512, 512]] {
+        for t in [
+            [1024, 4096],
+            [1024, 1024],
+            [256, 256],
+            [30, 16],
+            [120, 67],
+            [480, 270],
+            [512, 512],
+        ] {
             assert!(!screen_size_class(t, r, o, true), "{t:?}");
         }
         let half = PassDescriptor {
@@ -769,7 +920,10 @@ mod tests {
         assert_eq!(classify_pass(&half), PassDecision::ApplyFovea);
         // Viewport must span the target it draws to.
         assert_eq!(
-            classify_pass(&PassDescriptor { viewport_size: Some([1920.0, 1080.0]), ..half }),
+            classify_pass(&PassDescriptor {
+                viewport_size: Some([1920.0, 1080.0]),
+                ..half
+            }),
             PassDecision::Skip(SkipReason::ViewportMismatch)
         );
     }
@@ -798,7 +952,10 @@ mod tests {
         counters.note(SkipReason::RenderSizeUnknown);
         counters.note(SkipReason::UiComposite);
         counters.note(SkipReason::RenderSizeUnknown);
-        assert_eq!(counters.take().summary(), "UiComposite:1,RenderSizeUnknown:2");
+        assert_eq!(
+            counters.take().summary(),
+            "UiComposite:1,RenderSizeUnknown:2"
+        );
     }
 
     #[test]
@@ -806,7 +963,10 @@ mod tests {
         let mut names = std::collections::HashSet::new();
         for (index, reason) in SkipReason::ALL.iter().enumerate() {
             assert_eq!(reason.index(), index);
-            assert!(names.insert(reason.as_str()), "duplicate name for {reason:?}");
+            assert!(
+                names.insert(reason.as_str()),
+                "duplicate name for {reason:?}"
+            );
         }
         assert_eq!(names.len(), SkipReason::COUNT);
     }

@@ -138,13 +138,22 @@ pub fn decoupled_look(anchor: [V3; 3], dyaw: f32, dpitch: f32) -> [V3; 3] {
         up[2] * cp - fwd[2] * sp,
     ];
     let (sy, cy) = dyaw.sin_cos();
-    [rot_z(right, cy, sy), rot_z(fwd1, cy, sy), rot_z(up1, cy, sy)]
+    [
+        rot_z(right, cy, sy),
+        rot_z(fwd1, cy, sy),
+        rot_z(up1, cy, sy),
+    ]
 }
 
 /// `vrcam.rs:438-447`: the red dot. Project the title's aim forward vector into the head view's `[right, forward,
 /// up]` tangent space; None when the aim ray is not ahead of the viewer (`az <= 0.15`). Coordinates are clamped to
 /// +-2.
-pub fn reticle_from_ray(aim_fwd: V3, head_right: V3, head_fwd: V3, head_up: V3) -> Option<(f32, f32)> {
+pub fn reticle_from_ray(
+    aim_fwd: V3,
+    head_right: V3,
+    head_fwd: V3,
+    head_up: V3,
+) -> Option<(f32, f32)> {
     let ax = dot(&aim_fwd, &head_right);
     let ay = dot(&aim_fwd, &head_up);
     let az = dot(&aim_fwd, &head_fwd);
@@ -231,13 +240,34 @@ mod tests {
 
     #[test]
     fn gun_aim_gate_matches_upstream_terms() {
-        assert!(gun_aim_active(false, true, false, true, true, 0.0), "weapon out");
-        assert!(gun_aim_active(false, true, false, true, false, 0.2), "LT held");
-        assert!(!gun_aim_active(false, true, false, true, false, 0.15), "LT at threshold");
-        assert!(!gun_aim_active(true, true, false, true, true, 1.0), "vehicle");
-        assert!(!gun_aim_active(false, false, false, true, true, 1.0), "motion off");
-        assert!(!gun_aim_active(false, true, true, true, true, 1.0), "external mod");
-        assert!(!gun_aim_active(false, true, false, false, true, 1.0), "no aim pose");
+        assert!(
+            gun_aim_active(false, true, false, true, true, 0.0),
+            "weapon out"
+        );
+        assert!(
+            gun_aim_active(false, true, false, true, false, 0.2),
+            "LT held"
+        );
+        assert!(
+            !gun_aim_active(false, true, false, true, false, 0.15),
+            "LT at threshold"
+        );
+        assert!(
+            !gun_aim_active(true, true, false, true, true, 1.0),
+            "vehicle"
+        );
+        assert!(
+            !gun_aim_active(false, false, false, true, true, 1.0),
+            "motion off"
+        );
+        assert!(
+            !gun_aim_active(false, true, true, true, true, 1.0),
+            "external mod"
+        );
+        assert!(
+            !gun_aim_active(false, true, false, false, true, 1.0),
+            "no aim pose"
+        );
     }
 
     #[test]
@@ -259,11 +289,7 @@ mod tests {
 
     #[test]
     fn decoupled_look_pitches_then_yaws_the_anchor() {
-        let anchor = [
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-        ];
+        let anchor = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let look = decoupled_look(anchor, 0.0, 0.0);
         assert_eq!(look, anchor);
         // Pitch +90 about right: forward becomes up.

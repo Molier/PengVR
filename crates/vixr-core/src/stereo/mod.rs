@@ -320,14 +320,23 @@ pub fn classify_pass_obs(obs: &PassObservation) -> (PassKind, ViewDependence) {
         }
         LayerTag::VrEyes => return (PassKind::VrEyes, ViewDependence::PostStereo),
         LayerTag::HudlessCopy => return (PassKind::UiHud, ViewDependence::PostStereo),
-        LayerTag::PresentCopy | LayerTag::ListStart | LayerTag::AfterUpscaler | LayerTag::LayerOther => {
+        LayerTag::PresentCopy
+        | LayerTag::ListStart
+        | LayerTag::AfterUpscaler
+        | LayerTag::LayerOther => {
             return (PassKind::LayerOverhead, ViewDependence::ViewIndependent);
         }
         LayerTag::None => {}
     }
 
     if obs.is_compute {
-        let screen = is_screen_space_dispatch(obs.groups, obs.render_w, obs.render_h, obs.output_w, obs.output_h);
+        let screen = is_screen_space_dispatch(
+            obs.groups,
+            obs.render_w,
+            obs.render_h,
+            obs.output_w,
+            obs.output_h,
+        );
         if obs.has_rt {
             // Indirect RT dispatches running after G-buffer are tile-classified screen-space ray
             // queries (RT shadows, RTGI, RT reflections) -> shared candidates in split stereo.
@@ -339,13 +348,18 @@ pub fn classify_pass_obs(obs: &PassObservation) -> (PassKind, ViewDependence) {
             };
             return (PassKind::RtDispatch, dep);
         }
-        if obs.after_upscaler && (screen || is_aspect_matched_2d(obs.groups, obs.output_w, obs.output_h)) {
+        if obs.after_upscaler
+            && (screen || is_aspect_matched_2d(obs.groups, obs.output_w, obs.output_h))
+        {
             return (PassKind::PostProcess, ViewDependence::ViewDependent);
         }
         if screen || (obs.after_gbuffer && !obs.after_upscaler && obs.is_indirect) {
             return (PassKind::LightingCompute, ViewDependence::ViewDependent);
         }
-        return (PassKind::CullingOrWorldCompute, ViewDependence::ViewIndependent);
+        return (
+            PassKind::CullingOrWorldCompute,
+            ViewDependence::ViewIndependent,
+        );
     }
 
     // Graphics draw pass
@@ -364,9 +378,20 @@ pub fn classify_pass_obs(obs: &PassObservation) -> (PassKind, ViewDependence) {
 
     // Depth-only pass (`rtv_count == 0` or no pixel shader)
     if obs.rtv_count == 0 {
-        let dw = if obs.dsv_w > 0 { obs.dsv_w } else { obs.target_w };
-        let dh = if obs.dsv_h > 0 { obs.dsv_h } else { obs.target_h };
-        if obs.render_w > 0 && near_size(dw, dh, obs.render_w, obs.render_h) && obs.target_array <= 1 {
+        let dw = if obs.dsv_w > 0 {
+            obs.dsv_w
+        } else {
+            obs.target_w
+        };
+        let dh = if obs.dsv_h > 0 {
+            obs.dsv_h
+        } else {
+            obs.target_h
+        };
+        if obs.render_w > 0
+            && near_size(dw, dh, obs.render_w, obs.render_h)
+            && obs.target_array <= 1
+        {
             return (PassKind::DepthPrepass, ViewDependence::ViewDependent);
         }
         // Square / atlas / array / non-render-res depth-only passes are shadow maps (or reflection/cube depth).
@@ -380,7 +405,10 @@ pub fn classify_pass_obs(obs: &PassObservation) -> (PassKind, ViewDependence) {
 
     // Post-upscaler graphics passes at output resolution or smaller post-chain targets
     if obs.after_upscaler {
-        if near_size(obs.target_w, obs.target_h, obs.output_w, obs.output_h) && obs.blend && !obs.has_dsv {
+        if near_size(obs.target_w, obs.target_h, obs.output_w, obs.output_h)
+            && obs.blend
+            && !obs.has_dsv
+        {
             return (PassKind::UiHud, ViewDependence::PostStereo);
         }
         if !obs.has_dsv {
@@ -398,17 +426,28 @@ pub fn classify_pass_obs(obs: &PassObservation) -> (PassKind, ViewDependence) {
     }
 
     // Blended scene passes (transparents, decals, particles, foliage alpha)
-    if obs.blend && obs.has_dsv && is_screen_res(obs.target_w, obs.target_h, obs.render_w, obs.render_h) {
+    if obs.blend
+        && obs.has_dsv
+        && is_screen_res(obs.target_w, obs.target_h, obs.render_w, obs.render_h)
+    {
         return (PassKind::Transparent, ViewDependence::ViewDependent);
     }
 
     // Single-RT opaque geometry draw with depth write at render res (e.g. forward / emissive / velocity)
-    if obs.depth_write && !obs.blend && obs.has_dsv && near_size(obs.target_w, obs.target_h, obs.render_w, obs.render_h) {
+    if obs.depth_write
+        && !obs.blend
+        && obs.has_dsv
+        && near_size(obs.target_w, obs.target_h, obs.render_w, obs.render_h)
+    {
         return (PassKind::GBuffer, ViewDependence::ViewDependent);
     }
 
     // Non-render-res cubemap / reflection / shadow colour / UI pre-render
-    if obs.target_array > 1 || (obs.target_w > 0 && obs.target_w == obs.target_h && !near_size(obs.target_w, obs.target_h, obs.render_w, obs.render_h)) {
+    if obs.target_array > 1
+        || (obs.target_w > 0
+            && obs.target_w == obs.target_h
+            && !near_size(obs.target_w, obs.target_h, obs.render_w, obs.render_h))
+    {
         return (PassKind::ShadowMap, ViewDependence::ViewIndependent);
     }
 
@@ -567,7 +606,8 @@ impl StereoRouteCosts {
         let vrs_save_one_eye = t.vrs_eligible_ms * p.vrs_pass_saving_frac.clamp(0.0, 0.75);
 
         let baseline_depth_ms = mono + fg + vr_warp;
-        let route_a_depth_plus_ms = mono + fg + vr_warp + p.depth_plus_extra_ms * p.fg_multiplier.max(1.0);
+        let route_a_depth_plus_ms =
+            mono + fg + vr_warp + p.depth_plus_extra_ms * p.fg_multiplier.max(1.0);
         let route_b_aer_synth_ms = mono + fg + p.aer_reproj_ms * p.fg_multiplier.max(1.0);
 
         let shared_kept_once = shared * p.rt_shared_frac.clamp(0.0, 1.0);
@@ -576,13 +616,17 @@ impl StereoRouteCosts {
         let per_eye_with_vrs = (per_eye_no_vrs - vrs_save_one_eye).max(0.0);
 
         // Split stereo runs view-independent + shared RT once, view-dependent twice, UI once, plus FG if used.
-        let route_c_split_no_vrs_ms = indep + shared_kept_once + 2.0 * per_eye_no_vrs + ui + p.split_overhead_ms + fg;
+        let route_c_split_no_vrs_ms =
+            indep + shared_kept_once + 2.0 * per_eye_no_vrs + ui + p.split_overhead_ms + fg;
         let route_c_split_with_vrs_ms =
             indep + shared_kept_once + 2.0 * per_eye_with_vrs + ui + p.split_overhead_ms + fg;
 
         // Wide centre scales pixel-bound view-dependent work by `wide_pixel_scale`.
-        let wide_extra = (dep + shared) * p.pixel_bound_frac.clamp(0.0, 1.0) * (p.wide_pixel_scale - 1.0).max(0.0);
-        let route_d_wide_centre_ms = mono + wide_extra + fg + vr_warp + p.depth_plus_extra_ms * p.fg_multiplier.max(1.0);
+        let wide_extra = (dep + shared)
+            * p.pixel_bound_frac.clamp(0.0, 1.0)
+            * (p.wide_pixel_scale - 1.0).max(0.0);
+        let route_d_wide_centre_ms =
+            mono + wide_extra + fg + vr_warp + p.depth_plus_extra_ms * p.fg_multiplier.max(1.0);
 
         // Naive dual duplicates all non-UI mono rendering.
         let naive_dual_ms = 2.0 * (mono - ui).max(0.0) + ui + fg;
@@ -821,7 +865,10 @@ mod tests {
         };
         assert_eq!(
             classify_pass_obs(&ind_cull),
-            (PassKind::CullingOrWorldCompute, ViewDependence::ViewIndependent)
+            (
+                PassKind::CullingOrWorldCompute,
+                ViewDependence::ViewIndependent
+            )
         );
 
         // Post-G-buffer indirect RT dispatch is SharedCandidate (not ViewIndependent)
@@ -852,16 +899,61 @@ mod tests {
     #[test]
     fn cost_model_orders_routes_sensibly() {
         let mut t = FramePassTimes::default();
-        t.add(PassKind::ShadowMap, ViewDependence::ViewIndependent, 3.0, false);
-        t.add(PassKind::RtBuild, ViewDependence::ViewIndependent, 1.0, false);
-        t.add(PassKind::CullingOrWorldCompute, ViewDependence::ViewIndependent, 2.0, false);
-        t.add(PassKind::RtDispatch, ViewDependence::ViewIndependent, 2.0, false);
-        t.add(PassKind::RtDispatch, ViewDependence::SharedCandidate, 5.0, false);
+        t.add(
+            PassKind::ShadowMap,
+            ViewDependence::ViewIndependent,
+            3.0,
+            false,
+        );
+        t.add(
+            PassKind::RtBuild,
+            ViewDependence::ViewIndependent,
+            1.0,
+            false,
+        );
+        t.add(
+            PassKind::CullingOrWorldCompute,
+            ViewDependence::ViewIndependent,
+            2.0,
+            false,
+        );
+        t.add(
+            PassKind::RtDispatch,
+            ViewDependence::ViewIndependent,
+            2.0,
+            false,
+        );
+        t.add(
+            PassKind::RtDispatch,
+            ViewDependence::SharedCandidate,
+            5.0,
+            false,
+        );
         t.add(PassKind::GBuffer, ViewDependence::ViewDependent, 8.0, true);
-        t.add(PassKind::LightingCompute, ViewDependence::ViewDependent, 4.0, false);
-        t.add(PassKind::Transparent, ViewDependence::ViewDependent, 2.0, true);
-        t.add(PassKind::Upscaler, ViewDependence::ViewDependent, 1.5, false);
-        t.add(PassKind::PostProcess, ViewDependence::ViewDependent, 1.5, false);
+        t.add(
+            PassKind::LightingCompute,
+            ViewDependence::ViewDependent,
+            4.0,
+            false,
+        );
+        t.add(
+            PassKind::Transparent,
+            ViewDependence::ViewDependent,
+            2.0,
+            true,
+        );
+        t.add(
+            PassKind::Upscaler,
+            ViewDependence::ViewDependent,
+            1.5,
+            false,
+        );
+        t.add(
+            PassKind::PostProcess,
+            ViewDependence::ViewDependent,
+            1.5,
+            false,
+        );
         t.add(PassKind::UiHud, ViewDependence::PostStereo, 0.5, false);
         t.add(PassKind::FrameGen, ViewDependence::PostStereo, 2.0, false);
         t.add(PassKind::VrEyes, ViewDependence::PostStereo, 1.0, false);
@@ -873,6 +965,9 @@ mod tests {
         assert!(costs.route_c_split_no_vrs_ms < costs.naive_dual_ms);
         // Verify VRS savings applied to both eyes: 10 ms eligible * 0.30 * 2 eyes = 6.0 ms saved.
         let vrs_delta = costs.route_c_split_no_vrs_ms - costs.route_c_split_with_vrs_ms;
-        assert!((vrs_delta - 6.0).abs() < 1e-6, "expected 6.0 ms saved, got {vrs_delta}");
+        assert!(
+            (vrs_delta - 6.0).abs() < 1e-6,
+            "expected 6.0 ms saved, got {vrs_delta}"
+        );
     }
 }

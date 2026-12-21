@@ -28,9 +28,8 @@
 //! All lengths are metres, times are seconds, angles are radians unless a
 //! function's name says otherwise.
 
-
-
 pub mod abi;
+pub mod ads;
 pub mod arbiter;
 pub mod bridge;
 pub mod door;
@@ -43,7 +42,6 @@ pub mod reload;
 pub mod scanner;
 pub mod sector;
 pub mod throw;
-pub mod ads;
 
 /// Small vector helpers shared by the modules (plain `[f32; 3]` arrays keep
 /// the crate dependency-free and the layout explicit).

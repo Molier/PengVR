@@ -21,7 +21,12 @@ pub const FALLBACK_TOUCH: &str = "/interaction_profiles/oculus/touch_controller"
 pub const FALLBACK_INDEX: &str = "/interaction_profiles/valve/index_controller";
 pub const FALLBACK_WMR: &str = "/interaction_profiles/microsoft/motion_controller";
 pub const FALLBACK_SIMPLE: &str = "/interaction_profiles/khr/simple_controller";
-pub const FALLBACK_PROFILES: &[&str] = &[FALLBACK_TOUCH, FALLBACK_INDEX, FALLBACK_WMR, FALLBACK_SIMPLE];
+pub const FALLBACK_PROFILES: &[&str] = &[
+    FALLBACK_TOUCH,
+    FALLBACK_INDEX,
+    FALLBACK_WMR,
+    FALLBACK_SIMPLE,
+];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Hand {
@@ -741,11 +746,17 @@ mod tests {
         assert_eq!(FALLBACK_PROFILES.len(), 4);
         let mut all: BTreeSet<&str> = FALLBACK_PROFILES.iter().copied().collect();
         assert_eq!(all.len(), 4, "fallback profile list has a duplicate");
-        assert!(all.insert(PROFILE), "Frame profile must not equal a fallback");
+        assert!(
+            all.insert(PROFILE),
+            "Frame profile must not equal a fallback"
+        );
         for profile in all {
             assert!(profile.starts_with("/interaction_profiles/"));
             assert_ne!(controller_kind(profile), ControllerKind::Unknown);
         }
-        assert_eq!(controller_kind("/interaction_profiles/vendor/unknown"), ControllerKind::Unknown);
+        assert_eq!(
+            controller_kind("/interaction_profiles/vendor/unknown"),
+            ControllerKind::Unknown
+        );
     }
 }

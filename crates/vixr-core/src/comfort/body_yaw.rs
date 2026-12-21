@@ -31,11 +31,7 @@ pub const NECK_GAIN: f32 = 10.0;
 pub const AGREE_WINDOW_DEG: f32 = 15.0;
 
 fn finite(v: f32) -> Option<f32> {
-    if v.is_finite() {
-        Some(v)
-    } else {
-        None
-    }
+    if v.is_finite() { Some(v) } else { None }
 }
 
 fn sanitize_dt(dt_s: f32) -> f32 {

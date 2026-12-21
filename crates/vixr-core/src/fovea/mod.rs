@@ -18,14 +18,14 @@ pub mod tilemap;
 pub mod upscale_box;
 
 pub use gaze::{FovAngles, GazeFilter, GazeSample, GazeState};
-pub use upscale_box::{FoveatedBox, FoveatedTracker, FoveatedUpdate};
 pub use pass::{
-    PassDecision, PassDescriptor, PassPolicy, PsVrsHazards, SkipCounters, SkipHistogram, SkipReason, classify_pass,
-    quad_rate_cap, screen_size_class, signature_system_values,
+    PassDecision, PassDescriptor, PassPolicy, PsVrsHazards, SkipCounters, SkipHistogram,
+    SkipReason, classify_pass, quad_rate_cap, screen_size_class, signature_system_values,
 };
 pub use tilemap::{
     TileMap, TileStats, cap_area_deg2, generate_tile_map, warp_step_scale, write_tile_map_pitched,
 };
+pub use upscale_box::{FoveatedBox, FoveatedTracker, FoveatedUpdate};
 
 /// Kill-switch and tracking mode (`VIXR_FOVEA=0|fixed|eye`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,8 +132,16 @@ impl ShadingRate {
 
     /// Clamps axis log2 values to `<= 1` (`max 2x2`) when hardware lacks additional shading rates.
     pub const fn clamp_to_2x2(self) -> Self {
-        let x = if self.x_axis_log2() > 1 { 1 } else { self.x_axis_log2() };
-        let y = if self.y_axis_log2() > 1 { 1 } else { self.y_axis_log2() };
+        let x = if self.x_axis_log2() > 1 {
+            1
+        } else {
+            self.x_axis_log2()
+        };
+        let y = if self.y_axis_log2() > 1 {
+            1
+        } else {
+            self.y_axis_log2()
+        };
         match (x << 2) | y {
             0x00 => Self::Rate1x1,
             0x01 => Self::Rate1x2,
@@ -459,16 +467,25 @@ mod tests {
         // A 4K post target is larger than the image: unbind.
         assert_eq!(sticky_image_combiners(none, [3840, 2160], cover), None);
         assert_eq!(sticky_image_combiners(none, [0, 0], cover), None);
-        let max = EffectiveVrsState { combiners: [Combiner::Override, Combiner::Max], ..none };
+        let max = EffectiveVrsState {
+            combiners: [Combiner::Override, Combiner::Max],
+            ..none
+        };
         assert_eq!(
             sticky_image_combiners(max, [800, 600], cover),
             Some([Combiner::Override, Combiner::Passthrough])
         );
         for c in [Combiner::Min, Combiner::Override] {
-            let e = EffectiveVrsState { combiners: [Combiner::Passthrough, c], ..none };
+            let e = EffectiveVrsState {
+                combiners: [Combiner::Passthrough, c],
+                ..none
+            };
             assert_eq!(sticky_image_combiners(e, [800, 600], cover), None);
         }
-        let fovea = EffectiveVrsState { image: VrsImageSource::Fovea, ..none };
+        let fovea = EffectiveVrsState {
+            image: VrsImageSource::Fovea,
+            ..none
+        };
         assert_eq!(sticky_image_combiners(fovea, [800, 600], cover), None);
     }
     use super::*;
@@ -523,8 +540,14 @@ mod tests {
         assert_eq!(ShadingRate::Rate4x2.clamp_to_2x2(), ShadingRate::Rate2x2);
         assert_eq!(ShadingRate::Rate2x4.clamp_to_2x2(), ShadingRate::Rate2x2);
         assert_eq!(ShadingRate::Rate2x1.clamp_to_2x2(), ShadingRate::Rate2x1);
-        assert_eq!(ShadingRate::Rate1x2.combine_max(ShadingRate::Rate2x1), ShadingRate::Rate2x2);
-        assert_eq!(ShadingRate::Rate2x2.combine_min(ShadingRate::Rate1x2), ShadingRate::Rate1x2);
+        assert_eq!(
+            ShadingRate::Rate1x2.combine_max(ShadingRate::Rate2x1),
+            ShadingRate::Rate2x2
+        );
+        assert_eq!(
+            ShadingRate::Rate2x2.combine_min(ShadingRate::Rate1x2),
+            ShadingRate::Rate1x2
+        );
     }
 
     #[test]

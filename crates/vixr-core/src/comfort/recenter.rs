@@ -271,7 +271,15 @@ mod tests {
                     let level = horizontal(q).expect("valid pose has a heading");
                     assert_eq!(level[0], 0.0);
                     assert_eq!(level[2], 0.0);
-                    assert!((level[0] * level[0] + level[1] * level[1] + level[2] * level[2] + level[3] * level[3] - 1.0).abs() < 1e-5);
+                    assert!(
+                        (level[0] * level[0]
+                            + level[1] * level[1]
+                            + level[2] * level[2]
+                            + level[3] * level[3]
+                            - 1.0)
+                            .abs()
+                            < 1e-5
+                    );
                     let (got_yaw, got_pitch, got_roll) = quat_to_ypr(level);
                     assert!(wrap_pi(got_yaw - yaw).abs() < 1e-5, "{yaw} {got_yaw}");
                     assert!(got_pitch.abs() < 1e-5);
@@ -329,6 +337,10 @@ mod tests {
         assert_eq!(camera_offset(head, [0.0; 3], false), [0.0; 3]);
         // A zero (invalid) head quaternion normalises to identity: the delta passes through.
         let out = camera_offset([0.0; 4], [0.2, 0.1, -0.3], true);
-        assert!((out[0] - 0.2).abs() < 1e-5 && (out[1] - 0.1).abs() < 1e-5 && (out[2] + 0.3).abs() < 1e-5);
+        assert!(
+            (out[0] - 0.2).abs() < 1e-5
+                && (out[1] - 0.1).abs() < 1e-5
+                && (out[2] + 0.3).abs() < 1e-5
+        );
     }
 }

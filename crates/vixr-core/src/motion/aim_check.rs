@@ -23,7 +23,10 @@ pub fn wrap(a: f32) -> f32 {
 
 /// The heading/pitch the check derives from a frame's forward row (`fw`: x, y, z; z up).
 pub fn want(fw: [f32; 3]) -> (f32, f32) {
-    (fw[1].atan2(fw[0]) - FRAC_PI_2, fw[2].clamp(-1.0, 1.0).asin())
+    (
+        fw[1].atan2(fw[0]) - FRAC_PI_2,
+        fw[2].clamp(-1.0, 1.0).asin(),
+    )
 }
 
 /// One comparison of the camera's stored heading/pitch with its frame.

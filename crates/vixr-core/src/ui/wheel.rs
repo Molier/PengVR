@@ -31,7 +31,11 @@ mod tests {
     #[test]
     fn left_stick_moves_the_selection_when_the_right_rests() {
         let (l, r) = wheel_sticks([0.0, 1.0], [0.0, 0.0]);
-        assert_eq!(r, [0.0, 1.0], "the wheel (title: right stick) sees the left stick's up");
+        assert_eq!(
+            r,
+            [0.0, 1.0],
+            "the wheel (title: right stick) sees the left stick's up"
+        );
         assert_eq!(l, [0.0, 0.0], "no walking while picking");
     }
 
@@ -45,7 +49,13 @@ mod tests {
 
     #[test]
     fn right_stick_wins_and_resting_sticks_pass_through() {
-        assert_eq!(wheel_sticks([0.8, 0.0], [0.0, 0.7]), ([0.8, 0.0], [0.0, 0.7]));
-        assert_eq!(wheel_sticks([0.1, 0.0], [0.05, 0.0]), ([0.1, 0.0], [0.05, 0.0]));
+        assert_eq!(
+            wheel_sticks([0.8, 0.0], [0.0, 0.7]),
+            ([0.8, 0.0], [0.0, 0.7])
+        );
+        assert_eq!(
+            wheel_sticks([0.1, 0.0], [0.05, 0.0]),
+            ([0.1, 0.0], [0.05, 0.0])
+        );
     }
 }

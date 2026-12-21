@@ -97,7 +97,9 @@ pub fn write_tile_map_pitched(
     let (tiles_w, tiles_h) = tile_dimensions(render_w, render_h, cfg.tile_size);
     let total_tiles = tiles_w * tiles_h;
 
-    if row_pitch < tiles_w as usize || dst.len() < (tiles_h as usize).saturating_sub(1) * row_pitch + tiles_w as usize {
+    if row_pitch < tiles_w as usize
+        || dst.len() < (tiles_h as usize).saturating_sub(1) * row_pitch + tiles_w as usize
+    {
         return TileStats {
             tiles_w,
             tiles_h,
@@ -289,17 +291,28 @@ mod tests {
             assert_eq!(map.tiles_h, 135);
             assert_eq!(map.data.len(), 240 * 135);
             assert_eq!(
-                map.stats.tiles_1x1 + map.stats.tiles_1x2_2x1 + map.stats.tiles_2x2 + map.stats.tiles_4x4,
+                map.stats.tiles_1x1
+                    + map.stats.tiles_1x2_2x1
+                    + map.stats.tiles_2x2
+                    + map.stats.tiles_4x4,
                 map.stats.total_tiles
             );
             assert!(map.stats.tiles_1x1 > 0);
             if allow_4x4 {
                 assert!(map.stats.tiles_4x4 > 0);
-                assert!(map.stats.shading_savings_pct > 70.0, "expected >70% savings with 4x4, got {}", map.stats.shading_savings_pct);
+                assert!(
+                    map.stats.shading_savings_pct > 70.0,
+                    "expected >70% savings with 4x4, got {}",
+                    map.stats.shading_savings_pct
+                );
             } else {
                 assert_eq!(map.stats.tiles_4x4, 0);
                 assert!(map.stats.tiles_2x2 > 0);
-                assert!(map.stats.shading_savings_pct > 50.0, "expected >50% savings with 2x2, got {}", map.stats.shading_savings_pct);
+                assert!(
+                    map.stats.shading_savings_pct > 50.0,
+                    "expected >50% savings with 2x2, got {}",
+                    map.stats.shading_savings_pct
+                );
             }
         }
     }
@@ -396,7 +409,11 @@ mod tests {
     #[test]
     fn mode_off_emits_all_1x1_and_pitched_writer_respects_padding() {
         let fov = FovAngles::default();
-        let cfg = FoveaConfig { mode: FoveaMode::Off, tile_size: 8, ..Default::default() };
+        let cfg = FoveaConfig {
+            mode: FoveaMode::Off,
+            tile_size: 8,
+            ..Default::default()
+        };
         let gaze = fixed_gaze([0.0, 0.0, -1.0], fov, &cfg);
         let mut buf = vec![0xFFu8; 256 * 10];
         let stats = write_tile_map_pitched(&mut buf, 256, 64, 64, fov, &gaze, &cfg);
@@ -465,7 +482,10 @@ mod tests {
         let vfov_deg = 120.83f32;
         let aspect = render_w as f32 / render_h as f32;
         let fov = FovAngles::symmetric_vfov(vfov_deg.to_radians(), aspect);
-        let cfg = FoveaConfig { mode: FoveaMode::Eye, ..FoveaConfig::default() }; // inner 20 deg, mid 35 deg, allow_4x4 false.
+        let cfg = FoveaConfig {
+            mode: FoveaMode::Eye,
+            ..FoveaConfig::default()
+        }; // inner 20 deg, mid 35 deg, allow_4x4 false.
         assert_eq!(cfg.inner_radius_deg, 20.0);
         assert_eq!(cfg.mid_radius_deg, 35.0);
         let gaze = fixed_gaze([0.0, 0.0, -1.0], fov, &cfg);
@@ -476,9 +496,15 @@ mod tests {
         // Prior defaults on this exact scene gave ~0.71 % / ~3.02 %; the new ones must clear it
         // by a wide margin (roughly 4x on the inner ring, since area grows with radius^2 near
         // the centre and the radius doubled).
-        assert!(fullrate_pct > 2.3, "fullrate_pct {fullrate_pct} not generous enough");
+        assert!(
+            fullrate_pct > 2.3,
+            "fullrate_pct {fullrate_pct} not generous enough"
+        );
         assert!(mid_pct > 6.0, "mid_pct {mid_pct} not generous enough");
-        assert_eq!(map.stats.tiles_4x4, 0, "no 4x4 rate support on this (RADV) hardware class");
+        assert_eq!(
+            map.stats.tiles_4x4, 0,
+            "no 4x4 rate support on this (RADV) hardware class"
+        );
         // The exact-angle (resolution independent) full-rate area must also have grown ~4x: a
         // spherical cap's solid angle scales with `1 - cos(theta)`, so doubling the half-angle
         // from 10 to 20 deg is not exactly a 4x area increase (the small-angle approximation), but
@@ -498,6 +524,9 @@ mod tests {
         // A 90 deg half-angle cap is exactly half the sphere: 4*pi sr = 4*pi*(180/pi)^2 deg^2.
         let hemisphere = cap_area_deg2(90.0);
         let half_sphere_deg2 = 2.0 * std::f32::consts::PI * (180.0 / std::f32::consts::PI).powi(2);
-        assert!((hemisphere / half_sphere_deg2 - 1.0).abs() < 1e-3, "{hemisphere} {half_sphere_deg2}");
+        assert!(
+            (hemisphere / half_sphere_deg2 - 1.0).abs() < 1e-3,
+            "{hemisphere} {half_sphere_deg2}"
+        );
     }
 }

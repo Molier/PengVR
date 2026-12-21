@@ -89,14 +89,14 @@ impl FoveatedBox {
         let fov_out_h = (((upscale[1] as f64 * p).round() as u32) & !1)
             .max(FOV_OUT_MIN)
             .min(upscale[1]);
-        let fov_ren_w = (((render[0] as f64 * fov_out_w as f64 / upscale[0] as f64).round() as u32)
-            & !1)
-            .max(FOV_REN_MIN)
-            .min(render[0]);
-        let fov_ren_h = (((render[1] as f64 * fov_out_h as f64 / upscale[1] as f64).round() as u32)
-            & !1)
-            .max(FOV_REN_MIN)
-            .min(render[1]);
+        let fov_ren_w =
+            (((render[0] as f64 * fov_out_w as f64 / upscale[0] as f64).round() as u32) & !1)
+                .max(FOV_REN_MIN)
+                .min(render[0]);
+        let fov_ren_h =
+            (((render[1] as f64 * fov_out_h as f64 / upscale[1] as f64).round() as u32) & !1)
+                .max(FOV_REN_MIN)
+                .min(render[1]);
         let max_ox = upscale[0].saturating_sub(fov_out_w);
         let max_oy = upscale[1].saturating_sub(fov_out_h);
         let max_rx = render[0].saturating_sub(fov_ren_w);
@@ -117,7 +117,9 @@ impl FoveatedBox {
             .min(max_rx);
         let ren_y0 = (((out_y0 as f64 * render[1] as f64 / upscale[1] as f64).round() as u32) & !1)
             .min(max_ry);
-        let feather = FEATHER_MAX.min(fov_out_w / FEATHER_DIVISOR).min(fov_out_h / FEATHER_DIVISOR);
+        let feather = FEATHER_MAX
+            .min(fov_out_w / FEATHER_DIVISOR)
+            .min(fov_out_h / FEATHER_DIVISOR);
         Some(Self {
             render,
             upscale,
@@ -335,9 +337,16 @@ mod tests {
             assert!(tracker.compute(RENDER, UPSCALE, 35, [0.5, 0.5]).is_some());
             assert!(tracker.anchor().is_some());
             assert_eq!(tracker.compute(render, upscale, pct, [0.5, 0.5]), None);
-            assert_eq!(tracker.anchor(), None, "anchor cleared on {render:?} {upscale:?} {pct}");
+            assert_eq!(
+                tracker.anchor(),
+                None,
+                "anchor cleared on {render:?} {upscale:?} {pct}"
+            );
             // compute_at rejects the same inputs directly.
-            assert_eq!(FoveatedBox::compute_at(render, upscale, pct, [0.5, 0.5]), None);
+            assert_eq!(
+                FoveatedBox::compute_at(render, upscale, pct, [0.5, 0.5]),
+                None
+            );
         }
         // Exactly at the minimum sizes it works (height 240 < fov minimum 256: the box is the
         // whole 240-pixel image, HLSL clamp semantics which upstream relies on).
@@ -362,7 +371,10 @@ mod tests {
         // The dead zone clamps the same way (pct 10 -> 20).
         let mut a = None;
         let mut b = None;
-        assert_eq!(stabilize_gaze(&mut a, [0.0, 0.0], 10), stabilize_gaze(&mut b, [0.0, 0.0], 20));
+        assert_eq!(
+            stabilize_gaze(&mut a, [0.0, 0.0], 10),
+            stabilize_gaze(&mut b, [0.0, 0.0], 20)
+        );
     }
 
     #[test]
@@ -431,19 +443,29 @@ mod tests {
         assert_eq!(b.feather, FEATHER_MAX);
         assert_eq!(
             b.feather,
-            FEATHER_MAX.min(b.fov_out[0] / FEATHER_DIVISOR).min(b.fov_out[1] / FEATHER_DIVISOR)
+            FEATHER_MAX
+                .min(b.fov_out[0] / FEATHER_DIVISOR)
+                .min(b.fov_out[1] / FEATHER_DIVISOR)
         );
         let mid_y = b.out_base[1] + b.fov_out[1] / 2;
         // Outside the box: no weight.
         assert_eq!(b.feather_weight_at([b.out_base[0] - 1, mid_y]), None);
-        assert_eq!(b.feather_weight_at([b.out_base[0] + b.fov_out[0], mid_y]), None);
+        assert_eq!(
+            b.feather_weight_at([b.out_base[0] + b.fov_out[0], mid_y]),
+            None
+        );
         // On the seam edge (d = 0): smoothstep(0.5 / 24).
         let edge = b.feather_weight_at([b.out_base[0], mid_y]).unwrap();
         let expected_edge = smoothstep_01(0.5 / 24.0);
-        assert!((edge - expected_edge).abs() < 1e-6, "{edge} {expected_edge}");
+        assert!(
+            (edge - expected_edge).abs() < 1e-6,
+            "{edge} {expected_edge}"
+        );
         assert!(edge > 0.0 && edge < 0.01);
         // Symmetric on the far edge.
-        let far = b.feather_weight_at([b.out_base[0] + b.fov_out[0] - 1, mid_y]).unwrap();
+        let far = b
+            .feather_weight_at([b.out_base[0] + b.fov_out[0] - 1, mid_y])
+            .unwrap();
         assert!((far - edge).abs() < 1e-6);
         // One pixel further in is strictly closer to full quality, and still < 1.
         let mut prev = edge;
@@ -453,17 +475,30 @@ mod tests {
             prev = w;
         }
         // At d == feather the pixel is no longer feathered (untouched full-quality pixel).
-        assert_eq!(b.feather_weight_at([b.out_base[0] + b.feather, mid_y]), None);
-        assert_eq!(b.feather_weight_at([b.out_base[0] + b.feather - 1, mid_y]).is_some(), true);
+        assert_eq!(
+            b.feather_weight_at([b.out_base[0] + b.feather, mid_y]),
+            None
+        );
+        assert_eq!(
+            b.feather_weight_at([b.out_base[0] + b.feather - 1, mid_y])
+                .is_some(),
+            true
+        );
         // The box centre and interior are not in the feather band.
-        assert_eq!(b.feather_weight_at([b.out_base[0] + b.fov_out[0] / 2, mid_y]), None);
+        assert_eq!(
+            b.feather_weight_at([b.out_base[0] + b.fov_out[0] / 2, mid_y]),
+            None
+        );
         // Top/bottom seam uses the same `d = min(dx, dy)`.
         let mid_x = b.out_base[0] + b.fov_out[0] / 2;
         let top = b.feather_weight_at([mid_x, b.out_base[1]]).unwrap();
         assert!((top - edge).abs() < 1e-6);
         // `contains_output` covers the box only.
         assert!(b.contains_output(b.out_base));
-        assert!(b.contains_output([b.out_base[0] + b.fov_out[0] - 1, b.out_base[1] + b.fov_out[1] - 1]));
+        assert!(b.contains_output([
+            b.out_base[0] + b.fov_out[0] - 1,
+            b.out_base[1] + b.fov_out[1] - 1
+        ]));
         assert!(!b.contains_output([b.out_base[0] + b.fov_out[0], b.out_base[1]]));
         assert!(!b.contains_output([b.out_base[0], b.out_base[1].wrapping_sub(1)]));
     }
@@ -475,7 +510,10 @@ mod tests {
         let zero = FoveatedBox { feather: 0, ..b };
         assert_eq!(zero.feather_weight_at(zero.out_base), None);
         // A box whose origin is at u32::MAX offsets overflows nothing and is simply outside.
-        let absurd = FoveatedBox { out_base: [u32::MAX, u32::MAX], ..b };
+        let absurd = FoveatedBox {
+            out_base: [u32::MAX, u32::MAX],
+            ..b
+        };
         assert!(!absurd.contains_output([0, 0]));
         assert_eq!(absurd.feather_weight_at([u32::MAX, u32::MAX]), None);
     }
@@ -490,13 +528,25 @@ mod tests {
         let inside_v = 0.5 - deadzone + 0.001;
         assert_eq!(stabilize_gaze(&mut anchor, [inside_u, 0.5], 35), [0.5, 0.5]);
         assert_eq!(stabilize_gaze(&mut anchor, [0.5, inside_v], 35), [0.5, 0.5]);
-        assert_eq!(stabilize_gaze(&mut anchor, [inside_u, inside_v], 35), [0.5, 0.5]);
+        assert_eq!(
+            stabilize_gaze(&mut anchor, [inside_u, inside_v], 35),
+            [0.5, 0.5]
+        );
         // Just outside on either axis: re-anchors on the new point.
         let outside_u = 0.5 + deadzone + 0.001;
         let outside_v = 0.5 - deadzone - 0.001;
-        assert_eq!(stabilize_gaze(&mut anchor, [outside_u, 0.5], 35), [outside_u, 0.5]);
-        assert_eq!(stabilize_gaze(&mut anchor, [outside_u, 0.5], 35), [outside_u, 0.5]);
-        assert_eq!(stabilize_gaze(&mut anchor, [outside_u, outside_v], 35), [outside_u, outside_v]);
+        assert_eq!(
+            stabilize_gaze(&mut anchor, [outside_u, 0.5], 35),
+            [outside_u, 0.5]
+        );
+        assert_eq!(
+            stabilize_gaze(&mut anchor, [outside_u, 0.5], 35),
+            [outside_u, 0.5]
+        );
+        assert_eq!(
+            stabilize_gaze(&mut anchor, [outside_u, outside_v], 35),
+            [outside_u, outside_v]
+        );
         // The dead zone scales with pct: at 90 it is 0.252, so a 0.1 step is held.
         let mut anchor = None;
         assert_eq!(stabilize_gaze(&mut anchor, [0.5, 0.5], 90), [0.5, 0.5]);
@@ -521,7 +571,10 @@ mod tests {
             let mut tracker = FoveatedTracker::new();
             let u = tracker.compute(RENDER, UPSCALE, 35, raw).unwrap();
             let anchor = tracker.anchor().unwrap();
-            assert!(anchor[0].is_finite() && anchor[1].is_finite(), "{raw:?} -> {anchor:?}");
+            assert!(
+                anchor[0].is_finite() && anchor[1].is_finite(),
+                "{raw:?} -> {anchor:?}"
+            );
             assert!((0.0..=1.0).contains(&anchor[0]) && (0.0..=1.0).contains(&anchor[1]));
             assert_eq!(anchor, expected, "{raw:?}");
             let b = u.rect;
@@ -544,18 +597,38 @@ mod tests {
         assert!(!again.subrect_moved);
         // Disabling and resuming with the same base is not a jump (last base is kept).
         let mut t2 = FoveatedTracker::new();
-        assert!(!t2.compute(RENDER, UPSCALE, 35, [0.5, 0.5]).unwrap().subrect_moved);
+        assert!(
+            !t2.compute(RENDER, UPSCALE, 35, [0.5, 0.5])
+                .unwrap()
+                .subrect_moved
+        );
         assert!(t2.compute(RENDER, UPSCALE, 95, [0.5, 0.5]).is_none());
-        assert!(!t2.compute(RENDER, UPSCALE, 35, [0.5, 0.5]).unwrap().subrect_moved);
+        assert!(
+            !t2.compute(RENDER, UPSCALE, 35, [0.5, 0.5])
+                .unwrap()
+                .subrect_moved
+        );
         // Resuming on a different base after a saccade is a jump.
         let mut t3 = FoveatedTracker::new();
-        assert!(!t3.compute(RENDER, UPSCALE, 35, [0.1, 0.1]).unwrap().subrect_moved);
+        assert!(
+            !t3.compute(RENDER, UPSCALE, 35, [0.1, 0.1])
+                .unwrap()
+                .subrect_moved
+        );
         let jumped = t3.compute(RENDER, UPSCALE, 35, [0.9, 0.9]).unwrap();
         assert!(jumped.subrect_moved);
-        assert!(!t3.compute(RENDER, UPSCALE, 35, [0.9, 0.9]).unwrap().subrect_moved);
+        assert!(
+            !t3.compute(RENDER, UPSCALE, 35, [0.9, 0.9])
+                .unwrap()
+                .subrect_moved
+        );
         // reset() clears everything.
         t3.reset();
         assert_eq!(t3.anchor(), None);
-        assert!(!t3.compute(RENDER, UPSCALE, 35, [0.9, 0.9]).unwrap().subrect_moved);
+        assert!(
+            !t3.compute(RENDER, UPSCALE, 35, [0.9, 0.9])
+                .unwrap()
+                .subrect_moved
+        );
     }
 }

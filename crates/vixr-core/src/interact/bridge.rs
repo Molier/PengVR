@@ -129,9 +129,14 @@ impl fmt::Display for BridgeRefusal {
         match self {
             Self::Disabled => write!(f, "native bridge disabled"),
             Self::SignatureMismatch => write!(f, "startup signature validation failed"),
-            Self::WriteNotRequested => write!(f, "write natives refused (set VIXR_NATIVES_WRITE=1)"),
+            Self::WriteNotRequested => {
+                write!(f, "write natives refused (set VIXR_NATIVES_WRITE=1)")
+            }
             Self::ReadSmokeNotPassed => {
-                write!(f, "write natives refused until read smoke test passes this session")
+                write!(
+                    f,
+                    "write natives refused until read smoke test passes this session"
+                )
             }
             Self::WriteSignatureMismatch => write!(f, "write native signatures failed validation"),
             Self::DeadlockTripped => write!(f, "native bridge halted after mutex stall/deadlock"),
@@ -314,12 +319,8 @@ impl SmokeSample {
         };
         let bone_ok = bone_delta_m.is_finite() && bone_delta_m < 3.0;
 
-        let passed = guid_roundtrip_ok
-            && coords_ok
-            && forward_ok
-            && speed_ok
-            && entity_type_ok
-            && bone_ok;
+        let passed =
+            guid_roundtrip_ok && coords_ok && forward_ok && speed_ok && entity_type_ok && bone_ok;
 
         SmokeVerdict {
             guid_roundtrip_ok,
@@ -604,8 +605,10 @@ pub fn pack_detach_entity(
 mod tests {
     use super::*;
 
-    const SAMPLE_GUID: EntityGuid128 = EntityGuid128([0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff01]);
-    const SAMPLE_GUID_2: EntityGuid128 = EntityGuid128([0x0102_0304_0506_0708, 0x1020_3040_5060_7080]);
+    const SAMPLE_GUID: EntityGuid128 =
+        EntityGuid128([0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff01]);
+    const SAMPLE_GUID_2: EntityGuid128 =
+        EntityGuid128([0x0102_0304_0506_0708, 0x1020_3040_5060_7080]);
 
     #[test]
     fn gate_default_is_off_for_reads_and_writes() {
@@ -653,12 +656,21 @@ mod tests {
             deadlock_tripped: false,
         };
         assert_eq!(state.allow_read(&cfg_ro), Ok(()));
-        assert_eq!(state.allow_write(&cfg_ro), Err(BridgeRefusal::WriteNotRequested));
-        assert_eq!(state.allow_write(&cfg_rw), Err(BridgeRefusal::ReadSmokeNotPassed));
+        assert_eq!(
+            state.allow_write(&cfg_ro),
+            Err(BridgeRefusal::WriteNotRequested)
+        );
+        assert_eq!(
+            state.allow_write(&cfg_rw),
+            Err(BridgeRefusal::ReadSmokeNotPassed)
+        );
 
         // Passing smoke unlocks writes ONLY when VIXR_NATIVES_WRITE=1.
         state.read_smoke_passed = true;
-        assert_eq!(state.allow_write(&cfg_ro), Err(BridgeRefusal::WriteNotRequested));
+        assert_eq!(
+            state.allow_write(&cfg_ro),
+            Err(BridgeRefusal::WriteNotRequested)
+        );
         assert_eq!(state.allow_write(&cfg_rw), Ok(()));
 
         // Bad write signatures refuse writes while keeping reads alive.
@@ -672,8 +684,14 @@ mod tests {
         // Deadlock breaker halts both reads and writes.
         state.write_signatures_ok = true;
         state.deadlock_tripped = true;
-        assert_eq!(state.allow_read(&cfg_rw), Err(BridgeRefusal::DeadlockTripped));
-        assert_eq!(state.allow_write(&cfg_rw), Err(BridgeRefusal::DeadlockTripped));
+        assert_eq!(
+            state.allow_read(&cfg_rw),
+            Err(BridgeRefusal::DeadlockTripped)
+        );
+        assert_eq!(
+            state.allow_write(&cfg_rw),
+            Err(BridgeRefusal::DeadlockTripped)
+        );
     }
 
     #[test]
@@ -685,8 +703,14 @@ mod tests {
             read_smoke_passed: true,
             deadlock_tripped: false,
         };
-        assert_eq!(state.allow_read(&cfg), Err(BridgeRefusal::SignatureMismatch));
-        assert_eq!(state.allow_write(&cfg), Err(BridgeRefusal::SignatureMismatch));
+        assert_eq!(
+            state.allow_read(&cfg),
+            Err(BridgeRefusal::SignatureMismatch)
+        );
+        assert_eq!(
+            state.allow_write(&cfg),
+            Err(BridgeRefusal::SignatureMismatch)
+        );
     }
 
     #[test]
@@ -773,15 +797,9 @@ mod tests {
     #[test]
     fn write_native_packers_match_verified_slot_offsets() {
         // SET_ENTITY_COORDS_NO_OFFSET: 8 slots (0x40 bytes)
-        let sc = pack_set_entity_coords_no_offset(
-            SAMPLE_GUID,
-            [1.0, 2.0, 3.0],
-            0.5,
-            true,
-            false,
-            1.25,
-        )
-        .unwrap();
+        let sc =
+            pack_set_entity_coords_no_offset(SAMPLE_GUID, [1.0, 2.0, 3.0], 0.5, true, false, 1.25)
+                .unwrap();
         assert_eq!(sc.used_slots(), 8);
         assert_eq!(sc.read_guid(0), Ok(SAMPLE_GUID));
         assert_eq!(sc.read_vec3(2), Ok([1.0, 2.0, 3.0, 0.0]));

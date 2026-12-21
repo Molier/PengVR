@@ -279,11 +279,7 @@ fn sanitize_dt(dt_s: f32) -> f32 {
 }
 
 fn sanitize_distance(m: f32) -> f32 {
-    if m.is_finite() {
-        m
-    } else {
-        f32::INFINITY
-    }
+    if m.is_finite() { m } else { f32::INFINITY }
 }
 
 fn sanitize_zoom_range(min_zoom: f32, max_zoom: f32) -> Option<(f32, f32)> {

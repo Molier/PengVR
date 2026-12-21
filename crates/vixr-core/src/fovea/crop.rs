@@ -39,7 +39,10 @@ pub fn parse_switch(text: Option<&str>) -> CropSwitch {
     let Some(t) = text.map(str::trim).filter(|t| !t.is_empty()) else {
         return CropSwitch::Off;
     };
-    if matches!(t.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+    if matches!(
+        t.to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    ) {
         return CropSwitch::Off;
     }
     if let Some((w, h)) = t.split_once(['x', 'X']) {
@@ -88,8 +91,14 @@ pub fn centre_px_per_deg(height: u32, vfov_deg: f32) -> f32 {
 /// below (`[top, bottom]`, 0 when covered): a camera at the up+down sum misses the larger side.
 pub fn vertical_miss_deg(eyes: &[[f32; 4]; 2], vfov_deg: f32) -> [f32; 2] {
     let half = vfov_deg * 0.5;
-    let up = eyes.iter().map(|e| e[2].to_degrees()).fold(0.0f32, f32::max);
-    let down = eyes.iter().map(|e| (-e[3]).to_degrees()).fold(0.0f32, f32::max);
+    let up = eyes
+        .iter()
+        .map(|e| e[2].to_degrees())
+        .fold(0.0f32, f32::max);
+    let down = eyes
+        .iter()
+        .map(|e| (-e[3]).to_degrees())
+        .fold(0.0f32, f32::max);
     [(up - half).max(0.0), (down - half).max(0.0)]
 }
 
@@ -100,14 +109,21 @@ pub fn vertical_miss_deg(eyes: &[[f32; 4]; 2], vfov_deg: f32) -> [f32; 2] {
 /// columns outside it are never shown), widened by `margin_deg` on each side for the per-eye
 /// parallax shift and head motion between the render and the warp. Clamped to
 /// [`MIN_ASPECT`, `MAX_ASPECT`].
-pub fn recommended_aspect(eyes: &[[f32; 4]; 2], vfov_deg: f32, warp_aspect: Option<f32>, margin_deg: f32) -> f32 {
+pub fn recommended_aspect(
+    eyes: &[[f32; 4]; 2],
+    vfov_deg: f32,
+    warp_aspect: Option<f32>,
+    margin_deg: f32,
+) -> f32 {
     let m = margin_deg.to_radians();
     let ty = (vfov_deg.to_radians() * 0.5).tan().max(1e-3);
     let union = eyes
         .iter()
         .flat_map(|e| [(-e[0]).max(0.0), e[1].max(0.0)])
         .fold(0.0f32, f32::max);
-    let half_w = warp_aspect.filter(|a| *a > 0.1).map_or(union, |a| union.min((ty * a).atan()));
+    let half_w = warp_aspect
+        .filter(|a| *a > 0.1)
+        .map_or(union, |a| union.min((ty * a).atan()));
     let tx = (half_w + m).min(89f32.to_radians()).tan();
     (tx / ty).clamp(MIN_ASPECT, MAX_ASPECT)
 }
@@ -127,8 +143,14 @@ mod tests {
         assert_eq!(parse_switch(Some("")), CropSwitch::Off);
         assert_eq!(parse_switch(Some("off")), CropSwitch::Off);
         assert_eq!(parse_switch(Some("0")), CropSwitch::Off);
-        assert_eq!(parse_switch(Some("2016x1440")), CropSwitch::Size(2016, 1440));
-        assert_eq!(parse_switch(Some(" 2017X1441 ")), CropSwitch::Size(2016, 1440));
+        assert_eq!(
+            parse_switch(Some("2016x1440")),
+            CropSwitch::Size(2016, 1440)
+        );
+        assert_eq!(
+            parse_switch(Some(" 2017X1441 ")),
+            CropSwitch::Size(2016, 1440)
+        );
         assert_eq!(parse_switch(Some("1.4")), CropSwitch::Aspect(1.4));
         assert_eq!(parse_switch(Some("3")), CropSwitch::Aspect(MAX_ASPECT));
         assert_eq!(parse_switch(Some("0.5")), CropSwitch::Aspect(MIN_ASPECT));
@@ -140,13 +162,25 @@ mod tests {
 
     #[test]
     fn sizes_keep_the_pixel_count_on_a_16_grid() {
-        assert_eq!(crop_size(CropSwitch::Aspect(MAX_ASPECT), (3840, 2160)), Some((3840, 2160)));
+        assert_eq!(
+            crop_size(CropSwitch::Aspect(MAX_ASPECT), (3840, 2160)),
+            Some((3840, 2160))
+        );
         let (w, h) = crop_size(CropSwitch::Aspect(1.4), (3840, 2160)).unwrap();
         assert_eq!((w % 16, h % 16), (0, 0));
-        assert!(((w * h) as f32 / (3840.0 * 2160.0) - 1.0).abs() < 0.01, "{w}x{h}");
+        assert!(
+            ((w * h) as f32 / (3840.0 * 2160.0) - 1.0).abs() < 0.01,
+            "{w}x{h}"
+        );
         assert!((w as f32 / h as f32 - 1.4).abs() < 0.01);
-        assert_eq!(crop_size(CropSwitch::Aspect(1.0), (3840, 2160)), Some((2880, 2880)));
-        assert_eq!(crop_size(CropSwitch::Size(2000, 1440), (3840, 2160)), Some((2000, 1440)));
+        assert_eq!(
+            crop_size(CropSwitch::Aspect(1.0), (3840, 2160)),
+            Some((2880, 2880))
+        );
+        assert_eq!(
+            crop_size(CropSwitch::Size(2000, 1440), (3840, 2160)),
+            Some((2000, 1440))
+        );
         assert_eq!(crop_size(CropSwitch::Off, (3840, 2160)), None);
     }
 
@@ -171,26 +205,46 @@ mod tests {
         // The whole located union (if the layer declared the real asymmetric FOV):
         let (a0, g0) = gain(None, 0.0);
         let (a4, g4) = gain(None, 4.0);
-        assert!((a0 - 1.184).abs() < 0.005 && (a4 - 1.399).abs() < 0.005, "{a0} {a4}");
-        assert!((g0 - 0.225).abs() < 0.01 && (g4 - 0.127).abs() < 0.01, "{g0} {g4}");
+        assert!(
+            (a0 - 1.184).abs() < 0.005 && (a4 - 1.399).abs() < 0.005,
+            "{a0} {a4}"
+        );
+        assert!(
+            (g0 - 0.225).abs() < 0.01 && (g4 - 0.127).abs() < 0.01,
+            "{g0} {g4}"
+        );
         // What the warp samples today (square 3036x3036 eye texture, symmetric layer):
         let (s0, h0) = gain(Some(1.0), 0.0);
         let (s4, h4) = gain(Some(1.0), 4.0);
-        assert!((s0 - 1.0).abs() < 1e-3 && (s4 - 1.166).abs() < 0.005, "{s0} {s4}");
-        assert!((h0 - 0.333).abs() < 0.01 && (h4 - 0.235).abs() < 0.01, "{h0} {h4}");
+        assert!(
+            (s0 - 1.0).abs() < 1e-3 && (s4 - 1.166).abs() < 0.005,
+            "{s0} {s4}"
+        );
+        assert!(
+            (h0 - 0.333).abs() < 0.01 && (h4 - 0.235).abs() < 0.01,
+            "{h0} {h4}"
+        );
     }
 
     #[test]
     fn aspect_holds_the_widest_eye_plus_margin() {
         // A headset with 50 deg out, 45 in per eye, 109.4 deg vertical (as the Frame run logged).
-        let (o, i, u, d) = (50f32.to_radians(), 45f32.to_radians(), 54.7f32.to_radians(), -54.7f32.to_radians());
+        let (o, i, u, d) = (
+            50f32.to_radians(),
+            45f32.to_radians(),
+            54.7f32.to_radians(),
+            -54.7f32.to_radians(),
+        );
         let eyes = [[-o, i, u, d], [-i, o, u, d]];
         let a = recommended_aspect(&eyes, 109.44, None, 0.0);
         let want = 50f32.to_radians().tan() / 54.72f32.to_radians().tan();
         assert!((a - want.max(MIN_ASPECT)).abs() < 1e-3, "{a} {want}");
         // A margin only widens it; a narrower warp window narrows it.
         assert!(recommended_aspect(&eyes, 109.44, None, 5.0) > a);
-        assert_eq!(recommended_aspect(&eyes, 109.44, Some(1.0), 0.0), MIN_ASPECT);
+        assert_eq!(
+            recommended_aspect(&eyes, 109.44, Some(1.0), 0.0),
+            MIN_ASPECT
+        );
         // Very wide eyes clamp at 16:9; very narrow at square.
         let wide = [[-1.4, 1.4, 0.5, -0.5]; 2];
         assert_eq!(recommended_aspect(&wide, 60.0, None, 0.0), MAX_ASPECT);

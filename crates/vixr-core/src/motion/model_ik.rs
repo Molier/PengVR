@@ -47,7 +47,10 @@ const LOWER_ROLL_WEIGHT: f32 = 1.0;
 pub fn solve([s, e, w]: [V3; 3], goal: V3) -> Option<[V3; 3]> {
     let a = length(&sub(&e, &s));
     let b = length(&sub(&w, &e));
-    if ![a, b].iter().all(|x| (SEGMENT_MIN_M..SEGMENT_MAX_M).contains(x)) {
+    if ![a, b]
+        .iter()
+        .all(|x| (SEGMENT_MIN_M..SEGMENT_MAX_M).contains(x))
+    {
         return None;
     }
     let dir = normalize(sub(&goal, &s))?;
@@ -68,10 +71,7 @@ pub fn solve([s, e, w]: [V3; 3], goal: V3) -> Option<[V3; 3]> {
     let height = (a * a - along * along).max(0.0).sqrt();
     Some([
         shoulder,
-        add(
-            &shoulder,
-            &add(&scale(&dir, along), &scale(&bend, height)),
-        ),
+        add(&shoulder, &add(&scale(&dir, along), &scale(&bend, height))),
         add(&shoulder, &scale(&dir, d)),
     ])
 }
@@ -168,7 +168,10 @@ mod tests {
         let expected_back = (0.42 * (a + b) - reach).clamp(0.0, 0.09);
         assert!(expected_back > 0.001, "pose must trigger a retreat");
         let back = length(&sub(&old[0], &new[0]));
-        assert!((back - expected_back).abs() < 2e-4, "retreat {back} vs {expected_back}");
+        assert!(
+            (back - expected_back).abs() < 2e-4,
+            "retreat {back} vs {expected_back}"
+        );
         // Segments keep their animated lengths (d clamped inside |a-b|..a+b).
         assert!((length(&sub(&new[1], &new[0])) - a).abs() < 1e-3);
         assert!((length(&sub(&new[2], &new[1])) - b).abs() < 1e-3);
@@ -184,7 +187,13 @@ mod tests {
         // Goal on the shoulder.
         assert!(solve(old, old[0]).is_none());
         // Short segments (outside 0.05..0.65 m).
-        assert!(solve([[0.0; 3], [0.01, 0.0, 0.0], [0.02, 0.0, 0.0]], [0.0, 0.1, 0.0]).is_none());
+        assert!(
+            solve(
+                [[0.0; 3], [0.01, 0.0, 0.0], [0.02, 0.0, 0.0]],
+                [0.0, 0.1, 0.0]
+            )
+            .is_none()
+        );
         // NaN goal.
         assert!(solve(old, [f32::NAN, 0.0, 0.0]).is_none());
     }
