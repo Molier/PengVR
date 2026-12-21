@@ -429,7 +429,6 @@ pub mod trigger {
 mod tests {
     use super::stick::*;
     use super::trigger::*;
-    use core::f32::NAN;
 
     #[test]
     fn curve() {
@@ -513,7 +512,7 @@ mod tests {
             !t.update(true, 0.45) && t.update(true, 0.75),
             "reentry did not rearm"
         );
-        assert!(!t.update(true, NAN), "invalid input fired");
+        assert!(!t.update(true, f32::NAN), "invalid input fired");
         assert!(!t.update(true, 1.0), "tracking recovery auto-fired");
     }
 

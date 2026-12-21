@@ -479,10 +479,9 @@ mod tests {
             b.feather_weight_at([b.out_base[0] + b.feather, mid_y]),
             None
         );
-        assert_eq!(
+        assert!(
             b.feather_weight_at([b.out_base[0] + b.feather - 1, mid_y])
-                .is_some(),
-            true
+                .is_some()
         );
         // The box centre and interior are not in the feather band.
         assert_eq!(
