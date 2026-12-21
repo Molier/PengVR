@@ -16,6 +16,11 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod clock;
+mod two_pass;
+
+pub use two_pass::{InstallError, Table, for_build, install, installed, pass, places, run_phases};
+
 /// `[vr] two_pass`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

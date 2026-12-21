@@ -661,3 +661,18 @@ Design ideas and tuning numbers only (no code, no licence to reuse code under, s
 GTAVXR — `src/comfort/physical_crouch.rs`, `src/interact/ads.rs`, `src/interact/arbiter.rs`,
 `src/interact/handoff.rs`, `src/interact/pull.rs`, `src/interact/reload.rs`, `src/motion/aim.rs`,
 `src/motion/holster.rs`, `src/motion/pointer.rs`, `src/haptics.rs`, `src/ui/wrist.rs`.
+
+## egali larp-vr: frozen-tick second pass (VI-XR)
+
+`crates/pengvin-loader/src/stereo/two_pass.rs` (the in-game tick wrapper of
+`[vr] two_pass = "freeze"`, its places for build 1.0.2.1) and
+`crates/pengvin-loader/src/stereo/clock.rs` (the adaptive clock multiplier)
+are ported from `apps/larp/src/hooks.rs` (`ingame_ticking`, its timer
+constants and `SYNCED_CTRL`) of egali's larp-vr
+(<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`,
+GPL-3.0-or-later, the same license as this repository). The phase-ring count
+word read by `[vr] two_pass = "phases"` follows the ring layout in that
+repository's `apps/larp/src/subrender.rs`. Modified for VI-XR: the
+time-of-day, head-tracking and latency-marker parts are left out, the clock
+multiplier is optional (`[vr] two_pass_clock`), and passes, simulation ticks
+and the clock ratio are logged once a second.

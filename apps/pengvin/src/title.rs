@@ -542,6 +542,11 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         unsafe { pengvin_loader::recording_threads::lighting::install(base, size, &hash) }?;
         println!("lighting       starts first");
     }
+    // VI-XR: `[vr] two_pass`, the kill tests K1 and K2; with the default `off` nothing is placed.
+    let vr = &crate::settings::get().vr;
+    if unsafe { pengvin_loader::stereo::install(&hash, base, vr.two_pass, vr.two_pass_clock) }? {
+        println!("two_pass       {:?} ({})", vr.two_pass, pengvin_loader::stereo::places(vr.two_pass).join(", "));
+    }
     if let Some(workers) = dev.streaming_budget.map(|w| w.get()) {
         pengvin_hle::modules::dstorage::set_budget(workers as usize);
         println!("streaming      at most {workers} workers unpack while the title simulates (dev.streaming_budget)");
