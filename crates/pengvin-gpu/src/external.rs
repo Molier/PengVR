@@ -11,6 +11,7 @@ use crate::vk::ffi::*;
 
 pub mod capture;
 mod e5b9;
+pub mod late_split;
 pub mod dlss;
 pub mod replay;
 pub mod rr;
@@ -366,6 +367,7 @@ pub fn upscale(
         }
         if ran {
             after(&args);
+            late_split::record(&args, out_va, &out_img);
             textures::clear_dirty(out_va, out_img.image);
         }
         Ok(ran)
