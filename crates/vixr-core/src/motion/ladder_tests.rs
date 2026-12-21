@@ -1,5 +1,5 @@
 //! VI-XR's tests for the ported ladder climber (`ladder.rs` from cyberpunk-vr-port ships without tests). Kept out of
-//! `ladder.rs` so `work/motion/port.py` can regenerate that file.
+//! `ladder.rs` so that file can be regenerated from the upstream source unchanged.
 
 use super::ladder::{closest, Climber, Frame, Geometry, Vec};
 

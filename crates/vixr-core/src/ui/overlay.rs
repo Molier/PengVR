@@ -1,4 +1,4 @@
-//! vr-next6 (live16 analysis item 4): the HUD and the gun laser on their own OpenXR quad layers.
+//! The HUD and the gun laser on their own OpenXR quad layers.
 //!
 //! In alternate-eye rendering the title's interface plane and the laser were drawn only into the
 //! eye updated on a title frame (~14.5 Hz per eye); the other eye kept an older HUD/beam, and the

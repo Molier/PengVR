@@ -221,7 +221,7 @@ pub fn write_tile_map_pitched(
 
 /// Angular area, in square degrees, of a spherical cap of half-angle `radius_deg` around the
 /// gaze ray — the exact solid-angle size of the full-rate (or any ring) region regardless of
-/// render resolution or FOV (`card/fovea-rings`: the stats line prints this so an operator can
+/// render resolution or FOV (the stats line prints this so an operator can
 /// see how much of the *visual field*, not how many tiles, is shaded at each rate; tile counts
 /// alone conflate ring size with render density, which made the prior 10/22 deg defaults look
 /// "fine" in degrees while covering only 0.7 % of a 2336x2112 render at ~10.5 px/deg).
@@ -411,8 +411,7 @@ mod tests {
         }
     }
 
-    /// card/fovea-rings: reproduces the live `wp/vr-tdepth` run
-    /// (`work/runs/20261211-234440-live-oscar-7/play.log`, `VIXR_FOVEA_STATS`): render
+    /// Live-run check (`VIXR_FOVEA_STATS`): render
     /// 2336x2112, title camera at `VICTORY_VR_FOV=cover` ~120.83 deg vertical (centre density
     /// ~10.5 render px/deg — `crop::centre_px_per_deg(2112, 120.83) == 10.46`), the *prior*
     /// 10/22 deg defaults. Confirms the tan-based degrees-to-tiles conversion itself was already
@@ -455,9 +454,9 @@ mod tests {
         assert_eq!(map.stats.total_tiles, 292 * 264);
     }
 
-    /// card/fovea-rings: the new generous defaults (owner: "perfect clarity where he looks") on
+    /// The new generous defaults on
     /// the exact same live render/FOV. The 1x1 area roughly quadruples (radius doubles: 10->20
-    /// deg) and the combined 1x1+mid area covers a clearly larger, owner-requested share of the
+    /// deg) and the combined 1x1+mid area covers a clearly larger share of the
     /// picture, even though the underlying render density (px/deg) is unchanged by this fix.
     #[test]
     fn inner_radius_deg_defaults_are_generous() {

@@ -165,7 +165,7 @@ pub fn px_per_deg_ahead(height_px: f32, cant: &Cant) -> f32 {
 mod tests {
     use super::*;
 
-    /// The Steam Frame's located tangents (left eye; the right mirrors it), from a Bosie run log.
+    /// The Steam Frame's located tangents (left eye; the right mirrors it), from a live run log.
     fn frame_eyes() -> [[f32; 4]; 2] {
         let l = [
             (-1.0325792f32).tan(),

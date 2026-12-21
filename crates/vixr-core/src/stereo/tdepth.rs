@@ -1,8 +1,8 @@
 //! vr-tdepth: CPU twin of the warp's temporally stable depth (`larp-gpu` `vr/eyes.rs` `TDEPTH`, keep in step).
 //!
 //! The title's depth is rendered with the upscaler's subpixel jitter while the upscaled colour is not, so thin near
-//! features move by a texel in the depth from frame to frame and the warp's depth search finds or misses them
-//! (work/vr-glimmer/REPORT.md). Per render texel, in disparity (1/z): last frame's resolved depth reprojected with the
+//! features move by a texel in the depth from frame to frame and the warp's depth search finds or misses them.
+//! Per render texel, in disparity (1/z): last frame's resolved depth reprojected with the
 //! title's motion vectors (bilinear), clamped to the new frame's 3x3 range (disocclusions and moved objects fall outside
 //! it, so they leave no trail), then blended with the new sample.
 

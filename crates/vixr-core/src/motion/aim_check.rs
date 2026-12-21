@@ -1,7 +1,7 @@
-//! vr-next6 (live16 analysis item 5, "aiming terrible"): evidence for why direct aim is refused.
+//! Evidence for why direct aim is refused.
 //!
 //! Direct aim (`larp-gpu` `vr::cam::gameplay_camera`) accepts the gameplay camera only if its stored
-//! heading/pitch lie within a tolerance of the forward row of the frame it built. live16 logged
+//! heading/pitch lie within a tolerance of the forward row of the frame it built. A logged run shows
 //! refusals with heading differences of 40-170 deg (mode 160), far beyond spring lag. This module
 //! classifies every comparison against the convention hypotheses that would explain such a spread,
 //! so one 30 s capture tells them apart:
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn a_mirrored_heading_spreads_with_facing_and_is_classified() {
-        // The camera stores -heading: the check's dh is twice the facing angle (live16's 40-170 deg spread).
+        // The camera stores -heading: the check's dh is twice the facing angle (the logged 40-170 deg spread).
         let h = 80f32.to_radians();
         let c = check(-h, 0.0, fw_of(h));
         assert!((c.dh.abs().to_degrees() - 160.0).abs() < 1e-2, "{c:?}");

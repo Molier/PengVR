@@ -1,4 +1,4 @@
-//! vr-next6 (live16 analysis item 6): keeps the title's idle timer from running out while the
+//! Keeps the title's idle timer from running out while the
 //! player is active in VR.
 //!
 //! Head and controller motion never reaches the title as pad input, so its idle cinematic camera

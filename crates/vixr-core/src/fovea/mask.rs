@@ -1,8 +1,8 @@
 //! M5 groundwork: the periphery mask replaced compute shaders read.
 //!
 //! VRS only reaches pixel shaders. The heaviest screen-space work of the title is compute
-//! (`work/stereo/PASSES.md`: lighting passes dispatched over the render target in 8x8 / 8x4
-//! tiles, ray-traced passes), so it needs the same eccentricity information as a buffer.
+//! (lighting passes dispatched over the render target in 8x8 / 8x4
+//! tiles, plus ray-traced passes), so it needs the same eccentricity information as a buffer.
 //!
 //! The mask is the shading-rate tile map the fovea already builds each frame (gaze-centred,
 //! hidden-area aware), copied into one persistently mapped upload buffer that a single fixed

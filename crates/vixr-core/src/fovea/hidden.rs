@@ -304,7 +304,7 @@ mod tests {
     use super::*;
 
     fn frame_eye() -> Fov {
-        // 109.4 x 109.4 degrees, symmetric (work/image REPORT: the Frame's per-eye FOV as logged).
+        // 109.4 x 109.4 degrees, symmetric (the Frame's per-eye FOV as logged).
         let t = (109.4f32.to_radians() * 0.5).tan();
         Fov {
             left: -t,
@@ -367,7 +367,7 @@ mod tests {
 mod table {
     use super::*;
 
-    /// `cargo test -p vixr-core hidden_share_table -- --ignored --nocapture`: the DESIGN.md table.
+    /// `cargo test -p vixr-core hidden_share_table -- --ignored --nocapture`: prints the share table.
     #[test]
     #[ignore]
     fn hidden_share_table() {

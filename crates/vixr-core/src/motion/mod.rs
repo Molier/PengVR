@@ -2,8 +2,8 @@
 //!
 //! Most of this module is reused from cyberpunk-vr-port (MIT, commit d0b863ba; each file names its source file in its
 //! header), taken as it is apart from import paths and the removal of its C ABI exports: no engine types, no
-//! platform calls, no `unsafe`. The title side (which hook feeds which pose, what is written back) lives in
-//! `larp-gpu/src/vr` and `larp-hle`; the plan is `work/motion/PLAN.md` in the planning repository.
+//! platform calls, no `unsafe`. The title side (which hook feeds which pose, what is written back) lives in the
+//! engine-bound layer built on this crate.
 //!
 //! Reused as is (cyberpunk-vr-port):
 //! * [`cmath`], [`xr`], [`qmath`]: the C-exact scalar helpers, OpenXR vector/quaternion math, the solver's arrays.

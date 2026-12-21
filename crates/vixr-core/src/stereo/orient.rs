@@ -1,6 +1,6 @@
 //! aer-orient: one common orientation for both projection views under alternate-eye rendering (AER).
 //!
-//! xr-timeline-4 (work/xr-timeline/REPORT.md, C5-C9) proved that downstream of `xrEndFrame` (SteamVR
+//! Frame-timeline measurements proved that downstream of `xrEndFrame` (SteamVR
 //! runtime/compositor/stream) both eyes are reprojected with view 0's orientation; view 1's submitted
 //! orientation is ignored. Under AER the two eye images are rendered one title frame apart, so their
 //! orientations differ (~0.7-1 deg of head yaw at 30-40 fps): the eye whose own orientation is not
@@ -85,7 +85,7 @@ pub fn plan(q_new: [f32; 4], q_other: Option<[f32; 4]>) -> Option<[f32; 4]> {
 
 /// Which orientation both projection views share (`VIXR_AER_COMMON_ORIENT`).
 ///
-/// aer-orient-2 (work/aer-orient/REPORT.md): `Newest` (bdcf34f4: the eye just drawn) makes view 0's submitted
+/// Measured on hardware: `Newest` (the eye just drawn) makes view 0's submitted
 /// orientation alternate between the left and the right render orientation every title frame; on the panel BOTH eyes
 /// then judder (panel-150 L std 25 px, R 19 px) although the submitted orientations are equal. `Left` keeps view 0
 /// exactly as without the fix (the left eye's own render orientation: the control's left eye is still, std 0.2 px)

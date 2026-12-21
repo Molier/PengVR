@@ -1,9 +1,9 @@
-//! vr-next6 edge fill (live16 analysis item 1): never black beyond the rendered field of view.
+//! Edge fill: never black beyond the rendered field of view.
 //!
 //! In alternate-eye rendering each eye image is ~111 ms old (p50) when shown and the compositor
 //! (SteamVR) reprojects it by rotation only. Wherever that rotation runs past the tangent rect the
-//! projection view reports, the runtime has no pixels and shows black (live16: a third of all
-//! display slots). Two parts fix it:
+//! projection view reports, the runtime has no pixels and shows black (a logged run showed a third
+//! of all display slots). Two parts fix it:
 //!
 //! * a **guard band**: each eye image covers its headset rect widened by `guard_deg` on every side
 //!   (the layer reports the widened rect), the image grown by the same tangent ratio so the
@@ -13,7 +13,7 @@
 //!
 //! Pure math (no clock, no I/O, no D3D12 types); env parsing takes the value, not the process env.
 
-/// Default guard band per side (degrees). live16: pose error > 5 deg in 17.1 % of slots, > 10 deg
+/// Default guard band per side (degrees). In a logged run, pose error > 5 deg in 17.1 % of slots, > 10 deg
 /// in 7.8 %; 6 deg turns most of the black slots into edge colour for ~1.25x the warp's pixels per
 /// axis (the eye image grows to keep its pixels per tangent). `VIXR_EDGE_GUARD_DEG` tunes it.
 pub const GUARD_DEG_DEFAULT: f32 = 6.0;
@@ -142,8 +142,8 @@ mod tests {
     }
 
     #[test]
-    fn live16_share_covered() {
-        // live16 pose-error quantiles: p50 1.0, p90 8.1, p95 13.8 deg.
+    fn logged_pose_errors_share_covered() {
+        // Logged pose-error quantiles: p50 1.0, p90 8.1, p95 13.8 deg.
         assert!(guard_holds(5.0, GUARD_DEG_DEFAULT));
         assert!(!guard_holds(13.8, GUARD_DEG_DEFAULT));
         assert!(guard_holds(1.0, 2.1));

@@ -330,12 +330,11 @@ pub fn sticky_image_combiners(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoveaConfig {
     pub mode: FoveaMode,
-    /// Full-resolution (`1x1`) foveal inner half-angle (degrees). Default `20.0` (card/fovea-rings:
-    /// the prior default of `10.0` combined with the title's wide `VICTORY_VR_FOV=cover` mono-picture
-    /// FOV, ~120 deg vertical at ~10.5 render px/deg on Bosie's live run, gave a 1x1 area of only
-    /// ~0.7 % of the picture — mathematically correct for `10.0` but far smaller than the owner wants
-    /// ("perfect clarity where he looks"). `20.0`/`35.0` are the generous pair the owner asked for;
-    /// tune with `VIXR_FOVEA_INNER_DEG`/`VIXR_FOVEA_MID_DEG`.
+    /// Full-resolution (`1x1`) foveal inner half-angle (degrees). Default `20.0`: the prior
+    /// default of `10.0` combined with the title's wide `VICTORY_VR_FOV=cover` mono-picture
+    /// FOV, ~120 deg vertical at ~10.5 render px/deg, gave a 1x1 area of only
+    /// ~0.7 % of the picture — mathematically correct for `10.0` but far smaller than intended.
+    /// `20.0`/`35.0` are the generous pair; tune with `VIXR_FOVEA_INNER_DEG`/`VIXR_FOVEA_MID_DEG`.
     pub inner_radius_deg: f32,
     /// Mid-ring outer half-angle (degrees), shaded `2x1`/`1x2` (or uniform `2x2` without
     /// `anisotropic_mid`). Default `35.0` (see `inner_radius_deg`); tune with `VIXR_FOVEA_MID_DEG`.

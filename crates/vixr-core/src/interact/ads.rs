@@ -11,8 +11,8 @@
 
 /// The kind of sight being aimed through.
 ///
-/// The thresholds are plain geometry (metres) inspired by the reference
-/// implementations noted in the task card; no engine code is copied.
+/// The thresholds are plain geometry (metres) inspired by published VR-mod reference
+/// implementations; no engine code is copied.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SightType {
     /// No sight / not aiming.

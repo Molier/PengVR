@@ -6,7 +6,7 @@
 //! to the right, the left eye to the left. In tangent units the shift of a surface at depth `z` is
 //! `(ipd / 2) / z`, so a near surface at an eye's outer edge needs picture beyond that edge. Where
 //! the picture ends the warp used to read clamped edge pixels (vertical / horizontal streaks, seen
-//! in Oscar's live run 4 dumps: the right eye's outer ~100 columns and the bottom ~300 rows).
+//! in live-run frame dumps: the right eye's outer ~100 columns and the bottom ~300 rows).
 //!
 //! Vertically a symmetric camera at the up+down sum (`VICTORY_VR_FOV` unset: the headset's) misses
 //! the larger side: 5.2 deg at the Steam Frame's bottom. [`cover_vfov_deg`] is the symmetric

@@ -414,9 +414,8 @@ pub fn pack_get_entity_bone_world_pos(
 /// Pack a world ray-test start call: `(start: Vec3, end: Vec3, flags: u32, ignore: Guid16, p7: u32) -> i32 handle`
 /// (8 arg slots: start vec3 [0-1], end vec3 [2-3], flags [4], ignore guid [5-6], p7 [7]; 1 ret slot).
 ///
-/// Card 538 (wiring, `worldray`): slot layout from `work/e8/REPORT.md` "Motion hooks RE" #3 (static analysis,
-/// unverified on hardware). `p7` is an unidentified trailing u32 argument; pass `0` unless a later Bosie trace
-/// says otherwise.
+/// Slot layout from static analysis of the title's call, unverified on hardware. `p7` is an
+/// unidentified trailing u32 argument; pass `0` unless a later live trace says otherwise.
 pub fn pack_start_ray_test(
     start: Vec3,
     end: Vec3,
@@ -442,7 +441,7 @@ pub fn unpack_ray_handle(ret: &RetBuffer) -> Result<i32, AbiError> {
 /// (1 arg slot; up to 9 ret slots: status [0], hit [1], end vec3 [2-3], normal vec3 [4-5], entity guid [6-7],
 /// material [8]).
 ///
-/// Card 538: slot layout from the same static-analysis source as [`pack_start_ray_test`]; status polarity
+/// Slot layout from the same static-analysis source as [`pack_start_ray_test`]; status polarity
 /// (GTA V convention: `0` invalid, `1` pending, `2` ready) is assumed, not confirmed on this title.
 pub fn pack_poll_ray_test(handle: i32) -> Result<ArgBuffer, AbiError> {
     let mut args = ArgBuffer::new();
@@ -550,7 +549,7 @@ pub fn pack_apply_force_com(
     args.push_guid(entity)?;
     args.push_u32(force_type)?;
     args.push_vec3(vec3(force[0], force[1], force[2]))?;
-    args.push_u32(0)?; // slot 5 (+0x28): skipped pad/bone slot in wrapper
+    args.push_u32(0)?; // slot 5: skipped pad/bone slot in wrapper
     args.push_bool(is_dir_rel)?;
     args.push_bool(is_force_rel)?;
     args.push_bool(high_force)?;
