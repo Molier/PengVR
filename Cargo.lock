@@ -4848,6 +4848,7 @@ dependencies = [
  "pengvin-probe",
  "pengvin-shader",
  "pengvin-win32",
+ "pengvin-xr",
  "serde",
  "sha2 0.10.9",
  "smallvec",

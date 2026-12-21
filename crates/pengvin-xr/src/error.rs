@@ -4,6 +4,10 @@
 /// call name plus, where available, the raw `XrResult` the runtime returned.
 #[derive(Debug, thiserror::Error)]
 pub enum XrError {
+    /// The host and runtime cannot share this graphics configuration.
+    #[error("{0}")]
+    Unsupported(&'static str),
+
     /// No OpenXR loader/runtime could be found or loaded (`openxr::EntryError`:
     /// either the loader `.so` itself, or the platform-info bootstrap call).
     #[error("no OpenXR loader/runtime found: {0}")]

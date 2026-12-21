@@ -109,8 +109,8 @@ impl SessionStateMachine {
     /// which treats the first `IDLE`/`READY` event the normal way).
     pub fn on_state_changed(&mut self, new_state: SessionState) -> Action {
         let action = match (self.state, new_state) {
-            (_, SessionState::Ready) => Action::BeginSession,
-            (_, SessionState::Stopping) => Action::EndSession,
+            (_, SessionState::Ready) if !self.running => Action::BeginSession,
+            (_, SessionState::Stopping) if self.running => Action::EndSession,
             (_, SessionState::Exiting | SessionState::LossPending) => Action::Exit,
             _ => Action::None,
         };
@@ -169,6 +169,16 @@ mod tests {
         assert_eq!(sm.on_state_changed(SessionState::Ready), Action::BeginSession);
         assert!(sm.should_render());
         assert_eq!(sm.state(), SessionState::Ready);
+    }
+
+    #[test]
+    fn repeated_events_do_not_double_begin_or_end() {
+        let mut sm = SessionStateMachine::new();
+        assert_eq!(sm.on_state_changed(SessionState::Ready), Action::BeginSession);
+        assert_eq!(sm.on_state_changed(SessionState::Ready), Action::None);
+        assert_eq!(sm.on_state_changed(SessionState::Stopping), Action::EndSession);
+        assert_eq!(sm.on_state_changed(SessionState::Stopping), Action::None);
+        assert_eq!(sm.on_state_changed(SessionState::Ready), Action::BeginSession);
     }
 
     #[test]

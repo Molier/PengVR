@@ -263,7 +263,7 @@ fn main() {
                     colour_format,
                     v.recommended_image_rect_width,
                     v.recommended_image_rect_height,
-                    openxr::SwapchainUsageFlags::COLOR_ATTACHMENT | openxr::SwapchainUsageFlags::SAMPLED,
+                    openxr::SwapchainUsageFlags::COLOR_ATTACHMENT | openxr::SwapchainUsageFlags::TRANSFER_DST,
                 )
                 .unwrap_or_else(|e| fail(e));
                 println!(
@@ -300,6 +300,9 @@ fn main() {
         }
         .expect("vkAllocateCommandBuffers")[0];
 
+        unsafe {
+            vk_device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).expect("vkBeginCommandBuffer");
+        }
         for (eye, sc) in swapchains.iter_mut().enumerate() {
             let image_index = sc.acquire_image().unwrap_or_else(|r| {
                 fail(pengvin_xr::XrError::from_call("xrAcquireSwapchainImage", r))
@@ -313,9 +316,6 @@ fn main() {
             let image = vk::Image::from_raw(images[image_index as usize]);
 
             unsafe {
-                vk_device
-                    .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
-                    .expect("vkBeginCommandBuffer");
                 let barrier_to_clear = vk::ImageMemoryBarrier::default()
                     .image(image)
                     .old_layout(vk::ImageLayout::UNDEFINED)
@@ -372,12 +372,16 @@ fn main() {
                     &[],
                     &[barrier_to_present],
                 );
-                vk_device.end_command_buffer(cmd).expect("vkEndCommandBuffer");
-                vk_device
-                    .queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], vk::Fence::null())
-                    .expect("vkQueueSubmit");
-                vk_device.queue_wait_idle(queue).expect("vkQueueWaitIdle");
             }
+        }
+        unsafe {
+            vk_device.end_command_buffer(cmd).expect("vkEndCommandBuffer");
+            vk_device
+                .queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], vk::Fence::null())
+                .expect("vkQueueSubmit");
+            vk_device.queue_wait_idle(queue).expect("vkQueueWaitIdle");
+        }
+        for sc in &mut swapchains {
             sc.release_image().unwrap_or_else(|r| {
                 fail(pengvin_xr::XrError::from_call("xrReleaseSwapchainImage", r))
             });
@@ -409,7 +413,10 @@ fn main() {
     // OpenXR must be allowed to clean up before Vulkan resources it could touch
     // are destroyed, so drop its handles first (same ordering as the openxr
     // crate's own Vulkan example).
-    drop((session, frame_wait, frame_stream));
+    drop(swapchains);
+    drop(space);
+    drop((frame_wait, frame_stream, session));
+    drop(xr_instance);
     unsafe {
         vk_device.destroy_device(None);
         vk_instance.destroy_instance(None);
