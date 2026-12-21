@@ -15,6 +15,8 @@ use crate::vk::context::VkBufferAlloc;
 use crate::vk::image::{NativeImage, NativeImageDesc};
 use pengvin_win32::window::NativeWindow;
 
+pub mod xr;
+
 const FRAMES_IN_FLIGHT: usize = 3;
 
 /// Live VSync override (`0` = default / follow `display.vsync`, `1` = off / mailbox or immediate, `2` = on / FIFO).
@@ -375,6 +377,7 @@ pub(crate) fn present_mode_name(mode: u32) -> &'static str {
 }
 
 pub struct SwapchainPresenter {
+    xr: xr::Resources,
     ctx: &'static VkContext,
     /// Dropped after `Drop::drop` has destroyed the swapchain made of it.
     surface: Surface,
@@ -574,6 +577,7 @@ impl SwapchainPresenter {
             menu_overlay: crate::menu_overlay::Overlay::new(FRAMES_IN_FLIGHT),
             layered_uploaded: None,
             layered_scan_gen: 0,
+            xr: xr::Resources::default(),
             layered_retired: [Vec::new(), Vec::new(), Vec::new()],
             layered_staging: [None, None, None],
             framegen: None,
@@ -1615,6 +1619,7 @@ impl SwapchainPresenter {
             }
         }
 
+        let xr = self.xr.record(self.ctx, cmd, slot, title_frame, planes[0]);
         let image = image_index as usize;
         let sdr_output = self.format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
         let presenting = self.framegen.as_mut().map(|fg| fg.configure(self.swapchain));
@@ -1846,6 +1851,7 @@ impl SwapchainPresenter {
                 signals.push(info(done_sig.0, done_sig.1));
             }
         }
+        if let Some(frame) = &xr { frame.add_wait(&mut waits, wait_info); }
         let waits = if waits.is_empty() { std::slice::from_ref(&wait_info) } else { waits.as_slice() };
         let signals = if signals.is_empty() { std::slice::from_ref(&signal_info) } else { signals.as_slice() };
         let submit = VkSubmitInfo2 {
@@ -1873,6 +1879,7 @@ impl SwapchainPresenter {
                 self.hud.invalidate_upload();
                 self.menu_overlay.invalidate_upload(slot);
             })?;
+        if let Some(frame) = xr { frame.finish(); }
         self.layered_retired[slot].extend(retired.drain(..));
 
         if !benchmark && let CompositionTiming::Pending { query, .. } = &composition {
