@@ -1,0 +1,68 @@
+//! The wait/begin/end frame loop (`xrWaitFrame`, `xrBeginFrame`, `xrEndFrame`)
+//! submitting an empty layer (`should_render == false`, or before any swapchain
+//! exists) or a solid-colour projection layer (one swapchain image per eye).
+
+use crate::error::XrError;
+
+/// `xrWaitFrame`.
+pub fn wait(frame_wait: &mut openxr::FrameWaiter) -> Result<openxr::FrameState, XrError> {
+    frame_wait.wait().map_err(|r| XrError::from_call("xrWaitFrame", r))
+}
+
+/// `xrBeginFrame`.
+pub fn begin<G: openxr::Graphics>(frame_stream: &mut openxr::FrameStream<G>) -> Result<(), XrError> {
+    frame_stream.begin().map_err(|r| XrError::from_call("xrBeginFrame", r))
+}
+
+/// `xrEndFrame` with no layers: used when `!frame_state.should_render`, as every
+/// OpenXR sample does (submitting a layer the compositor did not ask to see is
+/// wasted work and some runtimes reject it).
+pub fn end_empty<G: openxr::Graphics>(
+    frame_stream: &mut openxr::FrameStream<G>,
+    frame_state: &openxr::FrameState,
+    blend_mode: openxr::EnvironmentBlendMode,
+) -> Result<(), XrError> {
+    frame_stream
+        .end(frame_state.predicted_display_time, blend_mode, &[])
+        .map_err(|r| XrError::from_call("xrEndFrame", r))
+}
+
+/// `xrEndFrame` with one projection layer covering both eyes, each view's
+/// `sub_image` pointing at its own single-image swapchain (`image_array_index`
+/// always 0, since [`crate::swapchain::create_single_eye`] makes one swapchain
+/// per eye rather than one array-swapchain for both).
+pub fn end_projection<G: openxr::Graphics>(
+    frame_stream: &mut openxr::FrameStream<G>,
+    frame_state: &openxr::FrameState,
+    blend_mode: openxr::EnvironmentBlendMode,
+    space: &openxr::Space,
+    views: &[openxr::View],
+    swapchains: &[&openxr::Swapchain<G>],
+    extents: &[openxr::Extent2Di],
+) -> Result<(), XrError> {
+    debug_assert_eq!(views.len(), swapchains.len());
+    debug_assert_eq!(views.len(), extents.len());
+    let per_eye: Vec<openxr::CompositionLayerProjectionView<'_, G>> = views
+        .iter()
+        .zip(swapchains.iter())
+        .zip(extents.iter())
+        .map(|((view, swapchain), extent)| {
+            openxr::CompositionLayerProjectionView::new()
+                .pose(view.pose)
+                .fov(view.fov)
+                .sub_image(
+                    openxr::SwapchainSubImage::new()
+                        .swapchain(swapchain)
+                        .image_array_index(0)
+                        .image_rect(openxr::Rect2Di {
+                            offset: openxr::Offset2Di { x: 0, y: 0 },
+                            extent: *extent,
+                        }),
+                )
+        })
+        .collect();
+    let layer = openxr::CompositionLayerProjection::new().space(space).views(&per_eye);
+    frame_stream
+        .end(frame_state.predicted_display_time, blend_mode, &[&layer])
+        .map_err(|r| XrError::from_call("xrEndFrame", r))
+}
