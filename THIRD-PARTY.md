@@ -633,3 +633,12 @@ from VISE (<https://github.com/letilav0/VISE>, MIT license).
 `crates/pengvin-gui/assets/fluxer-logo.svg` is the Fluxer color logo from Fluxer
 (<https://github.com/fluxerapp/fluxer>, `fluxer_app/src/media/images/fluxer-logo-color.svg`,
 CC-BY-SA-4.0, copyright Fluxer Platform AB).
+
+## VI-XR core (`crates/vixr-core`)
+
+`crates/vixr-core` is the host-independent part of the VI-XR virtual-reality layer (GPL-3.0-or-later).
+These files in it are adapted from egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>,
+commit `9ead949`, GPL-3.0); each names its source file and lines in its header:
+`src/motion/grip_target.rs`, `src/motion/two_hand_grip.rs`, `src/motion/model_ik.rs`, `src/motion/gun_aim.rs`,
+`src/pacing/cadence.rs`, `src/pacing/prediction.rs`, `src/comfort/recenter.rs`, `src/fovea/upscale_box.rs`.
+The arm solve in `model_ik.rs` and `two_hand_grip.rs` came to larp-vr from kestrel-next (GPL-3.0-or-later).

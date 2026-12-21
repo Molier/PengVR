@@ -7118,6 +7118,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vixr-core"
+version = "0.3.0"
+
+[[package]]
 name = "vtable"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
