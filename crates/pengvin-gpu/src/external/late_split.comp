@@ -48,17 +48,29 @@ void main() {
     float best = -1.0;
     int best_src = -1;
     float far_shift = 1e9;
+    // Cost cut (E1-RESULT-3 item 5): depth is stored at roughly half the output resolution, so
+    // consecutive taps along the scanline often land on the same depth texel (`shift_at`'s only
+    // texture fetch). Cache it instead of re-fetching every step; same results, fewer fetches.
+    int last_d = -2147483648;
+    float last_sh = 0.0;
     for (int t = 0; t <= int(pc.max_px); ++t) {
         int s = x + dir * t;
         if (s < 0 || s >= size.x) {
             break;
         }
-        float sh = shift_at(s, p.y);
+        int d = int((uvec2(s, p.y) * pc.depth_size).x / pc.out_size.x);
+        float sh = (d == last_d) ? last_sh : shift_at(s, p.y);
+        last_d = d;
+        last_sh = sh;
         if (abs(sh - float(t)) <= 0.5 && sh > best) {
             best = sh;
             best_src = s;
         }
         far_shift = min(far_shift, sh);
+        // Nothing further along the scanline can out-rank a match already at the hard clamp.
+        if (best >= float(pc.max_px)) {
+            break;
+        }
     }
     vec4 c;
     if (best_src >= 0) {
