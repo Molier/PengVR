@@ -495,8 +495,11 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 });
             }
             let channel = run::channel::Channel::adopt(channel_fd);
+            // Shader workers inherit the sandbox but must never claim the headset.
+            let xr = handoff.settings.vr.openxr == settings::OpenXr::On;
+            handoff.settings.vr.openxr = settings::OpenXr::Off;
             settings::install(&handoff.settings, &handoff.decided);
-            pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
+            title::filtered::isolate(xr)?;
             pengvin_core::logging::start_writer();
             let exit = shaders::step(handoff, &channel);
             channel.flush_instruments();

@@ -1,3 +1,4 @@
+pub(crate) mod filtered;
 mod native_jobs;
 
 use std::collections::BTreeMap;
@@ -296,7 +297,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         }
         pengvin_win32::steam_overlay::keep_sockets_on_host();
         // Must run before any thread starts: `unshare(CLONE_NEWUSER | CLONE_NEWNET)` needs a single thread.
-        pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
+        filtered::isolate(pengvin_loader::settings::settings().openxr)?;
         // Timer slack and nice are set before any thread spawns so every thread inherits them.
         pengvin_hle::runtime::use_console_timers();
         pengvin_gpu::d3d12x::draw_probe::start(crate::settings::get().dev.draw_probe.clone().map(Into::into));
