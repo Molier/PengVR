@@ -470,25 +470,6 @@ impl VkContext {
                 .ok_or_else(|| VkError::Loader("missing vkCreateInstance".into()))?
         };
 
-        // Discover the headset binding (and the apiVersion it is safe to hand it) before
-        // building VkApplicationInfo: xrCreateVulkanInstanceKHR must see an apiVersion
-        // clamped to the runtime's own tested maximum, never our engine's real target.
-        // SteamVR's vrclient.so does not check the VkResult of an internal allocation it
-        // makes once a session goes Focused when the instance's declared apiVersion exceeds
-        // that ceiling; it then binds a VK_NULL_HANDLE VkDeviceMemory to a buffer inside
-        // xrBeginFrame, which RADV null-derefs in radv_BindBufferMemory2 (CRASH-X1.md).
-        // Only the declared instance apiVersion is clamped here: `requested_api` keeps the
-        // engine's own value (used below to gate the >=1.3 unified-memory path and to pick
-        // device features/extensions), since the physical device's real capability
-        // (`props.apiVersion`, queried straight from the driver) does not change just
-        // because we told the loader a lower apiVersion when creating the instance.
-        let xr = headset.then(|| unsafe {
-            pengvin_xr::host::Binding::discover(lib.get_instance_proc_addr, requested_api)
-                .inspect_err(|error| pengvin_xr::host::fallback(error)).ok()
-        }).flatten();
-        let xr_api_version = xr.as_ref().map(|(_, clamped)| *clamped);
-        let mut xr = xr.map(|(binding, _)| binding);
-
         let app_info = VkApplicationInfo {
             sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
             pNext: std::ptr::null(),
@@ -496,7 +477,7 @@ impl VkContext {
             applicationVersion: 1,
             pEngineName: c"pengvin-gpu".as_ptr(),
             engineVersion: 1,
-            apiVersion: xr_api_version.unwrap_or(requested_api),
+            apiVersion: requested_api,
         };
         // NVIDIA's frame generation runs its kernels through the nvxrt layer, taken only when it is asked for.
         let dlssg_layer = super::dlssg::instance_layer(&lib).map(CStr::as_ptr);
@@ -510,6 +491,12 @@ impl VkContext {
             enabledExtensionCount: enabled_inst_exts.len() as u32,
             ppEnabledExtensionNames: enabled_inst_exts.as_ptr(),
         };
+        // The shader identity probe never opens the headset. On failure, retry the
+        // unmodified host create path, including its optional layer fallback.
+        let mut xr = headset.then(|| unsafe {
+            pengvin_xr::host::Binding::discover(lib.get_instance_proc_addr, requested_api)
+                .inspect_err(|error| pengvin_xr::host::fallback(error)).ok()
+        }).flatten();
         let mut instance = pengvin_xr::host::attempt(&mut xr, |binding| unsafe {
             binding.create_instance(&inst_info)
         }).unwrap_or(0);
