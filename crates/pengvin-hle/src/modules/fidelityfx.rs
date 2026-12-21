@@ -1049,6 +1049,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
         far: f(6),
         fov: f(7),
     };
+    pengvin_gpu::external::late_split::projection(f(5), f(6), f(7), f(8), ctx.description.flags);
     let done = pengvin_gpu::external::upscale(
         title.list.cast_const(),
         [r(0), r(1), r(2), r(6)],
