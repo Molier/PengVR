@@ -28,6 +28,7 @@ pub struct Settings {
     pub two_pass: crate::stereo::TwoPass,
     pub two_pass_clock: crate::stereo::TwoPassClock,
     /// `[vr] late_split*` (VI-XR E1): an eye from the centre view after the upscaler.
+    pub openxr: bool,
     pub late_split: crate::stereo::LateSplit,
     pub late_split_holes: crate::stereo::LateSplitHoles,
     /// Eye distance, millimetres; 0 means the default.

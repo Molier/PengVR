@@ -1117,8 +1117,24 @@ pengvin_core::bounded!(
     "streaming workers from 1 to 8"
 );
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenXr {
+    #[default]
+    Off,
+    On,
+}
+
+pengvin_core::choices!(OpenXr {
+    OpenXr::Off => "Off",
+    OpenXr::On => "On",
+});
+
 pengvin_core::section! {
     pub struct Vr / VrLayer for diagnostics {
+        #[title = "OpenXR headset"]
+        #[help = "Keep the centre view in the window. Use late_split=sbs for stereo in the headset, off for session testing."]
+        pub openxr: OpenXr = OpenXr::Off,
         #[title = "Two pictures per simulation tick"]
         #[help = "VI-XR kill tests, flat: freeze draws every other title frame on a frozen clock (K1); phases calls the render-phase driver twice (K2). Off: as upstream."]
         pub two_pass: pengvin_loader::stereo::TwoPass = pengvin_loader::stereo::TwoPass::Off,
@@ -2012,6 +2028,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         geometry_probe_verify_candidates: script.geometry_probe_verify_candidates,
         two_pass: s.vr.two_pass,
         two_pass_clock: s.vr.two_pass_clock,
+        openxr: s.vr.openxr == OpenXr::On,
         late_split: s.vr.late_split,
         late_split_holes: s.vr.late_split_holes,
         late_split_ipd_mm: s.vr.late_split_ipd_mm,
@@ -2772,6 +2789,18 @@ mod tests {
         let display = resolve(Some(&file), None, &[]).expect("resolves").settings.display;
         assert_eq!(display.output, Some(Output::Size(2560, 1440)));
         assert_eq!(display.upscaler, Upscaler::Title);
+    }
+
+    #[test]
+    fn openxr_is_opt_in_and_reaches_the_child() {
+        let mut settings = Settings::default();
+        assert!(!loader_settings(&settings).0.openxr);
+        for (text, want) in [("vr.openxr=on", true), ("vr.openxr=off", false)] {
+            let flag = Flag::set(text).unwrap();
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+            let child: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(loader_settings(&child).0.openxr, want);
+        }
     }
 
     #[test]
