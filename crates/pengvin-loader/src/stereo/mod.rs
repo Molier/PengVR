@@ -49,3 +49,41 @@ pengvin_core::choices!(TwoPassClock {
     TwoPassClock::Off => "Off",
     TwoPassClock::Adaptive => "Adaptive",
 });
+
+/// `[vr] late_split` (VI-XR E1): after the upscaler, show an eye made from the centre view by a
+/// depth warp. Off by default: with `off` no pass is recorded and nothing changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LateSplit {
+    #[default]
+    Off,
+    /// The right eye over the whole screen.
+    Eye2,
+    /// Both eyes, each squeezed into half the screen (left eye left).
+    Sbs,
+    /// The right and left eye alternating every 8 frames.
+    Wiggle,
+}
+
+pengvin_core::choices!(LateSplit {
+    LateSplit::Off => "Off",
+    LateSplit::Eye2 => "Right eye",
+    LateSplit::Sbs => "Side by side",
+    LateSplit::Wiggle => "Wiggle",
+});
+
+/// `[vr] late_split_holes`: what the warp puts where no texel of the centre view lands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LateSplitHoles {
+    /// The background beside the hole, moved by its own shift.
+    #[default]
+    Fill,
+    /// Magenta, for counting holes in a screenshot.
+    Mark,
+}
+
+pengvin_core::choices!(LateSplitHoles {
+    LateSplitHoles::Fill => "Fill",
+    LateSplitHoles::Mark => "Mark",
+});

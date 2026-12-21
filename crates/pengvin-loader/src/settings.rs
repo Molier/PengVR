@@ -27,6 +27,13 @@ pub struct Settings {
     /// `[vr] two_pass` and `[vr] two_pass_clock` (VI-XR kill tests K1 and K2).
     pub two_pass: crate::stereo::TwoPass,
     pub two_pass_clock: crate::stereo::TwoPassClock,
+    /// `[vr] late_split*` (VI-XR E1): an eye from the centre view after the upscaler.
+    pub late_split: crate::stereo::LateSplit,
+    pub late_split_holes: crate::stereo::LateSplitHoles,
+    /// Eye distance, millimetres; 0 means the default.
+    pub late_split_ipd_mm: f32,
+    /// Search clamp, output pixels; 0 means the default.
+    pub late_split_max_px: u32,
 }
 
 /// Host session identity and completed export states.

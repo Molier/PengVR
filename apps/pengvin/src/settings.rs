@@ -1125,6 +1125,18 @@ pengvin_core::section! {
         #[title = "Clock control for two_pass freeze"]
         #[help = "Off logs the title clock's ratio to wall time; adaptive scales the live tick's clock towards 1 (egali's controller)."]
         pub two_pass_clock: pengvin_loader::stereo::TwoPassClock = pengvin_loader::stereo::TwoPassClock::Off,
+        #[title = "Late split eye"]
+        #[help = "VI-XR E1, flat: after the upscaler show an eye made from the centre view by a depth warp: eye2 (right eye), sbs (both eyes side by side) or wiggle (alternating). Off: as upstream."]
+        pub late_split: pengvin_loader::stereo::LateSplit = pengvin_loader::stereo::LateSplit::Off,
+        #[title = "Late split holes"]
+        #[help = "Fill takes the background beside a hole; mark paints holes magenta for counting."]
+        pub late_split_holes: pengvin_loader::stereo::LateSplitHoles = pengvin_loader::stereo::LateSplitHoles::Fill,
+        #[title = "Late split eye distance (mm)"]
+        #[help = "Distance between the eyes in millimetres; each eye moves half of it from the centre view."]
+        pub late_split_ipd_mm: f32 = 63.0,
+        #[title = "Late split search (pixels)"]
+        #[help = "Largest per-eye shift searched, in output pixels (at most 256)."]
+        pub late_split_max_px: u32 = 96,
     }
 }
 
@@ -2000,6 +2012,10 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         geometry_probe_verify_candidates: script.geometry_probe_verify_candidates,
         two_pass: s.vr.two_pass,
         two_pass_clock: s.vr.two_pass_clock,
+        late_split: s.vr.late_split,
+        late_split_holes: s.vr.late_split_holes,
+        late_split_ipd_mm: s.vr.late_split_ipd_mm,
+        late_split_max_px: s.vr.late_split_max_px,
     };
     (loader, fly)
 }
@@ -2756,6 +2772,37 @@ mod tests {
         let display = resolve(Some(&file), None, &[]).expect("resolves").settings.display;
         assert_eq!(display.output, Some(Output::Size(2560, 1440)));
         assert_eq!(display.upscaler, Upscaler::Title);
+    }
+
+    #[test]
+    fn vr_late_split_defaults_off_and_parses_via_set_flag() {
+        use pengvin_loader::stereo::{LateSplit, LateSplitHoles};
+        let loader = loader_settings(&Settings::default()).0;
+        assert_eq!(loader.late_split, LateSplit::Off);
+        assert_eq!(loader.late_split_holes, LateSplitHoles::Fill);
+        assert_eq!(loader.late_split_ipd_mm, 63.0);
+        assert_eq!(loader.late_split_max_px, 96);
+        for (text, want) in [
+            ("vr.late_split=eye2", LateSplit::Eye2),
+            ("vr.late_split=sbs", LateSplit::Sbs),
+            ("vr.late_split=wiggle", LateSplit::Wiggle),
+            ("vr.late_split=off", LateSplit::Off),
+        ] {
+            let flag = Flag::set(text).expect("vr.late_split flag parses");
+            let mut settings = Settings::default();
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+            let child: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(loader_settings(&child).0.late_split, want, "{text}");
+        }
+        let mut settings = Settings::default();
+        for text in ["vr.late_split_holes=mark", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128"] {
+            let flag = Flag::set(text).expect("vr.late_split_* flag parses");
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+        }
+        let loader = loader_settings(&settings).0;
+        assert_eq!(loader.late_split_holes, LateSplitHoles::Mark);
+        assert_eq!(loader.late_split_ipd_mm, 70.0);
+        assert_eq!(loader.late_split_max_px, 128);
     }
 
     #[test]
