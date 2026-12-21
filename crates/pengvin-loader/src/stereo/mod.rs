@@ -1,0 +1,51 @@
+//! VI-XR: two pictures per simulation tick, flat, no eye offset (kill tests K1 and K2).
+//!
+//! `[vr] two_pass` chooses how, and is off by default: with `off` nothing in this module is placed
+//! and the title runs exactly as without it.
+//!
+//! - `freeze` (K1): every other title frame runs with the title's simulation clock frozen
+//!   (seconds per tick 0), so each simulation tick is drawn twice. Port of egali's "Synced
+//!   Sequential" stereo, egali larp-vr 9ead949, `apps/larp/src/hooks.rs` `ingame_ticking`
+//!   (GPL-3.0-or-later); see THIRD-PARTY.md.
+//! - `phases` (K2): the title's render-phase driver is called a second time after the first call
+//!   returned, with the simulation run once. Ours.
+//!
+//! `[vr] two_pass_clock` (only with `freeze`): `off` leaves the live tick's clock as the title sets
+//! it and logs the ratio of title time to wall time; `adaptive` is egali's controller, which scales
+//! the live tick's seconds per tick so that ratio returns to 1.
+
+use serde::{Deserialize, Serialize};
+
+/// `[vr] two_pass`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwoPass {
+    #[default]
+    Off,
+    /// K1: every other title frame on a frozen simulation clock.
+    Freeze,
+    /// K2: the render-phase driver called twice per simulation tick.
+    Phases,
+}
+
+pengvin_core::choices!(TwoPass {
+    TwoPass::Off => "Off",
+    TwoPass::Freeze => "Freeze",
+    TwoPass::Phases => "Phases",
+});
+
+/// `[vr] two_pass_clock`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwoPassClock {
+    #[default]
+    Off,
+    /// egali's controller: the live tick's seconds per tick times a multiplier steered to a clock
+    /// ratio of 1.
+    Adaptive,
+}
+
+pengvin_core::choices!(TwoPassClock {
+    TwoPassClock::Off => "Off",
+    TwoPassClock::Adaptive => "Adaptive",
+});
