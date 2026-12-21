@@ -1882,6 +1882,11 @@ impl CommandList {
         let shading = crate::settings::settings().shading_rate;
         if shading != crate::settings::VrShadingRate::Off {
             self.dynamic_dirty |= DYN_SHADING_RATE;
+            if shading == crate::settings::VrShadingRate::FoveaTest {
+                let (w, h, _) = rendering_area(&self.rtvs[..self.rtv_count], None);
+                let (rw, rh) = super::discard_zero::sizes().0;
+                super::vrs::note_fovea_test_pass((w, h), (rw, rh));
+            }
         }
         if self.targets.stencil != 0 {
             self.dynamic_dirty |= DYN_STENCIL;
@@ -1934,7 +1939,11 @@ impl CommandList {
             match crate::settings::settings().shading_rate {
                 crate::settings::VrShadingRate::Off => None,
                 crate::settings::VrShadingRate::Title => Some(self.shading_rate),
-                crate::settings::VrShadingRate::FoveaTest => None,
+                crate::settings::VrShadingRate::FoveaTest => {
+                    let (w, h, _) = rendering_area(&self.rtvs[..self.rtv_count], None);
+                    let (rw, rh) = super::discard_zero::sizes().0;
+                    Some(super::vrs::fovea_test_state((w, h), (rw, rh)))
+                }
             }
         } else {
             None

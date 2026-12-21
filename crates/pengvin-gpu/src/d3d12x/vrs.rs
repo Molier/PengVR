@@ -7,6 +7,9 @@
 //! vkd3d-proton is LGPL-2.1-or-later; this file restates its mapping in this
 //! project's style and is credited in `THIRD-PARTY.md`.
 
+use std::sync::Mutex;
+use std::time::Instant;
+
 use crate::d3d12x::backend::VkExtent2D;
 
 pub(crate) const VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR: i32 = 0;
@@ -89,6 +92,52 @@ pub(crate) fn state(rate: u32, combiners: Option<[u32; 2]>) -> VrsState {
     VrsState { extent: shading_rate_extent(rate), combiners: ops }
 }
 
+/// The blunt `fovea_test` fallback: 2x2 for every draw in a pass whose colour target is
+/// the title's main render resolution, 1x1 elsewhere. The attachment-driven pattern
+/// (1x1 inside the centred 40% box, 2x2 outside) still needs an R8_UINT shading-rate
+/// image uploaded per frame and chained into `VkRenderingInfo` at `begin_rendering`.
+pub(crate) fn fovea_test_state(color: (u32, u32), render: (u32, u32)) -> VrsState {
+    let main = render.0 != 0 && render.1 != 0 && color == render;
+    if main {
+        VrsState {
+            extent: VkExtent2D { width: 2, height: 2 },
+            combiners: VrsState::ONE.combiners,
+        }
+    } else {
+        VrsState::ONE
+    }
+}
+
+struct Tally {
+    started: Instant,
+    passes: u32,
+    main: u32,
+}
+
+static FOVEA_TEST_TALLY: Mutex<Option<Tally>> = Mutex::new(None);
+
+/// Count one render pass in `fovea_test` mode and log once per second.
+pub(crate) fn note_fovea_test_pass(color: (u32, u32), render: (u32, u32)) {
+    let main = render.0 != 0 && render.1 != 0 && color == render;
+    let mut held = FOVEA_TEST_TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    let tally = held.get_or_insert_with(|| Tally { started: Instant::now(), passes: 0, main: 0 });
+    tally.passes += 1;
+    if main {
+        tally.main += 1;
+    }
+    if tally.started.elapsed().as_secs() >= 1 {
+        tracing::info!(
+            passes = tally.passes,
+            main_resolution = tally.main,
+            render = ?render,
+            "fovea_test: {}/{} passes in the last second at the main render resolution, shaded 2x2 per draw (attachment path not built; title rate ignored)",
+            tally.main,
+            tally.passes,
+        );
+        *tally = Tally { started: Instant::now(), passes: 0, main: 0 };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +182,13 @@ mod tests {
         let s = state(0xa, Some([4, 1]));
         assert_eq!((s.extent.width, s.extent.height), (4, 4));
         assert_eq!(s.combiners, [4, 1]);
+    }
+
+    #[test]
+    fn fovea_test_uses_2x2_only_at_main_render_resolution() {
+        let main = fovea_test_state((1920, 1080), (1920, 1080));
+        assert_eq!((main.extent.width, main.extent.height), (2, 2));
+        assert_eq!(fovea_test_state((1280, 720), (1920, 1080)), VrsState::ONE);
+        assert_eq!(fovea_test_state((0, 0), (0, 0)), VrsState::ONE);
     }
 }
