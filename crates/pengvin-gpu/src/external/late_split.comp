@@ -53,6 +53,15 @@ void main() {
     // texture fetch). Cache it instead of re-fetching every step; same results, fewer fetches.
     int last_d = -2147483648;
     float last_sh = 0.0;
+    // Hole-detection fix (E1-RESULT-3 item 1): `own_shift` is this destination's own,
+    // un-shifted source shift (the t=0 tap). Most foreground geometry is wider on-screen than
+    // its own disparity, so a naive walk re-enters the *same* object's own trailing source
+    // pixels at t == own_shift and "matches" there -- that is a self-reference, not a real
+    // background source, and it silently ate every hole before this fix (0 magenta pixels on
+    // any shot, see E1-RESULT-3.md item 1). Reject a match whose shift equals the column's own
+    // starting shift once we are past t=0, so the walk is forced past the object's own re-entry
+    // and either finds true (different-depth) background or genuinely runs out -- a real hole.
+    float own_shift = -1.0;
     for (int t = 0; t <= int(pc.max_px); ++t) {
         int s = x + dir * t;
         if (s < 0 || s >= size.x) {
@@ -62,7 +71,11 @@ void main() {
         float sh = (d == last_d) ? last_sh : shift_at(s, p.y);
         last_d = d;
         last_sh = sh;
-        if (abs(sh - float(t)) <= 0.5 && sh > best) {
+        if (t == 0) {
+            own_shift = sh;
+        }
+        bool self_reentry = t > 0 && own_shift > 0.5 && abs(sh - own_shift) <= 0.5;
+        if (!self_reentry && abs(sh - float(t)) <= 0.5 && sh > best) {
             best = sh;
             best_src = s;
         }
