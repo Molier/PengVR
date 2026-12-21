@@ -2,7 +2,8 @@
 
 Build and launchers as in [RUN-PLAN-XR.md](RUN-PLAN-XR.md), from branch `vixr/xr-camera`. Run one
 stage at a time, seated, and stop at discomfort. Look straight ahead while the title loads: the
-first tracked pose is the centre. SteamVR's recentre sets it again.
+first tracked pose is the centre. SteamVR's recentre sets it again. The build needs a
+`glslangValidator` that knows `GL_EXT_mesh_shader`: 15.1 does, 11 fails on `cascade.mesh`.
 
 ```bash
 common=(--set display.output=2560x1440 --set display.upscaler=fsr4
@@ -46,6 +47,7 @@ grep -hE 'vr\.(camera|head|openxr)|gameplay fov' logs/*.console.log "$root"/stat
    `camera_margin_deg`. If black shows at the sides, use `--set vr.camera_margin_deg=6`.
 5. Stick turns still turn the world. The horizon stays level.
 
+- A crash that c2 does not have: the runtime was called on a title thread. Suspect its stack size.
 - `guessed` above 0: the tag does not reach the upscaler. Compare `near` in `vr.camera` with `near`
   and `far` in `first eye warp`. Head turns then wobble by up to a frame. Playable, not final.
 - `without` above 0 with `posed` equal to `frames`: poses go stale, or LOCAL changed (`old_space`).

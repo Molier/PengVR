@@ -109,6 +109,8 @@ Zoom does nothing in the headset: angles are true, so a narrow view would only b
 - Only the scene plane goes to the quad. With frame generation on, the title's UI is separate and
   missing. Keep frame generation off.
 - The warp samples without filtering, so turned pictures can shimmer.
+- The hook calls the OpenXR runtime (`xrLocateSpace`) on one of the title's own threads. Whether that
+  thread's stack is large enough for the runtime is unknown. A crash there shows from stage c3 on.
 
 ## Risks for comfort
 
