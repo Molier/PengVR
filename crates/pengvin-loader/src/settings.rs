@@ -92,6 +92,8 @@ pub struct VrPlay {
     pub kneel: bool,
     /// Swinging an empty hand presses the title's melee.
     pub punch: bool,
+    /// The free hand takes a magazine from the belt to the gun: the title reloads.
+    pub reload_hand: bool,
     /// The gun raised to an eye aims down the title's sights, and a scope's picture is shown flat.
     pub sight: bool,
     /// Logs where the eyes look (`XR_EXT_eye_gaze_interaction`).

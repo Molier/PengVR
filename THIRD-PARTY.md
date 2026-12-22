@@ -711,7 +711,8 @@ Nothing is copied; methods and facts are from:
 The hook on the title's look is PengVIn's own (`crates/rico/src/turn.rs`).
 
 - vilaherba-design's gta6-vr (<https://github.com/vilaherba-design/gta6-vr>, GPL-3.0), `vivr/src/lead.rs`: the calibration
-  with the arms held out, from which the world's scale and the reach follow (`crates/vixr-core/src/comfort/body.rs`).
+  with the arms held out, from which the world's scale and the reach follow (`crates/vixr-core/src/comfort/body.rs`);
+  and `twohand.rs`: the magazine taken from the belt to the gun (`crates/vixr-core/src/interact/gesture.rs`).
 
 ## VI-XR arms at the hands (`apps/pengvin/src/vr_arms.rs`, `crates/vixr-core/src/motion/arm_rig.rs`)
 
