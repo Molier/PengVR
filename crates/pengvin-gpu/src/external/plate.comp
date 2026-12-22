@@ -1,0 +1,153 @@
+#version 450
+// VI-XR: the background plate, what is known of the farther surface behind every texel of the depth. An eye that looks
+// past a near thing finds there what the thing hides from the centre view (late_split.comp, remembered()).
+//
+// Where nothing hides anything the plate is the picture. Under a near thing it is the last frame's plate, found again
+// with both frames' cameras, as long as that is farther than what is there now; so it holds what was seen before the
+// arm, the gun or the door post came in front. Alpha is the stored depth from its value at infinity, 0: not known.
+//
+// Filling from the program's own earlier frame, checked by depth, is egaliTechnology/larp-vr's idea
+// (crates/larp-gpu/src/vr/hybrid.hlsl, GPL-3.0); a kept background layer and the code are ours.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D colour;
+layout(binding = 1) uniform texture2D depth;
+layout(binding = 2, rgba16f) writeonly uniform image2D dst;
+layout(binding = 3) uniform sampler nearest;
+layout(binding = 4) uniform texture2D before;
+layout(push_constant) uniform Push {
+    // A point of this frame's camera (right, up, forward) in the last frame's: vixr_core::stereo::plate::step.
+    vec4 to_before[3];
+    uvec2 size; // of the depth and the plate
+    // Texels a unit of tangent, this frame and the last.
+    vec2 focal;
+    vec2 jitter; // as late_split.comp's
+    float a; // stored depth at infinity
+    // One over metres is stored depth less a, times this: this frame and the last.
+    float inverse;
+    float inverse_before;
+    float shift; // texels an eye moves for a unit of stored depth
+    uint known; // there is a last frame
+    uint unused;
+    uvec2 source_size;
+    ivec2 origin;
+} pc;
+
+const float STEP = 1.0; // late_split.comp's
+const int GUESSES = 6;
+const float FARTHEST = 1e-6; // stored for what is at infinity, which 0 cannot say
+
+vec4 texel(ivec2 at) {
+    return texelFetch(colour, pc.origin + clamp(at, ivec2(0), ivec2(pc.source_size) - 1), 0);
+}
+
+vec3 bilinear(vec2 at) {
+    vec2 corner = floor(at - 0.5);
+    vec2 t = at - 0.5 - corner;
+    ivec2 c = ivec2(corner);
+    return mix(mix(texel(c), texel(c + ivec2(1, 0)), t.x), mix(texel(c + ivec2(0, 1)), texel(c + 1), t.x), t.y).rgb;
+}
+
+vec4 cubic(float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+}
+
+// The last plate between its texels, sharp: it is read again every frame a thing stays in the way, and bilinear would
+// melt it away. Next to what is not known or is another surface only the texels of this one count.
+vec3 resample(vec2 at, float far) {
+    vec2 corner = floor(at - 0.5);
+    vec2 t = at - 0.5 - corner;
+    vec4 wx = cubic(t.x), wy = cubic(t.y);
+    vec3 sum = vec3(0.0), low = vec3(1e30), high = vec3(-1e30), near_sum = vec3(0.0);
+    float near_weight = 0.0;
+    bool whole = true;
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            vec4 c = texelFetch(before, clamp(ivec2(corner) + ivec2(x - 1, y - 1), ivec2(0), ivec2(pc.size) - 1), 0);
+            bool same = c.a > 0.0 && abs(c.a - far) * pc.shift <= STEP;
+            whole = whole && same;
+            sum += c.rgb * (wx[x] * wy[y]);
+            if ((x == 1 || x == 2) && (y == 1 || y == 2) && same) {
+                float w = (x == 1 ? 1.0 - t.x : t.x) * (y == 1 ? 1.0 - t.y : t.y);
+                near_sum += w * c.rgb;
+                near_weight += w;
+                low = min(low, c.rgb);
+                high = max(high, c.rgb);
+            }
+        }
+    }
+    return whole ? clamp(sum, low, high) : near_sum / max(near_weight, 1e-4);
+}
+
+// What the last frame knew behind the middle of texel p, farther than `near`; alpha in this frame's terms, 0 when it
+// knew nothing there.
+vec4 recall(vec2 at, float near) {
+    vec2 middle = 0.5 * vec2(pc.size);
+    vec3 ray = vec3((at - middle) / pc.focal.x * vec2(1.0, -1.0), 1.0);
+    vec3 turned = vec3(dot(pc.to_before[0].xyz, ray), dot(pc.to_before[1].xyz, ray), dot(pc.to_before[2].xyz, ray));
+    vec3 moved = vec3(pc.to_before[0].w, pc.to_before[1].w, pc.to_before[2].w);
+    // How far away it is follows from where it was, and that from how far it is: from a guess this settles in a few
+    // steps on a surface without edges, which is what lies behind things. A guess can miss, most of all at the edge of
+    // what is known, where all of it comes in; so one after the other, from just behind the near thing to infinity.
+    float guess = near * pc.inverse;
+    for (int g = 0; g < GUESSES; ++g) {
+        guess = g == GUESSES - 1 ? 0.0 : guess * 0.5;
+        float inv = guess;
+        vec2 place = vec2(-1e6);
+        for (int n = 0; n < 5; ++n) {
+            vec3 was = turned + moved * inv;
+            if (was.z < 1e-3) {
+                break;
+            }
+            vec2 next = middle + pc.focal.y * vec2(was.x, -was.y) / was.z;
+            if (any(lessThan(next, vec2(0.5))) || any(greaterThan(next, vec2(pc.size) - 0.5))) {
+                break;
+            }
+            bool settled = distance(next, place) < 0.5;
+            place = next;
+            float far = texelFetch(before, ivec2(place), 0).a;
+            if (far <= 0.0) {
+                break;
+            }
+            inv = far * pc.inverse_before * was.z;
+            if (settled) {
+                float stored = max(inv / pc.inverse, FARTHEST);
+                if ((near - stored) * pc.shift > STEP) {
+                    return vec4(resample(place, far), stored);
+                }
+                break;
+            }
+        }
+    }
+    return vec4(0.0);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(pc.size)))) {
+        return;
+    }
+    vec2 at = vec2(p) + 0.5;
+    ivec2 held = clamp(ivec2(floor(at + pc.jitter)), ivec2(0), ivec2(pc.size) - 1);
+    float own = max(texelFetch(depth, held, 0).r - pc.a, 0.0);
+    // The nearest within two texels: beside a near thing the picture has its colour mixed in already.
+    float near = own;
+    const int CORNERS[3] = int[3](-1, 1, 2);
+    for (int y = 0; y < 3; ++y) {
+        for (int x = 0; x < 3; ++x) {
+            vec4 four = textureGather(sampler2D(depth, nearest), vec2(held + ivec2(CORNERS[x], CORNERS[y])) / vec2(pc.size));
+            near = max(near, max(max(four.x, four.y), max(four.z, four.w)) - pc.a);
+        }
+    }
+    vec4 c = vec4(0.0);
+    // Only what moves by more than a step between the eyes can hide anything.
+    if (pc.known != 0u && near * pc.shift > STEP) {
+        c = recall(at, near);
+    }
+    if (c.a <= 0.0 && (near - own) * pc.shift <= STEP) {
+        vec2 scale = vec2(pc.source_size) / vec2(pc.size);
+        c = vec4(bilinear(at * scale), max(own, FARTHEST));
+    }
+    imageStore(dst, p, c);
+}

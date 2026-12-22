@@ -700,3 +700,9 @@ Nothing is copied; methods and facts are from:
   check the ones above.
 
 The hook on the title's look is PengVIn's own (`crates/rico/src/turn.rs`).
+
+## VI-XR background plate (`crates/pengvin-gpu/src/external/plate.comp`, `crates/vixr-core/src/stereo/plate.rs`)
+
+Filling what an eye sees past a near thing from the program's own earlier frame, reprojected and checked by depth, is the
+method of egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, GPL-3.0),
+`crates/larp-gpu/src/vr/hybrid.hlsl`. Nothing is copied; the kept background layer is ours.

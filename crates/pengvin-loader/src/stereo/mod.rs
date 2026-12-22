@@ -81,11 +81,23 @@ pub enum LateSplitHoles {
     Fill,
     /// Magenta, for counting holes in a screenshot.
     Mark,
+    /// What earlier frames showed there, where they did; the rest as `Fill`.
+    Remember,
+    /// As `Remember`, with magenta for the rest.
+    MarkUnknown,
+}
+
+impl LateSplitHoles {
+    pub fn remembers(self) -> bool {
+        matches!(self, Self::Remember | Self::MarkUnknown)
+    }
 }
 
 pengvin_core::choices!(LateSplitHoles {
     LateSplitHoles::Fill => "Fill",
     LateSplitHoles::Mark => "Mark",
+    LateSplitHoles::Remember => "Remember",
+    LateSplitHoles::MarkUnknown => "Mark unknown",
 });
 
 /// `[vr] camera_fov`: how wide the title's cameras see while a headset is shown.

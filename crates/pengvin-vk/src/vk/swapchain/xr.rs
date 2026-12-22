@@ -3,7 +3,8 @@
 
 use super::{FRAMES_IN_FLIGHT, Plane, VkContext};
 use crate::vk::compose::Space;
-use crate::vk::dlssg::{self, OwnImage, Prepare, barrier, image_barrier, xr_depth};
+use crate::vk::dlssg::{self, OwnImage, barrier, image_barrier, xr_depth};
+pub use crate::vk::dlssg::Prepare;
 use crate::vk::ffi::*;
 use pengvin_loader::stereo::{LateSplit, Pacing};
 use pengvin_probe::MutexGuard;
@@ -30,22 +31,87 @@ pub struct Eye {
     pub values: Prepare,
     /// -1 the left eye, 1 the right.
     pub sign: f32,
+    /// What is known behind near things: [`Plate::output`] of this frame.
+    pub plate: Option<VkImageView>,
+}
+
+/// A frame's depth and the camera it was drawn with (right, forward and up, and the place, in the title's world).
+#[derive(Clone, Copy)]
+pub struct Seen {
+    pub values: Prepare,
+    pub camera: ([[f32; 3]; 3], [f32; 3]),
+}
+
+/// The background plate to make from a frame and the plate before it.
+pub struct Plate<'a> {
+    pub cmd: VkCommandBuffer,
+    pub scene: Plane<'a>,
+    pub depth: VkImageView,
+    pub now: Seen,
+    pub before: Option<(Seen, VkImageView)>,
+    /// As large as the depth, four half floats.
+    pub output: VkImageView,
 }
 
 type Record = fn(Warp<'_>) -> Result<(), &'static str>;
+type RecordPlate = fn(Plate<'_>) -> Result<(), &'static str>;
 static RECORD: OnceLock<Record> = OnceLock::new();
+static RECORD_PLATE: OnceLock<RecordPlate> = OnceLock::new();
 /// Where the submissions with the eyes' pictures end, for a session with a pace of its own; as long as the context, for ever.
 static DONE: OnceLock<(VkSemaphore, AtomicU64)> = OnceLock::new();
 
 /// Installed by the GPU crate, which owns the late-split shader.
-pub fn install(record: Record) {
+pub fn install(record: Record, plate: RecordPlate) {
     let _ = RECORD.set(record);
+    let _ = RECORD_PLATE.set(plate);
+}
+
+/// The plates of this frame and the last, in turn, and what the last was made from.
+#[derive(Default)]
+struct Plates {
+    images: Option<([Arc<OwnImage>; 2], [u32; 2])>,
+    newest: usize,
+    last: Option<Seen>,
+}
+
+impl Plates {
+    /// Makes this frame's plate; none when its camera is not known, and then the next one starts anew.
+    fn make(
+        &mut self,
+        ctx: &'static VkContext,
+        cmd: VkCommandBuffer,
+        scene: Plane<'_>,
+        taken: &xr_depth::Taken,
+    ) -> Result<Option<[Arc<OwnImage>; 2]>, String> {
+        let last = self.last.take();
+        // Only the frame's own tag tells its camera: a guess would drag the background along.
+        let camera = taken.head.and_then(|(rendered, exact)| rendered.camera.filter(|_| exact));
+        let (Some(camera), Some(record)) = (camera, RECORD_PLATE.get()) else { return Ok(None) };
+        let now = Seen { values: taken.values, camera };
+        let size = now.values.render;
+        if !self.images.as_ref().is_some_and(|(_, made)| *made == size) {
+            let make = || {
+                OwnImage::new(ctx, size, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "XR background plate").map(Arc::new)
+            };
+            self.images = Some(([make()?, make()?], size));
+        }
+        let Some((images, _)) = &self.images else { return Ok(None) };
+        let fresh: Vec<_> = images.iter().filter_map(|image| image.to_general()).collect();
+        let before = last.filter(|_| fresh.is_empty()).map(|seen| (seen, images[self.newest].view));
+        barrier(ctx, cmd, &fresh);
+        self.newest ^= 1;
+        let [output, other] = [self.newest, self.newest ^ 1].map(|n| Arc::clone(&images[n]));
+        record(Plate { cmd, scene, depth: taken.depth.view, now, before, output: output.view })?;
+        self.last = Some(now);
+        Ok(Some([output, other]))
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Resources {
     scratch: Option<OwnImage>,
-    held: [Option<Arc<OwnImage>>; FRAMES_IN_FLIGHT],
+    held: [Vec<Arc<OwnImage>>; FRAMES_IN_FLIGHT],
+    plates: Plates,
 }
 
 pub(super) struct Frame {
@@ -70,7 +136,7 @@ impl Resources {
     ) -> Option<Frame> {
         let &scene = planes.first()?;
         let mut display = ctx.xr.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
-        self.held[slot] = None; // previous use of this slot passed its fence
+        self.held[slot].clear(); // previous use of this slot passed its fence
         if !display.active() {
             return None;
         }
@@ -150,8 +216,21 @@ impl Resources {
         };
         let result = match (work, taken) {
             (Work::Eyes([left, right]), Some(taken)) => {
-                self.held[slot] = Some(Arc::clone(&taken.depth));
-                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign });
+                self.held[slot].push(Arc::clone(&taken.depth));
+                let plate = if settings.late_split_holes.remembers() {
+                    self.plates.make(ctx, cmd, scene, &taken).unwrap_or_else(|error| {
+                        static ONCE: OnceLock<()> = OnceLock::new();
+                        if ONCE.set(()).is_ok() {
+                            tracing::warn!(%error, "vr.openxr: no background plate; holes are filled from beside them");
+                        }
+                        None
+                    })
+                } else {
+                    None
+                };
+                let known = plate.as_ref().map(|[made, _]| made.view);
+                self.held[slot].extend(plate.into_iter().flatten());
+                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, plate: known });
                 self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
                     record(Warp { cmd, scene, eye, output, target })
                 })

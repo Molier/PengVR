@@ -171,7 +171,9 @@ fn apply(frame: &mut Frame) {
         if let Some(seen) = turned(frame, keep, &seen) {
             *frame = seen;
             if frame.near.is_finite() && frame.near > 0.0 {
-                frame.near = head::stamp(frame.near, head::Rendered { drawn: looks(sample.rendered.head.orientation), ..sample.rendered });
+                let drawn = looks(sample.rendered.head.orientation);
+                let camera = Some((frame.rows, frame.position));
+                frame.near = head::stamp(frame.near, head::Rendered { drawn, camera, ..sample.rendered });
             }
             stats.posed += 1;
         } else {

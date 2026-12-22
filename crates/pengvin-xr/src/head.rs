@@ -54,6 +54,8 @@ pub struct Rendered {
     /// The display time it was predicted for.
     pub target_ns: i64,
     pub sampled: Instant,
+    /// The title's camera as drawn, head included: right, forward and up, and the place, in the title's world.
+    pub camera: Option<([[f32; 3]; 3], [f32; 3])>,
 }
 
 /// A head pose for the frame the title is about to draw.
@@ -207,7 +209,7 @@ pub fn sample(moves: bool) -> Option<Sample> {
     let (head, heading) = (t.last?, t.center.heading?);
     let (orientation, position) = recentred(heading, t.origin, head.orientation, head.position);
     Some(Sample {
-        rendered: Rendered { head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, sampled: now },
+        rendered: Rendered { head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, sampled: now, camera: None },
         recentred: Pose { orientation, position },
     })
 }
@@ -285,7 +287,7 @@ mod tests {
 
     fn drawn(target_ns: i64) -> Rendered {
         let head = Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] };
-        Rendered { head, drawn: head.orientation, moved: true, epoch: 0, target_ns, sampled: Instant::now() }
+        Rendered { head, drawn: head.orientation, moved: true, epoch: 0, target_ns, sampled: Instant::now(), camera: None }
     }
 
     #[test]

@@ -6,6 +6,9 @@
 //! view), one compute pass reads the output and the title's depth and writes the chosen eye(s) into
 //! an image of our own, which is then blitted (or, for RGB9E5, packed) back into the output.
 //! Maths in `vixr_core::stereo::late_split`. Ours.
+//!
+//! With `late_split_holes = "remember"` a pass before the eyes keeps what is known of the background behind near things
+//! (`plate.comp`), and the eyes fill their holes from it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -14,6 +17,7 @@ use std::time::Instant;
 use pengvin_loader::stereo::{LateSplit, LateSplitHoles};
 use vixr_core::fovea::hidden::{Fov, shown_bands};
 use vixr_core::stereo::late_split::{self as maths, Projection};
+use vixr_core::stereo::plate::{View, step};
 
 use super::{DXGI_R16G16B16A16_FLOAT, DXGI_R32_UINT, Upscale, VK_E5B9G9R9_UFLOAT, blit, handle, own_image};
 use crate::d3d12x::backend::{self, NativeImageHandle};
@@ -24,6 +28,9 @@ use crate::vk::ffi::*;
 const GROUP: u32 = 8;
 const WIGGLE_PERIOD: u64 = 8;
 const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/late_split.raw.spv"));
+const PLATE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plate.raw.spv"));
+const MARK: u32 = 1;
+const KNOWN: u32 = 2;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -45,6 +52,24 @@ struct Push {
     to_source: [[f32; 4]; 3],
     jitter: [f32; 2],
     first: [u32; 2],
+}
+
+/// `plate.comp`'s.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlatePush {
+    to_before: [[f32; 4]; 3],
+    size: [u32; 2],
+    focal: [f32; 2],
+    jitter: [f32; 2],
+    a: f32,
+    inverse: f32,
+    inverse_before: f32,
+    shift: f32,
+    known: u32,
+    unused: u32,
+    source_size: [u32; 2],
+    origin: [i32; 2],
 }
 
 /// The title's projection for the upscaling about to be recorded, set by the upscaler's HLE.
@@ -118,7 +143,7 @@ fn plan(
         max_px: w.max_px,
         sigma,
         sbs: u32::from(mode == LateSplit::Sbs),
-        mark: u32::from(holes == LateSplitHoles::Mark),
+        mark: if matches!(holes, LateSplitHoles::Mark | LateSplitHoles::MarkUnknown) { MARK } else { 0 },
         source_size: out,
         origin: [0; 2],
         transfer: 0,
@@ -214,7 +239,7 @@ fn tally(warped: Result<(Push, maths::Warp, Projection, u32), &'static str>) {
 
 /// Lets the present draw the headset's pictures with this pass.
 pub fn install_headset() {
-    xr::install(record_headset);
+    xr::install(record_headset, record_plate);
 }
 
 /// Called by `external::upscale` after the output is written. Records nothing when off.
@@ -269,7 +294,7 @@ fn try_record(
         .ok_or("no image of our own for the eye")?;
     let depth_view = depth.depth_view.unwrap_or(depth.default_view);
     let eye_view = eye.typed_storage_view().map_err(|_| "no storage view of the eye")?;
-    dispatch(args.cmd, colour.default_view, depth_view, eye_view, &push, &[])?;
+    dispatch(args.cmd, colour.default_view, depth_view, eye_view, None, &push, &[])?;
     if out.format == VK_E5B9G9R9_UFLOAT {
         let packed = own_image(out.width, out.height, DXGI_R32_UINT, "the packed RGB9E5 output")
             .ok_or("no image for packing RGB9E5")?;
@@ -315,8 +340,12 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     };
     push.white = crate::vk::hdr_settings::settings().ui_white;
     let depth = warp.eye.map_or(image.default_view, |eye| eye.depth);
+    let plate = warp.eye.and_then(|eye| eye.plate);
+    if plate.is_some() {
+        push.mark |= KNOWN;
+    }
     let bands = warp.eye.as_ref().map_or_else(Vec::new, |eye| shown(eye, &warp.target));
-    dispatch(warp.cmd, image.default_view, depth, warp.output, &push, &bands)?;
+    dispatch(warp.cmd, image.default_view, depth, warp.output, plate, &push, &bands)?;
     static FIRST: [OnceLock<()>; 3] = [const { OnceLock::new() }; 3];
     match warp.eye {
         Some(eye) => {
@@ -333,6 +362,54 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+/// The background plate of a frame, from the one before.
+fn record_plate(plate: xr::Plate<'_>) -> Result<(), &'static str> {
+    let image = plate.scene.image;
+    let [x, y, end_x, end_y] = plate.scene.source.unwrap_or([0, 0, image.desc.width as i32, image.desc.height as i32]);
+    let source = [(end_x - x).max(0) as u32, (end_y - y).max(0) as u32];
+    let push = PlatePush { origin: [x, y], ..plate_push(&plate.now, plate.before.as_ref().map(|(seen, _)| seen), source)? };
+    let before = plate.before.map_or(image.default_view, |(_, view)| view);
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        tracing::info!(?push, "vr.openxr: the first background plate");
+    }
+    run(plate.cmd, plates()?, [image.default_view, plate.depth, plate.output, before], &push, &[[0, 0, push.size[0].div_ceil(GROUP), push.size[1].div_ceil(GROUP)]], |_, _| ())
+}
+
+fn plate_push(now: &xr::Seen, before: Option<&xr::Seen>, source: [u32; 2]) -> Result<PlatePush, &'static str> {
+    // One over metres for a unit of stored depth, and texels a unit of tangent.
+    let terms = |seen: &xr::Seen| {
+        let v = &seen.values;
+        let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
+        let (a, b) = maths::depth_terms(&p);
+        let metres = if p.metres.is_finite() && p.metres > 0.0 { p.metres } else { 1.0 };
+        let focal = 0.5 * v.render[1] as f32 / (0.5 * p.fov_y).tan();
+        (b > 0.0 && focal.is_finite() && focal > 0.0).then_some((a, 1.0 / (b * metres), focal)).ok_or("a depth the plate does not know")
+    };
+    let (a, inverse, focal) = terms(now)?;
+    let view = |seen: &xr::Seen| View { rows: seen.camera.0, position: seen.camera.1 };
+    let was = before
+        .filter(|before| before.values.render == now.values.render)
+        .and_then(|before| Some((step(&view(now), &view(before))?, terms(before).ok()?)));
+    let (to_before, (_, inverse_before, focal_before)) = was.unwrap_or(([[0.0; 4]; 3], (0.0, 0.0, 0.0)));
+    // Half the usual eye distance: what counts is only which steps open a hole, not by how much.
+    let shift = inverse * focal * maths::DEFAULT_IPD_MM / 2000.0;
+    Ok(PlatePush {
+        to_before,
+        size: now.values.render,
+        focal: [focal, focal_before],
+        jitter: usable_jitter(now.values.jitter),
+        a,
+        inverse,
+        inverse_before,
+        shift,
+        known: u32::from(was.is_some()),
+        unused: 0,
+        source_size: source,
+        origin: [0; 2],
+    })
 }
 
 /// The groups the lens shows (`vr.lens_mask`), with some degrees more for the head turning after the warp; empty for all.
@@ -409,7 +486,16 @@ struct Pipeline {
 
 fn pipeline() -> Result<&'static Pipeline, &'static str> {
     static MADE: OnceLock<Result<Pipeline, String>> = OnceLock::new();
-    MADE.get_or_init(build).as_ref().map_err(|e| {
+    made(MADE.get_or_init(|| build(SPV, "VI-XR late split: an eye warped from the centre view")))
+}
+
+fn plates() -> Result<&'static Pipeline, &'static str> {
+    static MADE: OnceLock<Result<Pipeline, String>> = OnceLock::new();
+    made(MADE.get_or_init(|| build(PLATE_SPV, "VI-XR late split: the background behind near things")))
+}
+
+fn made(pipeline: &'static Result<Pipeline, String>) -> Result<&'static Pipeline, &'static str> {
+    pipeline.as_ref().map_err(|e| {
         static SAID: OnceLock<()> = OnceLock::new();
         if SAID.set(()).is_ok() {
             tracing::warn!(%e, "vr.late_split: no pipeline");
@@ -418,7 +504,7 @@ fn pipeline() -> Result<&'static Pipeline, &'static str> {
     })
 }
 
-fn build() -> Result<Pipeline, String> {
+fn build(spv: &[u8], what: &'static str) -> Result<Pipeline, String> {
     let vk = backend::get().ok_or("no Vulkan backend")?;
     let ctx = vk.ctx;
     if !ctx.extensions.push_descriptor || ctx.dev.cmd_push_descriptor_set_khr.is_none() {
@@ -436,6 +522,7 @@ fn build() -> Result<Pipeline, String> {
         binding(1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
         binding(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         binding(3, VK_DESCRIPTOR_TYPE_SAMPLER),
+        binding(4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
     ];
     let dsl_info = VkDescriptorSetLayoutCreateInfo {
         sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -473,7 +560,7 @@ fn build() -> Result<Pipeline, String> {
     if made != VK_SUCCESS {
         return Err("vkCreatePipelineLayout failed".into());
     }
-    let code: Vec<u32> = SPV.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    let code: Vec<u32> = spv.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
     let sm_info = VkShaderModuleCreateInfo {
         sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         pNext: std::ptr::null(),
@@ -531,7 +618,7 @@ fn build() -> Result<Pipeline, String> {
     if unsafe { (ctx.dev.create_sampler)(ctx.device, &sampler_info, std::ptr::null(), &mut sampler) } != VK_SUCCESS {
         return Err("vkCreateSampler failed".into());
     }
-    crate::vk::probe::ours("VI-XR late split: an eye warped from the centre view", false, pipeline, true);
+    crate::vk::probe::ours(what, false, pipeline, true);
     Ok(Pipeline { layout, pipeline, sampler })
 }
 
@@ -540,23 +627,41 @@ fn dispatch(
     colour: VkImageView,
     depth: VkImageView,
     eye_view: VkImageView,
+    plate: Option<VkImageView>,
     push: &Push,
     bands: &[[u32; 4]],
 ) -> Result<(), &'static str> {
-    let p = pipeline()?;
+    let whole = [[0, 0, push.out_size[0].div_ceil(GROUP), push.out_size[1].div_ceil(GROUP)]];
+    // Without a plate nothing reads what is bound for it.
+    let views = [colour, depth, eye_view, plate.unwrap_or(colour)];
+    run(cmd, pipeline()?, views, push, if bands.is_empty() { &whole } else { bands }, |push, first| push.first = first)
+}
+
+/// Runs a pass over `bands` of groups (x, y, wide, high) with these images: colour, depth, what it writes, and what
+/// only it knows. `at` puts a band's first group into the constants.
+fn run<P: Copy>(
+    cmd: VkCommandBuffer,
+    p: &Pipeline,
+    [colour, depth, output, last]: [VkImageView; 4],
+    push: &P,
+    bands: &[[u32; 4]],
+    at: impl Fn(&mut P, [u32; 2]),
+) -> Result<(), &'static str> {
+    const { assert!(size_of::<P>() <= size_of::<Push>()) };
     let vk = backend::get().ok_or("no Vulkan backend")?;
     let ctx = vk.ctx;
     let push_set = ctx.dev.cmd_push_descriptor_set_khr.ok_or("vkCmdPushDescriptorSetKHR is missing")?;
     let info = |view| VkDescriptorImageInfo { sampler: VK_NULL_HANDLE, imageView: view, imageLayout: VK_IMAGE_LAYOUT_GENERAL };
     let sampler = VkDescriptorImageInfo { sampler: p.sampler, ..info(VK_NULL_HANDLE) };
-    let images = [info(colour), info(depth), info(eye_view), sampler];
+    let images = [info(colour), info(depth), info(output), sampler, info(last)];
     let kinds = [
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         VK_DESCRIPTOR_TYPE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     ];
-    let write = |n: usize| VkWriteDescriptorSet {
+    let writes: [VkWriteDescriptorSet; 5] = std::array::from_fn(|n| VkWriteDescriptorSet {
         sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         pNext: std::ptr::null(),
         dstSet: VK_NULL_HANDLE,
@@ -567,23 +672,22 @@ fn dispatch(
         pImageInfo: &images[n],
         pBufferInfo: std::ptr::null(),
         pTexelBufferView: std::ptr::null(),
-    };
-    let writes = [write(0), write(1), write(2), write(3)];
+    });
     sync::memory_barrier(cmd);
-    // SAFETY: `cmd` is the title's list, recording outside a render pass (as for the upscaler); the
-    // images are held until the list has run; the structs live for the calls.
+    // SAFETY: `cmd` is the title's list or the present's, recording outside a render pass (as for the upscaler); the
+    // images are held until it has run; the structs live for the calls.
     unsafe {
         (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
         push_set(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, writes.len() as u32, writes.as_ptr());
-        let whole = [[0, 0, push.out_size[0].div_ceil(GROUP), push.out_size[1].div_ceil(GROUP)]];
-        for &[x, y, wide, high] in if bands.is_empty() { &whole } else { bands } {
-            let push = Push { first: [x, y], ..*push };
+        for &[x, y, wide, high] in bands {
+            let mut push = *push;
+            at(&mut push, [x, y]);
             (ctx.dev.cmd_push_constants)(
                 cmd,
                 p.layout,
                 VK_SHADER_STAGE_COMPUTE_BIT,
                 0,
-                size_of::<Push>() as u32,
+                size_of::<P>() as u32,
                 (&raw const push).cast(),
             );
             (ctx.dev.cmd_dispatch)(cmd, wide, high, 1);
@@ -598,6 +702,29 @@ mod tests {
 
     fn p() -> Projection {
         projection_from(0.1, 10000.0, 60f32.to_radians(), 1.0, FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE)
+    }
+
+    #[test]
+    fn a_plate_follows_the_camera_and_starts_anew_without_one() {
+        let values = xr::Prepare {
+            render: [1920, 1280], jitter: [0.2, -0.3], motion_scale: [0.0; 2], near: 10000.0, far: 0.15,
+            fov: 90f32.to_radians(), upscaler_flags: FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE, camera: None, frame_ms: 0.0, metres: 1.0,
+        };
+        let rows = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let now = xr::Seen { values, camera: (rows, [10.0, 0.0, 0.0]) };
+        let first = plate_push(&now, None, [3840, 2560]).unwrap();
+        assert_eq!((first.known, first.size, first.a), (0, [1920, 1280], 0.0));
+        // At one metre the stored depth is the near plane: a texel moves by half the eye distance times the focal length.
+        assert!((0.15 * first.inverse - 1.0).abs() < 1e-5 && (first.focal[0] - 640.0).abs() < 0.01);
+        assert!((0.15 * first.shift - 640.0 * 0.0315).abs() < 0.01);
+        let before = xr::Seen { camera: (rows, [9.0, 0.0, 0.0]), ..now };
+        let next = plate_push(&now, Some(&before), [3840, 2560]).unwrap();
+        // A metre ahead: what is here now was a metre farther.
+        assert_eq!((next.known, next.to_before[2]), (1, [0.0, 0.0, 1.0, 1.0]));
+        let resized = xr::Seen { values: xr::Prepare { render: [1280, 854], ..values }, ..before };
+        assert_eq!(plate_push(&now, Some(&resized), [3840, 2560]).unwrap().known, 0);
+        let forward = xr::Seen { values: xr::Prepare { upscaler_flags: 0, near: 0.15, far: 10000.0, ..values }, ..now };
+        assert!(plate_push(&forward, None, [3840, 2560]).is_err());
     }
 
     #[test]

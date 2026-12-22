@@ -11,6 +11,8 @@ pub mod depth_plus;
 pub mod edge;
 pub mod gather;
 pub mod late_split;
+/// The last frame's camera, for the memory of the background.
+pub mod plate;
 pub mod orient;
 pub mod tdepth;
 

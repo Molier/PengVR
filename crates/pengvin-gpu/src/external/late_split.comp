@@ -9,6 +9,7 @@ layout(binding = 0) uniform texture2D colour;
 layout(binding = 1) uniform texture2D depth;
 layout(binding = 2, rgba16f) writeonly uniform image2D dst;
 layout(binding = 3) uniform sampler nearest;
+layout(binding = 4) uniform texture2D plate; // plate.comp's, with KNOWN
 layout(push_constant) uniform Push {
     uvec2 out_size;
     uvec2 depth_size;
@@ -17,7 +18,7 @@ layout(push_constant) uniform Push {
     uint max_px;
     float sigma;
     uint sbs;
-    uint mark;
+    uint mark; // MARK: holes are magenta. KNOWN: there is a plate
     uvec2 source_size;
     ivec2 origin;
     uint transfer;
@@ -32,6 +33,8 @@ layout(push_constant) uniform Push {
     uvec2 first;
 } pc;
 
+const uint MARK = 1u;
+const uint KNOWN = 2u;
 const float STEP = 1.0;
 const int SLIVER = 3;
 const float SPREAD = 0.75;
@@ -135,6 +138,9 @@ struct Part {
     float place, weight, spread, away;
 };
 
+// The shift of the background beside the hole gather() found.
+float background = 0.0;
+
 // What the eye pixel at x (depth texels) sees: the surface, what is behind it or fills the hole, and
 // the background on the hole's other side. True for a hole.
 bool gather(vec2 from, int dir, out Part parts[3]) {
@@ -221,6 +227,7 @@ bool gather(vec2 from, int dir, out Part parts[3]) {
         parts[0].weight = 1.0;
         return !has_hit;
     }
+    background = fill_shift;
     float beyond = float(fill_texel) + 0.5;
     float after = max(ahead * (beyond - x) - fill_shift, 0.0);
     parts[1] = Part(clamp(beyond + ahead, 0.5, last), rest, after, ahead);
@@ -300,6 +307,46 @@ vec4 spread(Part part, float y, vec2 scale) {
         }
     }
     return sum / weights;
+}
+
+// What earlier frames showed where the pixel looks past the near surface: the way there is that surface's own shift.
+// Only what lies about as deep as the background beside the hole, or a room behind a door since closed would show.
+bool remembered(vec2 from, float ahead, out vec4 c) {
+    c = vec4(0.0);
+    ivec2 size = ivec2(pc.depth_size);
+    float shift = background;
+    bool settled = false;
+    for (int n = 0; n < 4 && !settled; ++n) {
+        ivec2 at = ivec2(floor(vec2(from.x + ahead * shift, from.y)));
+        if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size))) {
+            return false;
+        }
+        float far = texelFetch(plate, at, 0).a;
+        if (far <= 0.0) {
+            return false;
+        }
+        float next = shifts(vec4(far + pc.a)).x;
+        settled = abs(next - shift) <= 0.25;
+        shift = next;
+    }
+    if (!settled || abs(shift - background) > max(2.0 * STEP, 0.25 * background)) {
+        return false;
+    }
+    vec2 at = vec2(from.x + ahead * shift, from.y) - 0.5;
+    ivec2 corner = ivec2(floor(at));
+    vec2 t = at - vec2(corner);
+    float weights = 0.0;
+    for (int n = 0; n < 4; ++n) {
+        ivec2 o = ivec2(n & 1, n >> 1);
+        vec4 q = texelFetch(plate, clamp(corner + o, ivec2(0), size - 1), 0);
+        if (q.a > 0.0 && abs(shifts(vec4(q.a + pc.a)).x - shift) <= STEP) {
+            float weight = (o.x == 0 ? 1.0 - t.x : t.x) * (o.y == 0 ? 1.0 - t.y : t.y);
+            c += weight * vec4(q.rgb, 1.0);
+            weights += weight;
+        }
+    }
+    c /= max(weights, 1e-4);
+    return weights > 0.2;
 }
 
 // Match the mirror's SDR convention (compose/hdr.rs). The sRGB blit
@@ -437,8 +484,11 @@ void main() {
     } else {
         hole = gather(from, sigma > 0.0 ? 1 : -1, parts);
     }
+    vec4 memory = vec4(0.0);
+    bool known = (pc.mark & KNOWN) != 0u && (parts[1].spread > 0.0 || parts[2].spread > 0.0)
+        && remembered(from - pc.jitter, sigma > 0.0 ? 1.0 : -1.0, memory);
     vec4 c = vec4(0.0);
-    if (hole && pc.mark != 0u) {
+    if (hole && !known && (pc.mark & MARK) != 0u) {
         c = vec4(1.0, 0.0, 1.0, 1.0);
     } else {
         for (int n = 0; n < 3; ++n) {
@@ -448,7 +498,7 @@ void main() {
             vec2 at = vec2((parts[n].place - pc.jitter.x) * scale.x, ray.y);
             vec4 seen;
             if (parts[n].spread > 0.0) {
-                seen = spread(parts[n], from.y, scale);
+                seen = known ? memory : spread(parts[n], from.y, scale);
             } else if (max(span.x, span.y) > 1.0) {
                 // Shrinking: four samples over the pixel, good to a factor of two.
                 vec2 q = 0.25 * max(span, vec2(1.0));

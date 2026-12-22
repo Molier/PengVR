@@ -1145,7 +1145,7 @@ pengvin_core::section! {
         #[help = "VI-XR E1, flat: after the upscaler show an eye made from the centre view by a depth warp: eye2 (right eye), sbs (both eyes side by side) or wiggle (alternating). Off: as upstream."]
         pub late_split: pengvin_loader::stereo::LateSplit = pengvin_loader::stereo::LateSplit::Off,
         #[title = "Late split holes"]
-        #[help = "Fill takes the background beside a hole; mark paints holes magenta for counting."]
+        #[help = "Fill takes the background beside a hole. Remember takes what earlier frames showed there, where they did; it needs openxr and head_pose. Mark paints holes magenta, mark_unknown those that remember has nothing for."]
         pub late_split_holes: pengvin_loader::stereo::LateSplitHoles = pengvin_loader::stereo::LateSplitHoles::Fill,
         #[title = "Late split eye distance (mm)"]
         #[help = "Distance between the eyes in millimetres; each eye moves half of it from the centre view. 0 takes the headset's own with openxr."]
