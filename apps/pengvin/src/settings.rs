@@ -1258,6 +1258,9 @@ pengvin_core::section! {
         #[title = "Headset pacing"]
         #[help = "refresh runs the headset's frames on a thread of their own at its refresh rate, showing the newest pair, so that the title never waits for the headset. title makes every present of the title a frame of the headset."]
         pub pacing: pengvin_loader::stereo::Pacing = pengvin_loader::stereo::Pacing::Title,
+        #[title = "Even pace of pairs"]
+        #[help = "Where the title makes about half the headset's rate, a pair that comes one refresh after the last waits one more, so that movement goes in even steps. Used with pacing title."]
+        pub steady: bool = false,
         #[title = "Trace the headset's frames"]
         #[help = "Logs once a second where every frame's time went: the runtime's calls, our own work, the rest."]
         pub frame_trace: bool = false,
@@ -2230,6 +2233,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         lens_mask: s.vr.lens_mask,
         eye_scale: s.vr.eye_scale,
         pacing: s.vr.pacing,
+        steady: s.vr.steady,
         vr_trace: s.vr.frame_trace,
     };
     (loader, fly)

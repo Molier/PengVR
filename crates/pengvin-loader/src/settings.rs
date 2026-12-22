@@ -52,6 +52,8 @@ pub struct Settings {
     pub lens_mask: bool,
     pub eye_scale: f32,
     pub pacing: crate::stereo::Pacing,
+    /// `[vr] steady`: an even number of refreshes per pair where the title makes about half the rate.
+    pub steady: bool,
     /// `[vr] frame_trace`.
     pub vr_trace: bool,
     pub vr_play: VrPlay,
