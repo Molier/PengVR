@@ -8,6 +8,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform texture2D colour;
 layout(binding = 1) uniform texture2D depth;
 layout(binding = 2, rgba16f) writeonly uniform image2D dst;
+layout(binding = 3) uniform sampler nearest;
 layout(push_constant) uniform Push {
     uvec2 out_size;
     uvec2 depth_size;
@@ -24,76 +25,205 @@ layout(push_constant) uniform Push {
     // Eye pixel centre to source pixel, homogeneous: the eye's rectangle and its turn against the
     // camera the picture was drawn with (vixr_core::stereo::late_split::eye_homography).
     vec4 to_source[3];
+    // What the title's camera was moved by for this frame, depth texels: a texel's sample lies that much
+    // before its centre. The upscaled picture does not have it.
+    vec2 jitter;
 } pc;
 
 const float STEP = 1.0;
-const float FILL_PAST = 1.0;
+const int SLIVER = 3;
+const float SPREAD = 0.75;
+const float SPREAD_MOST = 10.0;
 
-int depth_row;
 float to_depth; // depth texels a source pixel
+// How far any pixel of the group has to walk, depth texels.
+shared uint reach;
 
-// The shift of depth texel i of the row, in depth texels.
-float row_shift(int i) {
-    float stored = texelFetch(depth, ivec2(clamp(i, 0, int(pc.depth_size.x) - 1), depth_row), 0).r;
+vec4 shifts(vec4 stored) {
     return clamp(pc.k * (stored - pc.a), 0.0, float(pc.max_px)) * to_depth;
 }
 
-// A near surface is a texel wider at a step: the colour there is already mixed with it.
-float widen(float before, float own, float after) {
-    float near = max(own, max(before, after));
+// The shifts of the four texels that meet at a corner: (0, 1), (1, 1), (1, 0), (0, 0).
+vec4 corner_shifts(ivec2 corner) {
+    return shifts(textureGather(sampler2D(depth, nearest), vec2(corner) / vec2(pc.depth_size)));
+}
+
+// A walk along the depth row, a texel at a time: two gathers read two columns of rows -1 to +2.
+struct Walk {
+    int row, dir;
+    int column; // the next one to read
+    vec2 spare; // read already
+    bool spared;
+    vec2 before, here, after; // each column's own shift and the greatest of its three rows
+};
+
+vec2 column(inout Walk w) {
+    int i = w.column;
+    w.column += w.dir;
+    if (w.spared) {
+        w.spared = false;
+        return w.spare;
+    }
+    int corner = w.dir > 0 ? i + 1 : i;
+    vec4 up = corner_shifts(ivec2(corner, w.row));
+    vec4 down = corner_shifts(ivec2(corner, w.row + 2));
+    vec2 left = vec2(up.x, max(max(up.x, up.w), down.w));
+    vec2 right = vec2(up.y, max(max(up.y, up.z), down.z));
+    w.spare = w.dir > 0 ? right : left;
+    w.spared = true;
+    return w.dir > 0 ? left : right;
+}
+
+Walk walk(int row, int from, int dir) {
+    Walk w;
+    w.row = row;
+    w.dir = dir;
+    w.column = from - dir;
+    w.spare = vec2(0.0);
+    w.spared = false;
+    w.before = column(w);
+    w.here = column(w);
+    w.after = column(w);
+    return w;
+}
+
+void advance(inout Walk w) {
+    w.before = w.here;
+    w.here = w.after;
+    w.after = column(w);
+}
+
+// A near surface is a texel wider at a step, all round: the colour there is already mixed with it.
+float widened(Walk w) {
+    float own = w.here.x;
+    float near = max(w.here.y, max(w.before.y, w.after.y));
     return near - own > STEP ? near : own;
 }
 
-// Where in the row, in depth texels, the eye pixel at x looks; y is 1 for a hole.
-vec2 gather(float x, int dir) {
+// How much of a place a surface of this shift covers: the outline, smooth from row to row.
+float cover(vec2 at, float shift) {
+    vec2 corner = floor(at - 0.5);
+    vec2 t = at - 0.5 - corner;
+    vec4 on = vec4(greaterThan(corner_shifts(ivec2(corner) + 1), vec4(shift - STEP)));
+    return min(2.0 * mix(mix(on.w, on.z, t.x), mix(on.x, on.y, t.x), t.y), 1.0);
+}
+
+// A place in the row, how much of the pixel it gives, the depth texels into the hole its colour is
+// spread by, and the way into the background.
+struct Part {
+    float place, weight, spread, away;
+};
+
+// What the eye pixel at x (depth texels) sees: the surface, what is behind it or fills the hole, and
+// the background on the hole's other side. True for a hole.
+bool gather(vec2 from, int dir, out Part parts[3]) {
+    const Part NOTHING = Part(0.0, 0.0, 0.0, 0.0);
+    parts[1] = NOTHING;
+    parts[2] = NOTHING;
+    float x = from.x;
     int width = int(pc.depth_size.x);
+    int row = int(floor(from.y));
     float ahead = float(dir);
-    int i = int(dir > 0 ? floor(x - 0.5) : ceil(x - 0.5));
-    // Three neighbours slide along, so a step costs one fetch.
-    float own = row_shift(i);
-    float next = row_shift(i + dir);
-    float s = widen(row_shift(i - dir), own, next);
+    int first = int(dir > 0 ? floor(x - 0.5) : ceil(x - 0.5));
+    int i = first;
+    Walk w = walk(row, i, dir);
+    float s = widened(w);
     float f = s - ahead * (float(i) + 0.5 - x);
-    float hit = 0.0, fill = 0.0;
-    bool has_hit = false, has_fill = false;
-    int steps = int(ceil(float(pc.max_px) * to_depth)) + 2;
-    for (int n = 0; n < steps; ++n) {
+    float hit = 0.0, back = 0.0;
+    bool has_hit = false, has_back = false, has_fill = false;
+    int fill_texel = 0;
+    float fill_shift = 0.0, fill_past = 0.0;
+    for (int n = 0; n < int(reach); ++n) {
         int j = i + dir;
         bool inside = j >= 0 && j < width;
-        float after = row_shift(j + dir);
-        float sj = inside ? widen(own, next, after) : s;
+        advance(w);
+        float sj = inside ? widened(w) : s;
         float cj = float(j) + 0.5;
         float fj = sj - ahead * (cj - x);
-        if (abs(sj - s) <= STEP) {
-            if (f >= 0.0 && fj < 0.0) {
-                hit = float(i) + 0.5 + ahead * f / (f - fj);
-                has_hit = true;
+        bool step_here = abs(sj - s) > STEP;
+        bool seen = false;
+        float at = 0.0;
+        if (!step_here) {
+            seen = f >= 0.0 && fj < 0.0;
+            at = float(i) + 0.5 + (seen ? ahead * f / (f - fj) : 0.0);
+        } else if (fj >= -0.5 && fj < 0.0) {
+            seen = true;
+            at = cj + ahead * fj;
+        } else if (f >= 0.0 && f <= 0.5) {
+            seen = true;
+            at = float(i) + 0.5 + ahead * f;
+        }
+        if (seen) {
+            // An earlier hit on another surface is behind this one.
+            if (has_hit && abs(at - hit) > STEP) {
+                back = hit;
+                has_back = true;
             }
-        } else {
-            if (f >= 0.0 && f <= 0.5) {
-                hit = float(i) + 0.5 + ahead * f;
-                has_hit = true;
-            }
-            if (fj >= -0.5 && fj < 0.0) {
-                hit = cj + ahead * fj;
-                has_hit = true;
-            }
-            if (f >= 0.0 && fj < 0.0 && !has_fill) {
-                fill = cj + ahead * FILL_PAST;
-                has_fill = true;
+            hit = at;
+            has_hit = true;
+            has_fill = false;
+        }
+        if (step_here && fj < -0.5 && s > sj) {
+            if (!has_fill) {
+                // The end of the surface that was hit, or of the one before the hole.
+                if (!has_hit || (abs(ahead * (hit - x) - s) <= STEP && ahead * (cj - hit) <= 3.0)) {
+                    fill_texel = j;
+                    fill_shift = sj;
+                    fill_past = f;
+                    has_fill = true;
+                }
+            } else if (abs(j - fill_texel) <= SLIVER) {
+                fill_texel = j;
+                fill_shift = sj;
             }
         }
         if (!inside) {
             break;
         }
-        own = next;
-        next = after;
         i = j;
         s = sj;
         f = fj;
     }
-    float at = has_hit ? hit : has_fill ? fill : x + ahead * max(f, 0.0);
-    return vec2(clamp(at, 0.5, float(width) - 0.5), has_hit ? 0.0 : 1.0);
+    float last = float(width) - 0.5;
+    float place = has_hit ? hit : x + ahead * max(f, 0.0);
+    float on = has_hit ? cover(vec2(hit, from.y), ahead * (hit - x)) : 0.0;
+    float rest = 1.0 - on;
+    parts[0] = Part(clamp(place, 0.5, last), on, 0.0, 0.0);
+    if (rest <= 0.0) {
+        return false;
+    }
+    if (has_back) {
+        parts[1] = Part(clamp(back, 0.5, last), rest, 0.0, 0.0);
+        return false;
+    }
+    if (!has_fill) {
+        parts[0].weight = 1.0;
+        return !has_hit;
+    }
+    float beyond = float(fill_texel) + 0.5;
+    float after = max(ahead * (beyond - x) - fill_shift, 0.0);
+    parts[1] = Part(clamp(beyond + ahead, 0.5, last), rest, after, ahead);
+    if (has_hit) {
+        return false;
+    }
+    // Beside a thin object the background is seen on this side of the hole too, nearer than the object.
+    w = walk(row, first, -dir);
+    for (int n = 0; float(n) < fill_past; ++n) {
+        int b = first - dir * n;
+        if (b < 0 || b >= width) {
+            break;
+        }
+        float sb = widened(w);
+        float before = sb - ahead * (float(b) + 0.5 - x);
+        if (abs(sb - fill_shift) <= STEP && before < fill_past) {
+            float share = after / max(after + before, 1e-3);
+            parts[1].weight = 1.0 - share;
+            parts[2] = Part(clamp(float(b) + 0.5, 0.5, last), share, before, -ahead);
+            break;
+        }
+        advance(w);
+    }
+    return true;
 }
 
 vec4 texel(ivec2 at) {
@@ -124,6 +254,33 @@ vec4 resample(vec2 at) {
     return clamp(sum, low, high);
 }
 
+vec4 bilinear(vec2 at) {
+    vec2 corner = floor(at - 0.5);
+    vec2 t = at - 0.5 - corner;
+    ivec2 c = ivec2(corner);
+    return mix(mix(texel(c), texel(c + ivec2(1, 0)), t.x), mix(texel(c + ivec2(0, 1)), texel(c + 1), t.x), t.y);
+}
+
+// The far side's colour, softer the deeper in the hole: seven rows, further into the background with
+// each, and only where the depth is that background's.
+vec4 spread(Part part, float y, vec2 scale) {
+    Walk w = walk(int(floor(y)), int(floor(part.place)), 1);
+    float shift = widened(w);
+    vec4 sum = vec4(0.0);
+    float weights = 0.0;
+    for (int n = -3; n <= 3; ++n) {
+        float off = float(n) / 3.0 * min(part.spread * SPREAD, SPREAD_MOST);
+        vec2 at = vec2(part.place + part.away * 0.5 * abs(off), y + off);
+        vec4 apart = abs(corner_shifts(ivec2(floor(at - 0.5)) + 1) - shift);
+        if (n == 0 || all(lessThanEqual(apart, vec4(STEP)))) {
+            float weight = 1.0 - abs(float(n)) / 4.0;
+            sum += weight * bilinear((at - pc.jitter) * scale);
+            weights += weight;
+        }
+    }
+    return sum / weights;
+}
+
 // Match the mirror's SDR convention (compose/hdr.rs). The sRGB blit
 // re-encodes linear RGB. A sampled sRGB view has already been decoded.
 vec3 linear_colour(vec3 c) {
@@ -141,21 +298,85 @@ vec3 linear_colour(vec3 c) {
     return c;
 }
 
+// Where in the source an output pixel looks, and its weight: not positive behind the camera, or beside it.
+vec3 look(vec2 p) {
+    vec4 at = vec4(p, 1.0, 0.0);
+    vec3 seen = vec3(dot(pc.to_source[0], at), dot(pc.to_source[1], at), dot(pc.to_source[2], at));
+    return seen.z > 1e-4 ? vec3(seen.xy / seen.z, seen.z) : vec3(-1.0, -1.0, 0.0);
+}
+
+// A texel matters to a pixel only if its shift takes it there. The group reads the rows and columns its
+// pixels can reach once, together (two or three gathers a pixel), and keeps the farthest that does: most
+// of a picture moves by a few texels, where the greatest shift allowed is about sixty.
+void find_reach(vec2 scale) {
+    uint most = uint(ceil(float(pc.max_px) * to_depth)) + 2 + SLIVER;
+    vec2 low = vec2(1e30), high = vec2(-1e30);
+    bool whole = pc.transfer != 0u;
+    for (int n = 0; n < 4; ++n) {
+        vec2 corner = vec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy) + 0.5 + 7.0 * vec2(n & 1, n >> 1);
+        vec3 seen = look(corner);
+        whole = whole && seen.z > 0.0;
+        vec2 at = seen.xy / scale + pc.jitter;
+        low = min(low, at);
+        high = max(high, at);
+    }
+    uint found = 0u;
+    vec2 size = vec2(pc.depth_size);
+    if (!whole) {
+        found = most;
+    } else if (all(lessThan(low, size + 1.0)) && all(greaterThan(high, vec2(-1.0)))) {
+        low = max(low, vec2(-1.0));
+        high = min(high, size + 1.0);
+        int dir = pc.sigma > 0.0 ? 1 : -1;
+        // From the first texel a pixel starts at; one more all round for the widening.
+        ivec2 from = ivec2(floor(low)) - 2;
+        ivec2 to = ivec2(floor(high)) + 2;
+        if (dir > 0) {
+            to.x += int(most);
+        } else {
+            from.x -= int(most);
+        }
+        from = max(from, ivec2(-1));
+        to = min(to, ivec2(size));
+        ivec2 blocks = max((to - from) / 2 + 1, ivec2(0));
+        for (int n = int(gl_LocalInvocationIndex); n < blocks.x * blocks.y; n += 64) {
+            ivec2 at = from + 2 * ivec2(n % blocks.x, n / blocks.x);
+            vec4 four = corner_shifts(at + 1);
+            // The least and the most any pixel of the group is away from these two columns.
+            float least = dir > 0 ? float(at.x) - high.x : low.x - float(at.x + 2);
+            float far = dir > 0 ? float(at.x + 2) - low.x : high.x - float(at.x);
+            if (max(max(four.x, four.y), max(four.z, four.w)) + 2.0 >= least) {
+                found = max(found, uint(max(ceil(far), 0.0)));
+            }
+        }
+        found = min(found + 4u + SLIVER, most);
+    }
+    atomicMax(reach, found);
+}
+
 void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        reach = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec2 source = vec2(pc.source_size);
+    vec2 scale = source / vec2(pc.depth_size);
+    to_depth = 1.0 / scale.x;
+    find_reach(scale);
+    memoryBarrierShared();
+    barrier();
     if (any(greaterThanEqual(p, ivec2(pc.out_size)))) {
         return;
     }
-    vec2 source = vec2(pc.source_size);
     vec2 ray = vec2(p) + 0.5;
     // Source pixels an output pixel spans.
     vec2 span = vec2(1.0);
     float sigma = pc.sigma;
     if (pc.transfer != 0u) {
-        vec4 at = vec4(ray, 1.0, 0.0);
-        vec3 seen = vec3(dot(pc.to_source[0], at), dot(pc.to_source[1], at), dot(pc.to_source[2], at));
-        // Behind the camera, or beside it: far outside either way.
-        ray = seen.z > 1e-4 ? seen.xy / seen.z : vec2(-1.0);
+        vec3 seen = look(ray);
+        ray = seen.xy;
         if (any(lessThan(ray, vec2(0.0))) || any(greaterThanEqual(ray, source))) {
             imageStore(dst, p, vec4(0.0, 0.0, 0.0, 1.0));
             return;
@@ -169,20 +390,29 @@ void main() {
         sigma = left ? -1.0 : 1.0;
         ray.x = min(float((left ? p.x : p.x - half_width) * 2) + 0.5, source.x - 0.5);
     }
-    to_depth = float(pc.depth_size.x) / source.x;
-    depth_row = clamp(int(ray.y * float(pc.depth_size.y) / source.y), 0, int(pc.depth_size.y) - 1);
-    vec2 found = gather(ray.x * to_depth, sigma > 0.0 ? 1 : -1);
-    vec4 c;
-    if (found.y > 0.0 && pc.mark != 0u) {
+    vec2 from = ray / scale + pc.jitter;
+    Part parts[3];
+    bool hole = gather(from, sigma > 0.0 ? 1 : -1, parts);
+    vec4 c = vec4(0.0);
+    if (hole && pc.mark != 0u) {
         c = vec4(1.0, 0.0, 1.0, 1.0);
     } else {
-        vec2 at = vec2(found.x / to_depth, ray.y);
-        if (max(span.x, span.y) > 1.0) {
-            // Shrinking: four samples over the pixel, good to a factor of two.
-            vec2 q = 0.25 * max(span, vec2(1.0));
-            c = 0.25 * (resample(at - q) + resample(at + q) + resample(at + vec2(q.x, -q.y)) + resample(at + vec2(-q.x, q.y)));
-        } else {
-            c = resample(at);
+        for (int n = 0; n < 3; ++n) {
+            if (parts[n].weight <= 0.0) {
+                continue;
+            }
+            vec2 at = vec2((parts[n].place - pc.jitter.x) * scale.x, ray.y);
+            vec4 seen;
+            if (parts[n].spread > 0.0) {
+                seen = spread(parts[n], from.y, scale);
+            } else if (max(span.x, span.y) > 1.0) {
+                // Shrinking: four samples over the pixel, good to a factor of two.
+                vec2 q = 0.25 * max(span, vec2(1.0));
+                seen = 0.25 * (resample(at - q) + resample(at + q) + resample(at + vec2(q.x, -q.y)) + resample(at + vec2(-q.x, q.y)));
+            } else {
+                seen = resample(at);
+            }
+            c += parts[n].weight * seen;
         }
     }
     if (pc.transfer != 0u) {

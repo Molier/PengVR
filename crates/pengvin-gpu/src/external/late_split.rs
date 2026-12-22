@@ -42,6 +42,7 @@ struct Push {
     transfer: u32,
     white: f32,
     to_source: [[f32; 4]; 3],
+    jitter: [f32; 2],
 }
 
 /// The title's projection for the upscaling about to be recorded, set by the upscaler's HLE.
@@ -121,6 +122,7 @@ fn plan(
         transfer: 0,
         white: 0.0,
         to_source: [[0.0; 4]; 3],
+        jitter: [0.0; 2],
     };
     Ok((push, w))
 }
@@ -317,7 +319,7 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
             if FIRST[usize::from(eye.sign > 0.0)].set(()).is_ok() {
                 tracing::info!(sigma = eye.sign, ?source, depth = ?push.depth_size, out = ?push.out_size,
                     to_source = ?push.to_source, transfer = push.transfer, ipd_mm = warp.target.ipd_mm, fov_y_deg = eye.values.fov.to_degrees(),
-                    near = eye.values.near, far = eye.values.far, k = push.k, "vr.openxr: first eye warp");
+                    near = eye.values.near, far = eye.values.far, k = push.k, jitter = ?push.jitter, "vr.openxr: first eye warp");
             }
         }
         None => {
@@ -342,7 +344,14 @@ fn eye_push(eye: &xr::Eye, source: [u32; 2], target: &xr::Target) -> Result<Push
     push.out_size = target.size;
     push.to_source = maths::eye_homography(source, w.focal_px, target.tangents, target.size, target.turn)
         .ok_or("invalid XR eye field of view")?;
+    push.jitter = usable_jitter(v.jitter);
     Ok(push)
+}
+
+/// The camera's sub-pixel move, in rendered pixels, which are the depth's texels: a texel's centre samples the scene at
+/// centre - jitter (as in `external::dlss`). Anything beyond a pixel is no jitter.
+fn usable_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    if jitter.iter().all(|j| j.abs() <= 1.0) { jitter } else { [0.0; 2] }
 }
 
 /// The whole picture over the whole target: nothing moves, so what is bound as depth has no effect.
@@ -362,12 +371,14 @@ fn flat_push(source: [u32; 2], out: [u32; 2]) -> Push {
         transfer: 0,
         white: 0.0,
         to_source: [[scale(0), 0.0, 0.0, 0.0], [0.0, scale(1), 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        jitter: [0.0; 2],
     }
 }
 
 struct Pipeline {
     layout: VkPipelineLayout,
     pipeline: VkPipeline,
+    sampler: VkSampler,
 }
 
 fn pipeline() -> Result<&'static Pipeline, &'static str> {
@@ -398,6 +409,7 @@ fn build() -> Result<Pipeline, String> {
         binding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
         binding(1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
         binding(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        binding(3, VK_DESCRIPTOR_TYPE_SAMPLER),
     ];
     let dsl_info = VkDescriptorSetLayoutCreateInfo {
         sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -479,8 +491,22 @@ fn build() -> Result<Pipeline, String> {
         unsafe { (ctx.dev.destroy_pipeline_layout)(ctx.device, layout, std::ptr::null()) };
         return Err("vkCreateComputePipelines failed".into());
     }
+    // Only gathers read through it.
+    let sampler_info = VkSamplerCreateInfo {
+        sType: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        addressModeU: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        addressModeV: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        addressModeW: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        // SAFETY: plain data; zero is nearest filtering, no comparison and no level of detail.
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut sampler = VK_NULL_HANDLE;
+    // SAFETY: as above.
+    if unsafe { (ctx.dev.create_sampler)(ctx.device, &sampler_info, std::ptr::null(), &mut sampler) } != VK_SUCCESS {
+        return Err("vkCreateSampler failed".into());
+    }
     crate::vk::probe::ours("VI-XR late split: an eye warped from the centre view", false, pipeline, true);
-    Ok(Pipeline { layout, pipeline })
+    Ok(Pipeline { layout, pipeline, sampler })
 }
 
 fn dispatch(
@@ -495,8 +521,14 @@ fn dispatch(
     let ctx = vk.ctx;
     let push_set = ctx.dev.cmd_push_descriptor_set_khr.ok_or("vkCmdPushDescriptorSetKHR is missing")?;
     let info = |view| VkDescriptorImageInfo { sampler: VK_NULL_HANDLE, imageView: view, imageLayout: VK_IMAGE_LAYOUT_GENERAL };
-    let images = [info(colour), info(depth), info(eye_view)];
-    let kinds = [VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE];
+    let sampler = VkDescriptorImageInfo { sampler: p.sampler, ..info(VK_NULL_HANDLE) };
+    let images = [info(colour), info(depth), info(eye_view), sampler];
+    let kinds = [
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_SAMPLER,
+    ];
     let write = |n: usize| VkWriteDescriptorSet {
         sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         pNext: std::ptr::null(),
@@ -509,7 +541,7 @@ fn dispatch(
         pBufferInfo: std::ptr::null(),
         pTexelBufferView: std::ptr::null(),
     };
-    let writes = [write(0), write(1), write(2)];
+    let writes = [write(0), write(1), write(2), write(3)];
     sync::memory_barrier(cmd);
     // SAFETY: `cmd` is the title's list, recording outside a render pass (as for the upscaler); the
     // images are held until the list has run; the structs live for the calls.
@@ -584,9 +616,17 @@ mod tests {
     #[test]
     fn push_layout_matches_the_shader() {
         // Vulkan promises 128 bytes of push constants.
-        assert_eq!(size_of::<Push>(), 112);
+        assert_eq!(size_of::<Push>(), 120);
         assert_eq!(std::mem::offset_of!(Push, source_size), 40);
         assert_eq!(std::mem::offset_of!(Push, to_source), 64);
+        assert_eq!(std::mem::offset_of!(Push, jitter), 112);
+    }
+
+    #[test]
+    fn only_a_sub_pixel_jitter_is_taken_out() {
+        assert_eq!(usable_jitter([0.3, -0.5]), [0.3, -0.5]);
+        assert_eq!(usable_jitter([f32::NAN, 0.0]), [0.0; 2]);
+        assert_eq!(usable_jitter([0.0, 40.0]), [0.0; 2]);
     }
 
     #[test]
