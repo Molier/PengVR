@@ -426,6 +426,7 @@ fn main() {
             &located_views,
             &swapchain_refs,
             &extents,
+            &[],
         )
         .unwrap_or_else(|e| fail(e));
         frames_submitted += 1;

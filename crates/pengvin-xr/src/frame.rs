@@ -30,7 +30,7 @@ pub fn end_empty<G: openxr::Graphics>(
 /// `xrEndFrame` with one projection layer covering both eyes, each view's
 /// `sub_image` pointing at its own single-image swapchain (`image_array_index`
 /// always 0, since [`crate::swapchain::create_single_eye`] makes one swapchain
-/// per eye rather than one array-swapchain for both).
+/// per eye rather than one array-swapchain for both). `over` goes on top, in its order.
 pub fn end_projection<G: openxr::Graphics>(
     frame_stream: &mut openxr::FrameStream<G>,
     frame_state: &openxr::FrameState,
@@ -39,6 +39,7 @@ pub fn end_projection<G: openxr::Graphics>(
     views: &[openxr::View],
     swapchains: &[&openxr::Swapchain<G>],
     extents: &[openxr::Extent2Di],
+    over: &[openxr::CompositionLayerQuad<'_, G>],
 ) -> Result<(), XrError> {
     debug_assert_eq!(views.len(), swapchains.len());
     debug_assert_eq!(views.len(), extents.len());
@@ -62,8 +63,10 @@ pub fn end_projection<G: openxr::Graphics>(
         })
         .collect();
     let layer = openxr::CompositionLayerProjection::new().space(space).views(&per_eye);
+    let mut layers: Vec<&openxr::CompositionLayerBase<'_, G>> = vec![&layer];
+    layers.extend(over.iter().map(|quad| -> &openxr::CompositionLayerBase<'_, G> { quad }));
     frame_stream
-        .end(frame_state.predicted_display_time, blend_mode, &[&layer])
+        .end(frame_state.predicted_display_time, blend_mode, &layers)
         .map_err(|r| XrError::from_call("xrEndFrame", r))
 }
 

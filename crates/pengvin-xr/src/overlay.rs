@@ -1,0 +1,285 @@
+//! Small layers of our own over the title's picture: the dot where the title aims, and the dark edge while turning.
+//!
+//! The dot lies on the title's real line of aim, not on the hand's: what it shows is where a shot goes. As a layer in
+//! LOCAL it stays put in the world between the title's frames, and the depth warp does not touch it. All pictures are
+//! cells of one image, filled once when the session starts.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use ash::vk::{self, Handle};
+use openxr as xr;
+use vixr_core::motion::steer;
+use vixr_core::stereo::orient::{qmul, qrot};
+
+use crate::{G, XrError, head, swapchain};
+
+const CELL: u32 = 256;
+/// The dot, then three dark edges, the widest hole first.
+const HOLES: [f32; 3] = [0.62, 0.48, 0.34];
+const CELLS: u32 = 1 + HOLES.len() as u32;
+/// The dot's cell is this wide seen from the eye, radians.
+const DOT_WIDE: f32 = 0.022;
+/// The edge's layer: metres ahead, and wide enough for every headset's view.
+const EDGE_AWAY: f32 = 1.0;
+const EDGE_WIDE: f32 = 5.0;
+/// An aim older than this is a paused title's.
+const STALE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug)]
+struct Dot {
+    /// Yaw and pitch from the recentred origin's heading.
+    look: [f32; 2],
+    eye: [f32; 3],
+    away: f32,
+    at: Instant,
+}
+
+struct Marks {
+    dot: Option<Dot>,
+    edge: f32,
+}
+
+static MARKS: Mutex<Marks> = Mutex::new(Marks { dot: None, edge: 0.0 });
+
+fn marks() -> std::sync::MutexGuard<'static, Marks> {
+    MARKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Shows the dot `away` metres from `eye` along `look` (yaw, pitch; left and up positive), from the recentred origin.
+pub fn aim_dot(look: Option<[f32; 2]>, eye: [f32; 3], away: f32) {
+    marks().dot = look.map(|look| Dot { look, eye, away, at: Instant::now() });
+}
+
+/// How far the edge of the view is darkened, `0..=1`.
+pub fn dark_edge(amount: f32) {
+    marks().edge = amount;
+}
+
+/// A cell's texel: linear light times cover, and cover.
+fn texel(cell: usize, x: f32, y: f32) -> (f32, f32) {
+    let r = x.hypot(y);
+    let inside = |edge: f32, soft: f32| ((edge - r) / soft + 0.5).clamp(0.0, 1.0);
+    if cell == 0 {
+        // A light point in a dark ring: seen on snow and at night.
+        let (light, all) = (inside(0.42, 0.10), inside(0.72, 0.14) * 0.75);
+        return (light, light.max(all));
+    }
+    (0.0, 1.0 - inside(HOLES[cell - 1], 0.16))
+}
+
+fn picture() -> Vec<u8> {
+    let mut out = Vec::with_capacity((CELL * CELL * CELLS * 4) as usize);
+    let at = |i: u32| (i as f32 + 0.5) / CELL as f32 * 2.0 - 1.0;
+    for y in 0..CELL {
+        for x in 0..CELL * CELLS {
+            let (light, cover) = texel((x / CELL) as usize, at(x % CELL), at(y));
+            // sRGB; grey needs no channel order.
+            let grey = (light.powf(1.0 / 2.2) * 255.0).round() as u8;
+            out.extend([grey, grey, grey, (cover * 255.0).round() as u8]);
+        }
+    }
+    out
+}
+
+pub(crate) struct Overlay {
+    chain: xr::Swapchain<G>,
+}
+
+/// The host's Vulkan, for the one upload.
+pub(crate) struct Host {
+    pub gipa: vk::PFN_vkGetInstanceProcAddr,
+    pub instance: usize,
+    pub physical: usize,
+    pub device: usize,
+    pub queue: (u32, u32),
+}
+
+impl Overlay {
+    /// # Safety
+    /// `host`'s handles are live and nothing else uses its queue meanwhile.
+    pub unsafe fn new(session: &xr::Session<G>, host: &Host, format: u32) -> Result<Self, XrError> {
+        let (width, height) = (CELL * CELLS, CELL);
+        let usage = xr::SwapchainUsageFlags::TRANSFER_DST | xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+            | xr::SwapchainUsageFlags::SAMPLED;
+        let mut chain = swapchain::create_single_eye(session, format, width, height, usage)?;
+        let images = chain.enumerate_images().map_err(|r| XrError::from_call("xrEnumerateSwapchainImages", r))?;
+        let index = chain.acquire_image().map_err(|r| XrError::from_call("xrAcquireSwapchainImage", r))?;
+        chain.wait_image(xr::Duration::INFINITE).map_err(|r| XrError::from_call("xrWaitSwapchainImage", r))?;
+        // SAFETY: by contract; the image is ours between the wait and the release.
+        let filled = unsafe { fill(host, vk::Image::from_raw(images[index as usize]), width, height, &picture()) };
+        chain.release_image().map_err(|r| XrError::from_call("xrReleaseSwapchainImage", r))?;
+        filled.map_err(|r| XrError::VulkanSide { call: "overlay upload", vk_result: r.as_raw() })?;
+        Ok(Self { chain })
+    }
+
+    fn quad<'a>(
+        &'a self,
+        cell: usize,
+        space: &'a xr::Space,
+        (orientation, position): ([f32; 4], [f32; 3]),
+        wide: f32,
+    ) -> xr::CompositionLayerQuad<'a, G> {
+        let side = CELL as i32;
+        let [x, y, z, w] = orientation;
+        let image = xr::SwapchainSubImage::new().swapchain(&self.chain).image_array_index(0).image_rect(xr::Rect2Di {
+            offset: xr::Offset2Di { x: cell as i32 * side, y: 0 },
+            extent: xr::Extent2Di { width: side, height: side },
+        });
+        xr::CompositionLayerQuad::new()
+            .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+            .space(space)
+            .eye_visibility(xr::EyeVisibility::BOTH)
+            .sub_image(image)
+            .pose(xr::Posef {
+                orientation: xr::Quaternionf { x, y, z, w },
+                position: xr::Vector3f { x: position[0], y: position[1], z: position[2] },
+            })
+            .size(xr::Extent2Df { width: wide, height: wide })
+    }
+
+    /// The layers to go over the title's picture now.
+    pub fn layers<'a>(&'a self, local: &'a xr::Space, view: &'a xr::Space) -> Vec<xr::CompositionLayerQuad<'a, G>> {
+        let (dot, edge) = {
+            let marks = marks();
+            (marks.dot.filter(|dot| dot.at.elapsed() < STALE), marks.edge)
+        };
+        let mut layers = Vec::new();
+        if edge > 0.05 {
+            let cell = 1 + ((edge.min(1.0) * HOLES.len() as f32) as usize).min(HOLES.len() - 1);
+            layers.push(self.quad(cell, view, ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, -EDGE_AWAY]), EDGE_WIDE));
+        }
+        if let (Some(dot), Some(center)) = (dot, head::center()) {
+            layers.push(self.quad(0, local, dot_pose(&dot, &center), dot.away * DOT_WIDE));
+        }
+        layers
+    }
+}
+
+/// The dot's place in LOCAL, turned to the eye.
+fn dot_pose(dot: &Dot, center: &head::Pose) -> ([f32; 4], [f32; 3]) {
+    let dir = steer::direction(dot.look);
+    let from_origin = std::array::from_fn(|i| dot.eye[i] + dir[i] * dot.away);
+    let placed = qrot(center.orientation, from_origin);
+    let half = |a: f32| (a * 0.5).sin_cos();
+    let ((sy, cy), (sp, cp)) = (half(dot.look[0]), half(dot.look[1]));
+    let faces = qmul([0.0, sy, 0.0, cy], [sp, 0.0, 0.0, cp]);
+    (qmul(center.orientation, faces), std::array::from_fn(|i| placed[i] + center.position[i]))
+}
+
+/// Copies `texels` (four bytes each) into `image` and leaves it as a colour attachment.
+///
+/// # Safety
+/// As [`Overlay::new`]; `image` is `width` by `height`, one level and layer, and free to write.
+unsafe fn fill(host: &Host, image: vk::Image, width: u32, height: u32, texels: &[u8]) -> Result<(), vk::Result> {
+    // SAFETY: the function tables are of the live handles given; every object made here is destroyed after the wait.
+    unsafe {
+        let entry = ash::StaticFn { get_instance_proc_addr: host.gipa };
+        let instance = ash::Instance::load(&entry, vk::Instance::from_raw(host.instance as u64));
+        let device = ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(host.device as u64));
+        let queue = device.get_device_queue(host.queue.0, host.queue.1);
+        let buffer = device.create_buffer(
+            &vk::BufferCreateInfo::default().size(texels.len() as u64).usage(vk::BufferUsageFlags::TRANSFER_SRC),
+            None,
+        )?;
+        let needs = device.get_buffer_memory_requirements(buffer);
+        let kinds = instance.get_physical_device_memory_properties(vk::PhysicalDevice::from_raw(host.physical as u64));
+        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let kind = (0..kinds.memory_type_count).find(|&i| {
+            needs.memory_type_bits >> i & 1 == 1 && kinds.memory_types[i as usize].property_flags.contains(want)
+        });
+        let result = (|| {
+            let memory = device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(needs.size)
+                    .memory_type_index(kind.ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?),
+                None,
+            )?;
+            let pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(host.queue.0),
+                None,
+            );
+            let sent = pool.and_then(|pool| {
+                let sent = (|| {
+                    device.bind_buffer_memory(buffer, memory, 0)?;
+                    let at = device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
+                    std::ptr::copy_nonoverlapping(texels.as_ptr(), at.cast(), texels.len());
+                    device.unmap_memory(memory);
+                    let cmd = device.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1),
+                    )?[0];
+                    device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+                    let whole = vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1);
+                    let turn = |from, to| {
+                        let barrier = vk::ImageMemoryBarrier::default()
+                            .old_layout(from)
+                            .new_layout(to)
+                            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                            .dst_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::MEMORY_READ)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(image)
+                            .subresource_range(whole);
+                        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+                        device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &[barrier]);
+                    };
+                    turn(vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D { width, height, depth: 1 });
+                    let to = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                    device.cmd_copy_buffer_to_image(cmd, buffer, image, to, &[region]);
+                    turn(to, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                    device.end_command_buffer(cmd)?;
+                    let cmds = [cmd];
+                    device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], vk::Fence::null())?;
+                    device.queue_wait_idle(queue)
+                })();
+                device.destroy_command_pool(pool, None);
+                sent
+            });
+            device.destroy_buffer(buffer, None);
+            device.free_memory(memory, None);
+            sent
+        })();
+        if kind.is_none() {
+            device.destroy_buffer(buffer, None);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dot_is_light_in_a_dark_ring_and_the_edges_leave_the_middle_free() {
+        assert_eq!(texel(0, 0.0, 0.0), (1.0, 1.0));
+        assert!(texel(0, 0.55, 0.0).0 == 0.0 && texel(0, 0.55, 0.0).1 > 0.5);
+        assert_eq!(texel(0, 0.95, 0.0), (0.0, 0.0));
+        for cell in 1..CELLS as usize {
+            assert_eq!((texel(cell, 0.0, 0.1).1, texel(cell, 0.9, 0.9)), (0.0, (0.0, 1.0)));
+        }
+        assert_eq!(picture().len(), (CELL * CELLS * CELL * 4) as usize);
+    }
+
+    #[test]
+    fn the_dot_is_on_the_line_of_aim_and_faces_the_eye() {
+        let dot = Dot { look: [0.4, -0.2], eye: [0.0, 0.1, 0.0], away: 12.0, at: Instant::now() };
+        let turned = [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2];
+        let center = head::Pose { orientation: turned, position: [1.0, 1.6, 2.0] };
+        let (q, p) = dot_pose(&dot, &center);
+        // Back from the dot along its own +Z is the eye.
+        let back = qrot(q, [0.0, 0.0, 12.0]);
+        let eye = qrot(turned, dot.eye);
+        for i in 0..3 {
+            assert!((p[i] + back[i] - (eye[i] + center.position[i])).abs() < 1e-3, "{p:?} {back:?}");
+        }
+    }
+}

@@ -12,6 +12,7 @@
 //! - [`host`]: optional Vulkan binding and flat fallback.
 //! - [`head`]: the head pose a title frame is drawn with, up to its submission.
 //! - [`input`]: the controllers: buttons, sticks, both hands' poses, haptics.
+//! - [`overlay`]: the aim dot and the dark edge, as layers of their own.
 //! - [`present`]: host frame lifecycle and eye targets.
 //! - [`error`]: the crate's error type.
 //! - [`instance`]: runtime discovery, extension enumeration, `xrCreateInstance`, system.
@@ -28,6 +29,7 @@ pub mod frame;
 pub mod head;
 pub mod host;
 pub mod input;
+pub mod overlay;
 pub mod present;
 pub mod instance;
 pub mod refresh;

@@ -10,7 +10,7 @@ use openxr as xr;
 use vixr_core::stereo::orient::{angle_deg, dst_to_src};
 
 use crate::head::{self, Pose, Rendered};
-use crate::{G, SessionStateMachine, XrError, frame, input, host::Binding, session, swapchain, views};
+use crate::{G, SessionStateMachine, XrError, frame, host::Binding, input, overlay, session, swapchain, views};
 
 /// The longest side of any image drawn into: the headset's recommended 3036 fits.
 pub const MAX_SIDE: u32 = 3072;
@@ -120,6 +120,15 @@ fn tangents(fov: xr::Fovf) -> [f32; 4] {
     [fov.angle_left, fov.angle_right, fov.angle_up, fov.angle_down].map(f32::tan)
 }
 
+fn swapchain_format(session: &xr::Session<G>) -> Result<u32, XrError> {
+    let formats = swapchain::formats(session)?;
+    [vk::Format::R8G8B8A8_SRGB, vk::Format::B8G8R8A8_SRGB]
+        .map(|f| f.as_raw() as u32)
+        .into_iter()
+        .find(|f| formats.contains(f))
+        .ok_or(XrError::Unsupported("no RGBA/BGRA sRGB swapchain"))
+}
+
 /// What the title's present has for the headset.
 #[derive(Clone, Copy, Debug)]
 pub enum Content {
@@ -180,6 +189,7 @@ pub struct Display {
     last: Option<(Vec<xr::View>, bool)>,
     misses: u32,
     configs: [xr::ViewConfigurationView; 2],
+    over: Option<overlay::Overlay>,
     space: xr::Space,
     local: xr::Space,
     waiter: xr::FrameWaiter,
@@ -233,7 +243,13 @@ impl Binding {
         let space = session::create_reference_space(&session, xr::ReferenceSpaceType::VIEW)?;
         let local = session::create_reference_space(&session, xr::ReferenceSpaceType::LOCAL)?;
         head::start(&session)?;
-        input::start(&session);
+        // Only with the controllers: nothing else asks for a layer over the picture.
+        let over = input::start(&session).then(|| {
+            let host = overlay::Host { gipa: self.gipa, instance, physical, device, queue };
+            // SAFETY: by contract; the host has not begun to use its queue.
+            swapchain_format(&session).and_then(|format| unsafe { overlay::Overlay::new(&session, &host, format) })
+        });
+        let over = over.and_then(|made| made.inspect_err(|error| tracing::warn!(%error, "vr.overlay: none")).ok());
         tracing::info!(?queue, "vr.openxr: session created on host Vulkan device");
         Ok(Display {
             eyes: None,
@@ -241,6 +257,7 @@ impl Binding {
             last: None,
             misses: 0,
             configs,
+            over,
             space,
             local,
             waiter,
@@ -326,15 +343,6 @@ impl Display {
         Ok(views.try_into().ok().filter(|_| valid))
     }
 
-    fn swapchain_format(&self) -> Result<u32, XrError> {
-        let formats = swapchain::formats(&self.session)?;
-        [vk::Format::R8G8B8A8_SRGB, vk::Format::B8G8R8A8_SRGB]
-            .map(|f| f.as_raw() as u32)
-            .into_iter()
-            .find(|f| formats.contains(f))
-            .ok_or(XrError::Unsupported("no RGBA/BGRA sRGB swapchain"))
-    }
-
     fn acquire(
         &mut self,
         state: &xr::FrameState,
@@ -343,7 +351,7 @@ impl Display {
         drawn: Option<(Rendered, bool)>,
     ) -> Result<(Work, Layer), XrError> {
         if self.eyes.is_none() {
-            let format = self.swapchain_format()?;
+            let format = swapchain_format(&self.session)?;
             let [left, right] = self.configs.map(|c| {
                 size(c.recommended_image_rect_width, c.recommended_image_rect_height)
             });
@@ -395,7 +403,7 @@ impl Display {
 
     fn acquire_quad(&mut self, source: [u32; 2]) -> Result<(Work, Layer), XrError> {
         if self.quad.is_none() {
-            let format = self.swapchain_format()?;
+            let format = swapchain_format(&self.session)?;
             self.quad = Some(Eye::new(&self.session, format, size(source[0], source[1]))?);
         }
         let quad = self.quad.as_mut().unwrap();
@@ -513,6 +521,7 @@ impl Display {
             &views,
             &[&left.chain, &right.chain],
             &[left.extent, right.extent],
+            &self.over.as_ref().map_or_else(Vec::new, |over| over.layers(&self.local, &self.space)),
         )?;
         self.last = Some((views, local));
         Ok(())

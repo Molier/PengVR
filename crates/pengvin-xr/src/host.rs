@@ -13,7 +13,7 @@ pub type ProcAddr =
 pub struct Binding {
     pub(crate) instance: openxr::Instance,
     pub(crate) system: openxr::SystemId,
-    gipa: vk::PFN_vkGetInstanceProcAddr,
+    pub(crate) gipa: vk::PFN_vkGetInstanceProcAddr,
 }
 
 pub fn fallback(error: impl std::fmt::Display) {

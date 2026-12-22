@@ -227,15 +227,16 @@ pub fn want() {
     WANTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// Without controllers the picture goes on: a failure is told and that is all.
-pub(crate) fn start(session: &xr::Session<G>) {
+/// Whether controllers are asked for. Without them the picture goes on: a failure is told and that is all.
+pub(crate) fn start(session: &xr::Session<G>) -> bool {
     if !WANTED.load(std::sync::atomic::Ordering::Acquire) {
-        return;
+        return false;
     }
     match Input::new(session) {
         Ok(input) => *lock() = Some(input),
         Err(error) => tracing::warn!(%error, "vr.input: no controllers"),
     }
+    true
 }
 
 /// The actions hold the session: this runs before the host destroys its Vulkan device.
