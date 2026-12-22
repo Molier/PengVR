@@ -1,7 +1,8 @@
 # Picture quality of the headset path
 
-Status: compiled and unit tested only. Nothing here has run against the title or a headset. "Measured"
-means an earlier run; everything else is arithmetic or a reading of the code.
+Status: sections 1 to 6 were written before the first run with these settings; its eye images are measured in
+section 7. The rim fix described there has run on a desktop GPU with a synthetic scene, not yet with the title or a
+headset. "Measured" means an earlier run; everything else is arithmetic or a reading of the code.
 
 ## 1. Settings to use
 
@@ -83,16 +84,15 @@ line between the eyes, so the depth shift stays along the rows. Without the pitc
 - **Search** (`vixr-core/src/stereo/gather.rs`, mirrored in `late_split.comp`). Walk from the pixel and
   watch how far past it each texel lands. A smooth change of sign is a surface, and the last one is the
   nearest. A step down without one is a hole.
-- **Holes** get the first clean far-side texel beyond the step. No sample of the hidden surface exists in
-  one centre view, so this is an invention: a short horizontal smear, as wide as the difference of the
-  shifts (27 pixels for a hand at one metre before the sky). The near side is never right there. Real
-  samples need a history or a second draw (XR-PRESENT, second opinion).
-- **Depth sampling.** Nearest, and the greatest of three along the row at steps over one texel. Averaging
-  depth over an edge would invent surfaces between the two. Rows are not widened: the shift is along them.
+- **Holes** are filled from the far side beyond the step. No sample of the hidden surface exists in
+  one centre view, so this is an invention, as wide as the difference of the shifts (27 pixels for a hand at one
+  metre before the sky). The near side is never right there. Section 7 has how, and what real samples would take.
+- **Depth sampling.** Nearest, and the greatest of three by three at steps over one texel. Averaging
+  depth over an edge would invent surfaces between the two. The first version widened along the row only, which was
+  wrong (section 7).
 - **Filter.** Bilinear removes the finest detail at half-pixel shifts. Catmull-Rom keeps more, limited to
   the four texels around so that it cannot ring. When shrinking, four samples over the pixel.
-- **Cost.** One depth fetch a step: 59 steps a pixel at most against 97 before, on 18.4 instead of
-  8.4 MP, so 1.3 times the steps, plus 16 colour fetches a pixel. Time it on the machine.
+- **Cost.** See section 7. Time it on the machine.
 - **Sign and scale** are right: the left eye's near texels move right by `ipd/2 * focal / z`. Nearer than
   0.29 m (96 pixels) the depth stops growing; raise `late_split_max_px` if a held weapon looks flat.
 - **Swapped planes** are ordered in `projection_from`, which the eye path uses too. The `near=10000` in the
@@ -104,8 +104,7 @@ linear, sixteen-bit scratch, encoded once by the blit into the sRGB image (forma
 has no HDR, while the title graded for a bright display. So **HDR off** for the headset: the title's own
 SDR grading fits it.
 
-**Left as they are.** Depth is sampled with the frame's jitter, up to half a texel, which the widening
-covers at edges. Glass, smoke and reflections take the depth behind them. Dithered hair may sparkle.
+**Left as they are.** Glass, smoke and reflections take the depth behind them. Dithered hair may sparkle.
 
 ## 5. Foveation
 
@@ -131,7 +130,7 @@ G-buffer ms with `shading_rate=fovea_test` on `vixr/vrs`; the headset's hidden-a
 
 ## 6. What the wearer should see
 
-- The picture reaches the bottom. Edges of near things are clean, with a short smear on one side.
+- The picture reaches the bottom. Edges of near things are clean, with a short soft smear on one side.
 - Sharper by the upscaler's 11.6 to 15.2 ppd, on 7.7 to 8.9 rendered. Better, not a different class.
 - Against flat play at 4K (FSR4 quality, 49.6 degrees): 27 rendered and 41 upscaled ppd of the scene. The
   headset has about a third of that detail on the same object. Small signs and far faces stay soft.
@@ -142,3 +141,108 @@ with `vfov_deg` about 111.5, `camera_pitch_deg` about -5.2 and `held_up_down` [1
 Risks: 111 degrees draws more objects, and their CPU cost is unmeasured. The crosshair sits 5 degrees
 lower with the pitch. If the world tilts when turning, the pitch is not being taken out: use
 `camera_fov=eyes`. `late_split_holes=mark` shows holes in magenta.
+
+## 7. The comb beside near objects
+
+### What the eye images show (3036x3036, 1054 pixels to a tangent of 1)
+
+A strip beside a near object, in the eye that sees past it there and in the other one. "Run" is the longest stretch of
+equal pixels in a row; "streaks" is from `tools/late-split-rims.py`.
+
+| Strip | Hole expected | Run, median | Rows with a run | Streaks | Streaks, other eye |
+|---|---|---|---|---|---|
+| Left of a person at 2.0 m, sand behind | 11 px | 11 px | 100 % | 29 % | 3 % |
+| Right of them, sand and things behind | 10 px | 9 px | 94 % | 22 % | 13 % |
+| Left of a hat at 1.9 m, stacked beds at 3.9 m and plants behind | 9 to 17 px | 15 px | 92 % | 50 % | 1 % |
+| Right of a shirt at 1.9 m, sand behind | 10 px | 11 px | 86 % | 26 % | 10 % |
+
+The holes have the right width: half the eye distance times 1054, times the difference of the inverse distances. They are
+on the left in the left eye and on the right in the right eye. So the search is right. The fill and the outline are not:
+
+| What is seen | Which pixels | Cause (as of `8e21116`) |
+|---|---|---|
+| Level streaks, each row its own colour | Hole | `late_split.comp:82` takes one texel, `cj + FILL_PAST`, for the whole hole of a row, and nothing ties the rows together |
+| Dots and thin lines a disparity away from the outline, most at flat outlines (a brim, a shoulder), and streaks of the near colour | Seen background, and holes filled from it | `late_split.comp:43` widens the near side along the row only. Just above a flat outline the row's own depth is far throughout while the colour is mixed with the near object |
+| Teeth of about 2 pixels on the outline, on both sides, with a fringe of the wrong background | Widened near side | A depth texel is 2.05 eye pixels, `depth_row` is the nearest row (`late_split.comp:173`), the widened texel is drawn in full, and the depth is off by the frame's jitter |
+
+Not the cause: the search cap (these shifts are 17 pixels of 96) and the filter (a hole's place was clear of its taps).
+The start and end of the runs move by more than a pixel from one row to the next in 20 to 35 % of the rows.
+
+### The fix (`gather.rs` and `late_split.comp`, still one pass)
+
+- The near side is widened over three rows by three columns.
+- The outline is drawn soft: what covers a pixel is interpolated between four texels, and what is behind shows through.
+  The widened rim is so used to reject mixed colour, not drawn.
+- A hole's colour is spread over rows, up to 0.75 rows each way for each texel into the hole and ten at most, further
+  into the background with each row, and only where the depth is that background's. A far side less than three texels
+  wide before another step down is passed over.
+- Beside a thin object (a pole, a branch) the background on both sides is blended by distance.
+- The depth's jitter is taken out. It has the sign the upscaler uses: a texel's centre samples at centre - jitter.
+
+Tried and dropped: mirroring the background into the hole, and copying the stretch beside it. Both have texture but the
+wrong one, repeated shapes and a seam; mean error in the hole 23 to 29 and 21 to 23 of 255 against 18 to 21.
+
+In a scene with known eye images (a body with a noisy outline, a brim, a pole, leaves, over a real background):
+
+| | Before | After |
+|---|---|---|
+| Streak pixels beyond what the true picture has | 3.1 % of the picture | 0.6 to 0.7 % |
+| Row to row step in holes (true picture 5.8 to 6.0) | 6.5 to 7.2 | 3.3 to 3.5 |
+| Mean error within 3 pixels of an outline | 5.7 to 8.3 | 4.6 to 5.2 |
+| Mean error in holes | 16.4 to 19.0 | 18.8 to 20.3 |
+
+The last line is the price: a soft smear is not nearer to the truth than a sharp one, it only has no lines in it.
+
+Two unit tests hold the fix; with the row-only widening and the one-texel fill put back, both fail:
+`a_flat_or_noisy_outline_leaves_nothing_of_the_near_object_on_the_far_side` (12 pixels keep the near colour) and
+`rows_of_a_hole_differ_less_than_the_background_beside_it` (0.45 beside 0.45).
+
+The shader itself was run on llvmpipe and on an RTX 4070 SUPER: no pixel is more than 1 of 255 from the reference.
+
+### Cost
+
+| Fetches a pixel | Before | After |
+|---|---|---|
+| Depth, search | up to 62 fetches, always all | 2 to 3 gathers for the group, then one gather a texel of the walk |
+| Colour | 16 | 16 |
+| On an outline | - | 1 gather, 16 colour more |
+| In a hole | - | about 10 gathers and 28 colour instead of the 16 (twice that beside a thin object), one gather a texel for the other side |
+
+The group of 8x8 pixels first finds how far any of them has to walk: 7 texels more than the greatest shift that reaches
+them, not 62. Measured on the RTX 4070 SUPER for one eye of 3036x3036, a dense scene: 2.6 to 2.9 ms before, 1.9 after;
+2.5 with everything three times nearer, 3.1 with five times. Another GPU will differ; the order should not.
+
+### What remains
+
+- **True background in holes.** It was visible a moment ago only if the object or the camera moved. The upscaler gets
+  motion vectors and depth (`external::upscale`, `input_addresses`), but the present's path keeps a copy of the depth
+  alone (`dlssg/xr_depth.rs`). It would take the last frame's picture, depth and motion vectors (about 38, 13 and 13 MiB,
+  and two such sets in flight), then in a hole only: the far side's motion vector, one gather to check the depth there and 16
+  colour fetches. The pixels cost little; the copies are 10 MP a frame. Not built: a wrong scale or a stale frame shows
+  as ghosts beside everything near, which only a run can tell.
+- The outline still follows depth texels; a pixel or so of the wrong background can show on it.
+- Hair and leaves thinner than a depth texel come and go with the jitter.
+
+### Two checks on the rest of the pipeline
+
+**Sharpness.** Straight edges on a tower over 200 m away rise from 10 to 90 % in 1.9 to 2.4 eye pixels. An edge as sharp as
+one upscaled pixel would take 1.4 after the warp's filter, one as sharp as a rendered pixel 1.8. So distant
+detail is 1.3 to 1.7 times softer than 0.83 upscaled pixels an eye pixel explain, and is about as sharp as what is
+rendered. The warp's own part is in the 1.4. More comes from rendering more (`upscaler_quality=quality`) or from
+the upscaler's sharpening, not from the warp.
+
+**Disparity.** Right in sign, scale and zero:
+
+| | Disparity, left against right | Distance |
+|---|---|---|
+| Person, shirt | 33.4 to 33.7 px | 2.0 m |
+| Same person's height with the hat, from that distance and the angle | | 1.6 m |
+| Sand, 0.45 to 1.4 below the horizon (tangent) | 42.6 to 44.6 px for each 1 of tangent | eyes 1.5 m above it |
+| Tower | 0.2 to 0.3 px (0.3 expected at 230 m) | over 200 m |
+| Clouds | 0.0 px | |
+
+### What the next capture should show
+
+`tools/late-split-rims.py` on the eye with the hole: from 29 and 50 % to about 10 % or less, near the other eye's figure;
+no dots above a hat's brim. If outlines get worse than in the earlier images, on one side only and by about a pixel, the
+jitter has the other sign: the log's `first eye warp` line has it.
