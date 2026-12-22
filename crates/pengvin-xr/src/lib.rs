@@ -10,6 +10,7 @@
 //!
 //! Module map:
 //! - [`host`]: optional Vulkan binding and flat fallback.
+//! - [`gaze`]: where the wearer looks.
 //! - [`head`]: the head pose a title frame is drawn with, up to its submission.
 //! - [`input`]: the controllers: buttons, sticks, both hands' poses, haptics.
 //! - [`overlay`]: the aim dot and the dark edge, as layers of their own.
@@ -27,6 +28,7 @@
 
 pub mod error;
 pub mod frame;
+pub mod gaze;
 pub mod head;
 pub mod host;
 pub mod input;

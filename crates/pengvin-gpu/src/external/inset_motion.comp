@@ -1,0 +1,21 @@
+#version 450
+// The crop's motion vectors: the title's, in rendered pixels, with the box's own move added, so that the inset's
+// upscaler finds its history though the box moved. The rule is cyberpunk-vr-port's (f5a2684, MIT, Copyright (c) 2026
+// dariulone), rust/crates/cvr-gpu/src/foveated_gpu.rs (`MotionOut = motion * pixelScale + cropShift`).
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D motion;
+layout(binding = 2, rg16f) writeonly uniform image2D dst;
+layout(push_constant) uniform Push {
+    uvec2 size;
+    ivec2 origin;
+    vec2 scale;
+    vec2 shift;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(p, ivec2(pc.size)))) {
+        imageStore(dst, p, vec4(texelFetch(motion, pc.origin + p, 0).xy * pc.scale + pc.shift, 0.0, 0.0));
+    }
+}

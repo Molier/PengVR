@@ -222,6 +222,10 @@ macro_rules! shaders {
             compile("late_split", "src/external/late_split.comp", &[], &[]);
             println!("cargo:rerun-if-changed=src/external/plate.comp");
             compile("plate", "src/external/plate.comp", &[], &[]);
+            println!("cargo:rerun-if-changed=src/external/inset_motion.comp");
+            compile("inset_motion", "src/external/inset_motion.comp", &[], &[]);
+            println!("cargo:rerun-if-changed=src/external/inset_post.comp");
+            compile("inset_post", "src/external/inset_post.comp", &[], &[]);
             println!("cargo:rerun-if-changed=src/d3d12x/radiance.comp");
             compile("radiance", "src/d3d12x/radiance.comp", &[], &[]);
             println!("cargo:rerun-if-changed=src/d3d12x/mesh_grid.comp");

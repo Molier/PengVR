@@ -5,6 +5,7 @@ use super::{FRAMES_IN_FLIGHT, Plane, VkContext};
 use crate::vk::compose::Space;
 use crate::vk::dlssg::{self, OwnImage, barrier, image_barrier, xr_depth};
 pub use crate::vk::dlssg::Prepare;
+use crate::vk::dlssg::xr_inset::Inset;
 use crate::vk::ffi::*;
 use pengvin_loader::stereo::{LateSplit, Pacing};
 use pengvin_probe::MutexGuard;
@@ -35,6 +36,26 @@ pub struct Eye {
     pub aside_m: f32,
     /// What is known behind near things: [`Plate::output`] of this frame.
     pub plate: Option<VkImageView>,
+    pub finer: Option<Finer>,
+}
+
+/// A box of the picture there is more of, finished as the title finished the rest.
+#[derive(Clone, Copy)]
+pub struct Finer {
+    pub view: VkImageView,
+    pub size: [u32; 2],
+    /// Its corner in the picture, and its pixels to one of the picture's.
+    pub at: [f32; 2],
+    pub scale: [f32; 2],
+}
+
+/// The finishing of a frame's inset.
+pub struct Finish<'a> {
+    pub cmd: VkCommandBuffer,
+    pub scene: Plane<'a>,
+    pub inset: &'a Inset,
+    /// As large as the inset, four half floats.
+    pub output: VkImageView,
 }
 
 /// A frame's depth and the camera it was drawn with (right, forward and up, and the place, in the title's world).
@@ -57,15 +78,18 @@ pub struct Plate<'a> {
 
 type Record = fn(Warp<'_>) -> Result<(), &'static str>;
 type RecordPlate = fn(Plate<'_>) -> Result<(), &'static str>;
+type RecordFinish = fn(Finish<'_>) -> Result<(), &'static str>;
 static RECORD: OnceLock<Record> = OnceLock::new();
 static RECORD_PLATE: OnceLock<RecordPlate> = OnceLock::new();
+static RECORD_FINISH: OnceLock<RecordFinish> = OnceLock::new();
 /// Where the submissions with the eyes' pictures end, for a session with a pace of its own; as long as the context, for ever.
 static DONE: OnceLock<(VkSemaphore, AtomicU64)> = OnceLock::new();
 
 /// Installed by the GPU crate, which owns the late-split shader.
-pub fn install(record: Record, plate: RecordPlate) {
+pub fn install(record: Record, plate: RecordPlate, finish: RecordFinish) {
     let _ = RECORD.set(record);
     let _ = RECORD_PLATE.set(plate);
+    let _ = RECORD_FINISH.set(finish);
 }
 
 /// The plates of this frame and the last, in turn, and what the last was made from.
@@ -114,6 +138,8 @@ pub(super) struct Resources {
     scratch: Option<OwnImage>,
     held: [Vec<Arc<OwnImage>>; FRAMES_IN_FLIGHT],
     plates: Plates,
+    /// The finished inset: one is enough, the frames follow each other on one queue.
+    finished: Option<Arc<OwnImage>>,
 }
 
 pub(super) struct Frame {
@@ -233,8 +259,18 @@ impl Resources {
                 };
                 let known = plate.as_ref().map(|[made, _]| made.view);
                 self.held[slot].extend(plate.into_iter().flatten());
+                let finer = taken.inset.as_ref().and_then(|inset| {
+                    self.finish(ctx, cmd, slot, scene, source, inset)
+                        .inspect_err(|error| {
+                            static ONCE: OnceLock<()> = OnceLock::new();
+                            if ONCE.set(()).is_ok() {
+                                tracing::warn!(%error, "vr.inset: not shown");
+                            }
+                        })
+                        .ok()
+                });
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
-                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known });
+                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer });
                 self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
                     record(Warp { cmd, scene, eye, output, target })
                 })
@@ -255,6 +291,24 @@ impl Resources {
             }
         }
         Some(frame)
+    }
+
+    /// The frame's inset as the title would have finished it; none where the finished picture has another size.
+    fn finish(&mut self, ctx: &'static VkContext, cmd: VkCommandBuffer, slot: usize, scene: Plane<'_>, picture: [u32; 2], inset: &Inset) -> Result<Finer, String> {
+        if picture != inset.picture {
+            return Err(format!("the finished picture is {picture:?}, the upscaled one {:?}", inset.picture));
+        }
+        let record = RECORD_FINISH.get().ok_or("no pass for it")?;
+        let size = inset.image.size();
+        if !self.finished.as_ref().is_some_and(|image| image.size() == size) {
+            // Frames on their way hold the old one.
+            self.finished = Some(Arc::new(OwnImage::new(ctx, size, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "XR finished inset")?));
+        }
+        let output = Arc::clone(self.finished.as_ref().unwrap());
+        barrier(ctx, cmd, output.to_general().as_slice());
+        self.held[slot].extend([Arc::clone(&inset.image), Arc::clone(&inset.before), Arc::clone(&output)]);
+        record(Finish { cmd, scene, inset, output: output.view })?;
+        Ok(Finer { view: output.view, size, at: inset.at, scale: inset.scale })
     }
 
     fn draw(

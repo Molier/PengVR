@@ -25,7 +25,7 @@ use crate::d3d12x::{sync, textures};
 use crate::vk::swapchain::xr;
 use crate::vk::ffi::*;
 
-const GROUP: u32 = 8;
+pub(super) const GROUP: u32 = 8;
 const WIGGLE_PERIOD: u64 = 8;
 const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/late_split.raw.spv"));
 const PLATE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plate.raw.spv"));
@@ -34,27 +34,39 @@ const MARK: u32 = 1;
 const DEPTH: u32 = 4;
 const KNOWN: u32 = 2;
 const MIRROR: u32 = 8;
+const SBS: u32 = 16;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
+
+/// Two numbers the shader reads as one: sizes and places of images fit sixteen bits.
+type Pair = [u16; 2];
+
+fn pair(both: [u32; 2]) -> Pair {
+    both.map(|n| n.min(u32::from(u16::MAX)) as u16)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Push {
-    out_size: [u32; 2],
-    depth_size: [u32; 2],
+    out_size: Pair,
+    depth_size: Pair,
+    source_size: Pair,
+    origin: Pair,
+    first: Pair,
+    mark: u32,
+    max_px: u32,
+    transfer: u32,
     k: f32,
     a: f32,
-    max_px: u32,
     sigma: f32,
-    sbs: u32,
-    mark: u32,
-    source_size: [u32; 2],
-    origin: [i32; 2],
-    transfer: u32,
     white: f32,
     to_source: [[f32; 4]; 3],
     jitter: [f32; 2],
-    first: [u32; 2],
+    box_at: [f32; 2],
+    box_scale: [f32; 2],
+    /// Nothing: there is no finer box.
+    box_size: Pair,
+    box_edge: f32,
 }
 
 /// `plate.comp`'s.
@@ -140,25 +152,29 @@ fn plan(
     let max_px = if max_px == 0 { 96 } else { max_px };
     let w = maths::warp(p, out[1], ipd, max_px).map_err(maths::NoWarp::as_str)?;
     let push = Push {
-        out_size: out,
-        depth_size: depth,
+        out_size: pair(out),
+        depth_size: pair(depth),
         k: w.k,
         a: w.a,
         max_px: w.max_px,
         sigma,
-        sbs: u32::from(mode == LateSplit::Sbs),
         mark: (match holes {
             LateSplitHoles::Mark | LateSplitHoles::MarkUnknown => MARK,
             LateSplitHoles::Depth => DEPTH,
             LateSplitHoles::Fill | LateSplitHoles::Remember => 0,
-        }) | if fill == LateSplitFill::Mirror { MIRROR } else { 0 },
-        source_size: out,
+        }) | if fill == LateSplitFill::Mirror { MIRROR } else { 0 }
+            | if mode == LateSplit::Sbs { SBS } else { 0 },
+        source_size: pair(out),
         origin: [0; 2],
         transfer: 0,
         white: 0.0,
         to_source: [[0.0; 4]; 3],
         jitter: [0.0; 2],
         first: [0; 2],
+        box_at: [0.0; 2],
+        box_scale: [1.0; 2],
+        box_size: [0; 2],
+        box_edge: 0.0,
     };
     Ok((push, w))
 }
@@ -247,7 +263,7 @@ fn tally(warped: Result<(Push, maths::Warp, Projection, u32), &'static str>) {
 
 /// Lets the present draw the headset's pictures with this pass.
 pub fn install_headset() {
-    xr::install(record_headset, record_plate);
+    xr::install(record_headset, record_plate, super::inset::finish);
 }
 
 /// Called by `external::upscale` after the output is written. Records nothing when off.
@@ -303,7 +319,7 @@ fn try_record(
         .ok_or("no image of our own for the eye")?;
     let depth_view = depth.depth_view.unwrap_or(depth.default_view);
     let eye_view = eye.typed_storage_view().map_err(|_| "no storage view of the eye")?;
-    dispatch(args.cmd, colour.default_view, depth_view, eye_view, None, &push, &[])?;
+    dispatch(args.cmd, colour.default_view, depth_view, eye_view, [None; 2], &push, &[])?;
     if out.format == VK_E5B9G9R9_UFLOAT {
         let packed = own_image(out.width, out.height, DXGI_R32_UINT, "the packed RGB9E5 output")
             .ok_or("no image for packing RGB9E5")?;
@@ -341,7 +357,7 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         Some(eye) => eye_push(eye, source, &warp.target)?,
         None => flat_push(source, warp.target.size),
     };
-    push.origin = [x, y];
+    push.origin = pair([x as u32, y as u32]);
     push.transfer = match warp.scene.space {
         crate::vk::compose::Space::Pq => 2,
         crate::vk::compose::Space::Srgb if image.format_info.is_srgb => 3,
@@ -354,7 +370,8 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         push.mark |= KNOWN;
     }
     let bands = warp.eye.as_ref().map_or_else(Vec::new, |eye| shown(eye, &warp.target));
-    dispatch(warp.cmd, image.default_view, depth, warp.output, plate, &push, &bands)?;
+    let finer = warp.eye.and_then(|eye| eye.finer).map(|finer| finer.view);
+    dispatch(warp.cmd, image.default_view, depth, warp.output, [plate, finer], &push, &bands)?;
     static FIRST: [OnceLock<()>; 3] = [const { OnceLock::new() }; 3];
     match warp.eye {
         Some(eye) => {
@@ -384,7 +401,7 @@ fn record_plate(plate: xr::Plate<'_>) -> Result<(), &'static str> {
     if ONCE.set(()).is_ok() {
         tracing::info!(?push, "vr.openxr: the first background plate");
     }
-    run(plate.cmd, plates()?, [image.default_view, plate.depth, plate.output, before], &push, &[[0, 0, push.size[0].div_ceil(GROUP), push.size[1].div_ceil(GROUP)]], |_, _| ())
+    run(plate.cmd, plates()?, [image.default_view, plate.depth, plate.output, before, before], &push, &[[0, 0, push.size[0].div_ceil(GROUP), push.size[1].div_ceil(GROUP)]], |_, _| ())
 }
 
 fn plate_push(now: &xr::Seen, before: Option<&xr::Seen>, source: [u32; 2]) -> Result<PlatePush, &'static str> {
@@ -450,10 +467,18 @@ fn eye_push(eye: &xr::Eye, source: [u32; 2], target: &xr::Target) -> Result<Push
     let (sigma, ipd_mm, max_px) = from_beside(eye.sign, ipd_mm, eye.aside_m, cfg.late_split_max_px);
     let (mut push, w) = plan(LateSplit::Eye2, cfg.late_split_holes, cfg.late_split_fill, ipd_mm, max_px, &p, source, v.render, 0)?;
     push.sigma = sigma;
-    push.out_size = target.size;
+    push.out_size = pair(target.size);
     push.to_source = maths::eye_homography(source, w.focal_px, target.tangents, target.size, target.turn)
         .ok_or("invalid XR eye field of view")?;
     push.jitter = usable_jitter(v.jitter);
+    if let Some(finer) = &eye.finer {
+        push.box_at = finer.at;
+        push.box_scale = finer.scale;
+        push.box_size = pair(finer.size);
+        // The soft edge, told in degrees at the middle of the view; never more than a third of the box.
+        let least = finer.size[0].min(finer.size[1]) as f32 / finer.scale[0];
+        push.box_edge = (cfg.inset_blend_deg.max(0.0).to_radians().tan() * w.focal_px).clamp(1.0, least / 3.0);
+    }
     Ok(push)
 }
 
@@ -482,25 +507,28 @@ fn usable_jitter(jitter: [f32; 2]) -> [f32; 2] {
 fn flat_push(source: [u32; 2], out: [u32; 2]) -> Push {
     let scale = |i: usize| source[i] as f32 / out[i].max(1) as f32;
     Push {
-        out_size: out,
-        depth_size: source,
+        out_size: pair(out),
+        depth_size: pair(source),
         k: 0.0,
         a: 0.0,
         max_px: 0,
         sigma: 1.0,
-        sbs: 0,
         mark: 0,
-        source_size: source,
+        source_size: pair(source),
         origin: [0; 2],
         transfer: 0,
         white: 0.0,
         to_source: [[scale(0), 0.0, 0.0, 0.0], [0.0, scale(1), 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
         jitter: [0.0; 2],
         first: [0; 2],
+        box_at: [0.0; 2],
+        box_scale: [1.0; 2],
+        box_size: [0; 2],
+        box_edge: 0.0,
     }
 }
 
-struct Pipeline {
+pub(super) struct Pipeline {
     layout: VkPipelineLayout,
     pipeline: VkPipeline,
     sampler: VkSampler,
@@ -516,7 +544,7 @@ fn plates() -> Result<&'static Pipeline, &'static str> {
     made(MADE.get_or_init(|| build(PLATE_SPV, "VI-XR late split: the background behind near things")))
 }
 
-fn made(pipeline: &'static Result<Pipeline, String>) -> Result<&'static Pipeline, &'static str> {
+pub(super) fn made(pipeline: &'static Result<Pipeline, String>) -> Result<&'static Pipeline, &'static str> {
     pipeline.as_ref().map_err(|e| {
         static SAID: OnceLock<()> = OnceLock::new();
         if SAID.set(()).is_ok() {
@@ -526,7 +554,7 @@ fn made(pipeline: &'static Result<Pipeline, String>) -> Result<&'static Pipeline
     })
 }
 
-fn build(spv: &[u8], what: &'static str) -> Result<Pipeline, String> {
+pub(super) fn build(spv: &[u8], what: &'static str) -> Result<Pipeline, String> {
     let vk = backend::get().ok_or("no Vulkan backend")?;
     let ctx = vk.ctx;
     if !ctx.extensions.push_descriptor || ctx.dev.cmd_push_descriptor_set_khr.is_none() {
@@ -545,6 +573,7 @@ fn build(spv: &[u8], what: &'static str) -> Result<Pipeline, String> {
         binding(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         binding(3, VK_DESCRIPTOR_TYPE_SAMPLER),
         binding(4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+        binding(5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
     ];
     let dsl_info = VkDescriptorSetLayoutCreateInfo {
         sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -649,22 +678,22 @@ fn dispatch(
     colour: VkImageView,
     depth: VkImageView,
     eye_view: VkImageView,
-    plate: Option<VkImageView>,
+    [plate, finer]: [Option<VkImageView>; 2],
     push: &Push,
     bands: &[[u32; 4]],
 ) -> Result<(), &'static str> {
-    let whole = [[0, 0, push.out_size[0].div_ceil(GROUP), push.out_size[1].div_ceil(GROUP)]];
-    // Without a plate nothing reads what is bound for it.
-    let views = [colour, depth, eye_view, plate.unwrap_or(colour)];
-    run(cmd, pipeline()?, views, push, if bands.is_empty() { &whole } else { bands }, |push, first| push.first = first)
+    let whole = [[0, 0, u32::from(push.out_size[0]).div_ceil(GROUP), u32::from(push.out_size[1]).div_ceil(GROUP)]];
+    // Without a plate or a finer box nothing reads what is bound for it.
+    let views = [colour, depth, eye_view, plate.unwrap_or(colour), finer.unwrap_or(colour)];
+    run(cmd, pipeline()?, views, push, if bands.is_empty() { &whole } else { bands }, |push, first| push.first = pair(first))
 }
 
-/// Runs a pass over `bands` of groups (x, y, wide, high) with these images: colour, depth, what it writes, and what
+/// Runs a pass over `bands` of groups (x, y, wide, high) with these images: colour, depth, what it writes, and two that
 /// only it knows. `at` puts a band's first group into the constants.
-fn run<P: Copy>(
+pub(super) fn run<P: Copy>(
     cmd: VkCommandBuffer,
     p: &Pipeline,
-    [colour, depth, output, last]: [VkImageView; 4],
+    [colour, depth, output, more, last]: [VkImageView; 5],
     push: &P,
     bands: &[[u32; 4]],
     at: impl Fn(&mut P, [u32; 2]),
@@ -675,15 +704,16 @@ fn run<P: Copy>(
     let push_set = ctx.dev.cmd_push_descriptor_set_khr.ok_or("vkCmdPushDescriptorSetKHR is missing")?;
     let info = |view| VkDescriptorImageInfo { sampler: VK_NULL_HANDLE, imageView: view, imageLayout: VK_IMAGE_LAYOUT_GENERAL };
     let sampler = VkDescriptorImageInfo { sampler: p.sampler, ..info(VK_NULL_HANDLE) };
-    let images = [info(colour), info(depth), info(output), sampler, info(last)];
+    let images = [info(colour), info(depth), info(output), sampler, info(more), info(last)];
     let kinds = [
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         VK_DESCRIPTOR_TYPE_SAMPLER,
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     ];
-    let writes: [VkWriteDescriptorSet; 5] = std::array::from_fn(|n| VkWriteDescriptorSet {
+    let writes: [VkWriteDescriptorSet; 6] = std::array::from_fn(|n| VkWriteDescriptorSet {
         sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         pNext: std::ptr::null(),
         dstSet: VK_NULL_HANDLE,
@@ -777,10 +807,10 @@ mod tests {
     fn modes_choose_eye_and_layout() {
         let go = |mode, frame| plan(mode, LateSplitHoles::Mark, LateSplitFill::Smear, 63.0, 96, &p(), [3840, 2160], [1920, 1080], frame).unwrap().0;
         let e = go(LateSplit::Eye2, 0);
-        assert_eq!((e.sigma, e.sbs, e.mark), (1.0, 0, 1));
+        assert_eq!((e.sigma, e.mark), (1.0, MARK));
         let mirrored = plan(LateSplit::Eye2, LateSplitHoles::Fill, LateSplitFill::Mirror, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0);
         assert_eq!(mirrored.unwrap().0.mark, MIRROR);
-        assert_eq!(go(LateSplit::Sbs, 0).sbs, 1);
+        assert_eq!(go(LateSplit::Sbs, 0).mark, MARK | SBS);
         assert_eq!(go(LateSplit::Wiggle, 0).sigma, 1.0);
         assert_eq!(go(LateSplit::Wiggle, WIGGLE_PERIOD).sigma, -1.0);
     }
@@ -815,10 +845,11 @@ mod tests {
     fn push_layout_matches_the_shader() {
         // Vulkan promises 128 bytes of push constants.
         assert_eq!(size_of::<Push>(), 128);
-        assert_eq!(std::mem::offset_of!(Push, first), 120);
-        assert_eq!(std::mem::offset_of!(Push, source_size), 40);
-        assert_eq!(std::mem::offset_of!(Push, to_source), 64);
-        assert_eq!(std::mem::offset_of!(Push, jitter), 112);
+        assert_eq!(std::mem::offset_of!(Push, first), 16);
+        assert_eq!(std::mem::offset_of!(Push, k), 32);
+        assert_eq!(std::mem::offset_of!(Push, to_source), 48);
+        assert_eq!(std::mem::offset_of!(Push, jitter), 96);
+        assert_eq!(std::mem::offset_of!(Push, box_size), 120);
     }
 
     #[test]

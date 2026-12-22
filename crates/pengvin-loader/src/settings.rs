@@ -35,6 +35,13 @@ pub struct Settings {
     pub late_split_fill: crate::stereo::LateSplitFill,
     /// How far to either side of the head the title's camera goes in turn, millimetres; 0 keeps it in the middle.
     pub look_beside_mm: f32,
+    /// A box of the picture upscaled a second time, finer, where the wearer looks; its width and pixels a degree at the
+    /// view's middle, its soft edge in degrees, and whether it goes with the eyes.
+    pub inset: bool,
+    pub inset_deg: f32,
+    pub inset_density: f32,
+    pub inset_blend_deg: f32,
+    pub inset_gaze: bool,
     /// Eye distance, millimetres; 0 means the default.
     pub late_split_ipd_mm: f32,
     /// Search clamp, output pixels; 0 means the default.

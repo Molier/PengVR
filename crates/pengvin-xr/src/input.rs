@@ -724,20 +724,28 @@ impl Input {
 
     /// Notes where the eyes look at the time of the next frame.
     fn look(&mut self) {
-        let (Some((action, space, view)), Some(time)) = (&self.gaze, head::target_ns()) else { return };
+        if self.gaze.is_some() {
+            let direction = self.looking();
+            crate::gaze::put(direction, Instant::now());
+        }
+    }
+
+    fn looking(&mut self) -> Option<[f32; 3]> {
+        let ((action, space, view), time) = self.gaze.as_ref().zip(head::target_ns())?;
         let looks = &mut self.stats.looks;
         looks.asked += 1;
         // Without it a runtime may give a pose that is only the head's.
         if !action.is_active(&self.session, xr::Path::NULL).unwrap_or(false) {
-            return;
+            return None;
         }
         looks.active += 1;
-        let Ok(at) = space.locate(view, xr::Time::from_nanos(time)) else { return };
-        if at.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
-            && let Some(tangent) = gaze_tangent(Pose::from(at.pose).orientation)
-        {
-            looks.add(tangent);
+        let at = space.locate(view, xr::Time::from_nanos(time)).ok()?;
+        if !at.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID) {
+            return None;
         }
+        let [right, up] = gaze_tangent(Pose::from(at.pose).orientation)?;
+        looks.add([right, up]);
+        vixr_core::fovea::gaze::normalize3([right, up, -1.0])
     }
 
     fn profile(&mut self) {

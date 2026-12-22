@@ -177,6 +177,7 @@ const H_SEC_MANGOHUD: u32 = 0x5056_0115;
 const H_SEC_VR_BODY: u32 = 0x5056_0118;
 const H_SEC_VR_HANDS: u32 = 0x5056_0119;
 const H_SEC_VR_COMFORT: u32 = 0x5056_011a;
+const H_SEC_VR_PICTURE: u32 = 0x5056_011b;
 const H_OPT_VR_CALIBRATE: u32 = 0x5056_0620;
 const H_DESC_VR_CALIBRATE: u32 = 0x5056_0621;
 const H_OPT_VR_RECENTRE: u32 = 0x5056_0622;
@@ -354,6 +355,7 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_SEC_VR_BODY, b"YOUR BODY\0"),
     (H_SEC_VR_HANDS, b"HANDS\0"),
     (H_SEC_VR_COMFORT, b"COMFORT\0"),
+    (H_SEC_VR_PICTURE, b"PICTURE\0"),
     (H_OPT_VR_CALIBRATE, b"Calibrate\0"),
     (H_DESC_VR_CALIBRATE, b"Select, then stand straight with both arms stretched out to the sides. After four ticks a long buzz means it is done: the floor and your reach then match the character's.\0"),
     (H_OPT_VR_RECENTRE, b"Recentre\0"),
@@ -3970,6 +3972,10 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 push_item_to_section(base, body, new_action_item(H_OPT_VR_RECENTRE, H_DESC_VR_RECENTRE, ACT_VR_RECENTRE, None));
                 for key in ["vr.world_scale", "vr.height_m", "vr.reach", "vr.kneel"] {
                     push_listed(base, body, key);
+                }
+                let picture = get_sec(items, &SectionKey { hash: H_SEC_VR_PICTURE, sort_order: 105 });
+                for key in ["vr.inset", "vr.inset_deg", "vr.inset_density", "vr.inset_blend_deg", "vr.inset_gaze"] {
+                    push_listed(base, picture, key);
                 }
                 let hands = get_sec(items, &SectionKey { hash: H_SEC_VR_HANDS, sort_order: 100 });
                 for key in ["vr.trigger_ready", "vr.aim_pitch_deg", "vr.aim_dot", "vr.two_handed", "vr.arms_calm", "vr.sight", "vr.reload_hand", "vr.holsters", "vr.punch", "vr.vehicle_aim", "vr.steer_deg"] {

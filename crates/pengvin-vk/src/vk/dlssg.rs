@@ -21,6 +21,7 @@ mod cut;
 pub mod replay;
 pub mod xefg;
 pub(crate) mod xr_depth;
+pub mod xr_inset;
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -863,6 +864,10 @@ impl OwnImage {
             kind: NGX_RESOURCE_VK_TYPE_IMAGEVIEW,
             read_write,
         }
+    }
+
+    pub fn size(&self) -> [u32; 2] {
+        self.size
     }
 
     fn fits(&self, size: [u32; 2], format: VkFormat) -> bool {
