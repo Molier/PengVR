@@ -302,6 +302,8 @@ impl UmCaps {
 
 pub struct VkContext {
     pub(super) xr: Option<Mutex<pengvin_xr::present::Display>>,
+    /// The queue the headset's session is bound to.
+    pub(super) xr_queue: VkQueueHandle,
     pub lib: VulkanLibrary,
     pub instance: VkInstance,
     pub physical_device: VkPhysicalDevice,
@@ -1648,6 +1650,12 @@ impl VkContext {
         super::framegen::device_made(framegen_present.is_some());
         let sparse_queue = queue_plan.arena.map(|(family, index)| get_or_fetch_queue(family, index));
         let urgent_lane = urgent_lane_of(&lane_keys, queue_plan.graphics.0, queue_plan.compute.0);
+        // A runtime that shares the graphics queue has its work stand behind the title's, and its clock with it.
+        let xr_apart = pengvin_loader::settings::settings().pacing == pengvin_loader::stereo::Pacing::Refresh;
+        let xr_queue = match urgent_lane.filter(|_| xr_apart) {
+            Some(lane) => lanes[lane].clone(),
+            None => graphics_queue.clone(),
+        };
 
         let cache_info = VkPipelineCacheCreateInfo {
             sType: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
@@ -1806,11 +1814,12 @@ impl VkContext {
         );
 
         let xr = xr.and_then(|binding| unsafe {
-            binding.bind(instance, physical_device, device, queue_plan.graphics)
+            binding.bind(instance, physical_device, device, (xr_queue.family(), xr_queue.index()))
                 .inspect_err(|error| pengvin_xr::host::fallback(error)).ok().map(Mutex::new)
         });
         Ok(Self {
             xr,
+            xr_queue,
             lib,
             instance,
             physical_device,

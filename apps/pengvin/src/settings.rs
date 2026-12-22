@@ -1174,6 +1174,9 @@ pengvin_core::section! {
         #[title = "Eye picture size"]
         #[help = "The eyes' pictures' width and height against what the headset asks for, 0.5 to 1. Less costs less, and shows less once it is coarser than the output."]
         pub eye_scale: f32 = 1.0,
+        #[title = "Headset pacing"]
+        #[help = "refresh runs the headset's frames on a thread of their own at its refresh rate, showing the newest pair, so that the title never waits for the headset. title makes every present of the title a frame of the headset."]
+        pub pacing: pengvin_loader::stereo::Pacing = pengvin_loader::stereo::Pacing::Title,
         #[title = "Trace the headset's frames"]
         #[help = "Logs once a second where every frame's time went: the runtime's calls, our own work, the rest."]
         pub frame_trace: bool = false,
@@ -2064,6 +2067,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         flat_quad: s.vr.flat_quad,
         lens_mask: s.vr.lens_mask,
         eye_scale: s.vr.eye_scale,
+        pacing: s.vr.pacing,
         vr_trace: s.vr.frame_trace,
     };
     (loader, fly)

@@ -26,6 +26,7 @@ pub mod error;
 pub mod frame;
 pub mod head;
 pub mod host;
+pub mod pacer;
 pub mod present;
 pub mod instance;
 pub mod refresh;

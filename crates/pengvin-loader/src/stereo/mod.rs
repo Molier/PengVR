@@ -136,6 +136,22 @@ pengvin_core::choices!(HeadPose {
     HeadPose::Full => "Rotation and position",
 });
 
+/// `[vr] pacing`: who runs the headset's frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pacing {
+    /// Each present of the title is a frame of the headset, and waits for it.
+    #[default]
+    Title,
+    /// A thread of its own at the headset's rate, showing the newest pair.
+    Refresh,
+}
+
+pengvin_core::choices!(Pacing {
+    Pacing::Title => "The title's frames",
+    Pacing::Refresh => "The headset's refresh",
+});
+
 /// `[vr] camera_base`: what of the title's camera the head is added to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
