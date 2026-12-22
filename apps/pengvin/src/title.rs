@@ -641,7 +641,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     let ultrawide = if crate::pengvin_menu::enabled() {
         crate::pengvin_menu::apply_boot_ultrawide(base, fsr4.is_some(), ultrawide_pool_min)
     } else if execute && hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3)
-        && let Some((w, h)) = output.filter(|&size| pengvin_loader::resolution::native_tall(size))
+        && let Some((w, h)) = output.filter(|&size| pengvin_loader::resolution::native_tall(size) || pengvin_loader::resolution::headset_shape(size))
     {
         let native = fsr4.is_none_or(|preset| preset == pengvin_loader::resolution::Fsr4Preset::NativeAA);
         pengvin_loader::ultrawide::apply_boot_patches(base, w, h, None, 1.0, native, fsr4.is_some(), ultrawide_pool_min)

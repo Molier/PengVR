@@ -99,12 +99,16 @@ pub enum CameraFov {
     Eyes,
     /// All of both eyes. With the head on the camera it is also pitched to the middle of their height.
     Whole,
+    /// As `Whole`, but only what the lenses show of it: the corners of the eyes' pictures stay black. Lets a picture only
+    /// about 1.25 times as wide as high hold everything.
+    Lens,
 }
 
 pengvin_core::choices!(CameraFov {
     CameraFov::Title => "Title default",
     CameraFov::Eyes => "Both eyes' width",
     CameraFov::Whole => "All of both eyes",
+    CameraFov::Lens => "All the lenses show",
 });
 
 /// `[vr] head_pose`: what of the head goes on the title's camera.

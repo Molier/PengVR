@@ -1154,10 +1154,10 @@ pengvin_core::section! {
         #[help = "Largest per-eye shift searched, in output pixels (at most 256)."]
         pub late_split_max_px: u32 = 96,
         #[title = "Camera field of view"]
-        #[help = "With openxr on, eyes makes the title draw as wide as both eyes see, and the output's shape decides the height; whole draws all they see, best with head_pose on and a 3:2 output. With title the picture is a small window."]
+        #[help = "With openxr on, eyes makes the title draw as wide as both eyes see, and the output's shape decides the height; whole draws all they see, best with head_pose on and a 3:2 output; lens leaves out the corners the lenses hide, for an output 1.25 times as wide as high. With title the picture is a small window."]
         pub camera_fov: pengvin_loader::stereo::CameraFov = pengvin_loader::stereo::CameraFov::Title,
         #[title = "Camera margin (degrees)"]
-        #[help = "Drawn beyond what the eyes see on each side, for the head turning while a frame is made. Used with camera_fov eyes and whole."]
+        #[help = "Drawn beyond what the eyes see on each side, for the head turning while a frame is made. Used with camera_fov eyes, whole and lens."]
         pub camera_margin_deg: f32 = 3.0,
         #[title = "Head on the camera"]
         #[help = "With openxr on and late_split sbs, turns (rotation) or turns and moves (full) the title's camera with the head. Aiming stays with the title's own camera."]

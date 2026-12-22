@@ -820,7 +820,7 @@ fn boot_pools(
     const POOL_LIMIT: u64 = 0xfff0_0000;
     if let Some(px) = pool_px {
         let mut raw_size = (x_size * px / (3840 * 2160) + 0xfffff) & !0xfffff;
-        if raw_size >= POOL_LIMIT && resolution::native_tall((rx, ry))
+        if raw_size >= POOL_LIMIT && (resolution::native_tall((rx, ry)) || resolution::headset_shape((rx, ry)))
             && let Some((mb, _)) = crate::pool_sizes::sized(u64::from(rx) * u64::from(ry))
         {
             raw_size = mb << 20;
@@ -1137,7 +1137,7 @@ fn patch_for_size(
         }
     }
 
-    if live.is_none() && resolution::native_tall((rx, ry)) && let Some(scale) = resolution::asked_render_scale() {
+    if live.is_none() && (resolution::native_tall((rx, ry)) || resolution::headset_shape((rx, ry))) && let Some(scale) = resolution::asked_render_scale() {
         let site = &resolution::OWN_SCALE;
         patches.push((site.at, site.bytes.to_vec(), resolution::own_scale_code(scale)));
     }

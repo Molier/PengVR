@@ -110,6 +110,24 @@ pub struct Target {
     pub ipd_mm: f32,
 }
 
+/// The lenses' outlines (XR_KHR_visibility_mask), empty without.
+fn outlines(session: &xr::Session<G>) -> [Vec<[f32; 2]>; 2] {
+    if session.instance().exts().khr_visibility_mask.is_none() {
+        return Default::default();
+    }
+    let found = [0, 1].map(|eye| {
+        session
+            .get_visibility_mask_khr(views::VIEW_TYPE, eye, xr::VisibilityMaskTypeKHR::LINE_LOOP)
+            .map(|mask| mask.indices.iter().filter_map(|&i| mask.vertices.get(i as usize)).map(|v| [v.x, v.y]).collect::<Vec<_>>())
+            .unwrap_or_default()
+    });
+    for (eye, outline) in found.iter().enumerate() {
+        let edge = |i: usize| outline.iter().fold([f32::MAX, f32::MIN], |[lo, hi], p| [lo.min(p[i]), hi.max(p[i])]);
+        tracing::info!(eye, points = outline.len(), across = ?edge(0), up = ?edge(1), "vr.openxr: what the lens shows, tangents");
+    }
+    found
+}
+
 fn ipd_mm(views: &[xr::View; 2]) -> f32 {
     let [left, right] = views.map(|v| Pose::from(v.pose).position);
     let apart: [f32; 3] = std::array::from_fn(|i| right[i] - left[i]);
@@ -248,6 +266,7 @@ impl Binding {
         let space = session::create_reference_space(&session, xr::ReferenceSpaceType::VIEW)?;
         let local = session::create_reference_space(&session, xr::ReferenceSpaceType::LOCAL)?;
         head::start(&session)?;
+        head::set_outlines(outlines(&session));
         tracing::info!(?queue, "vr.openxr: session created on host Vulkan device");
         Ok(Display {
             eyes: None,
