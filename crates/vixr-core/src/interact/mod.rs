@@ -24,6 +24,8 @@
 //! * [`handedness`]: left-handed mode mirroring (dominant/off-hand role
 //!   remapping and sagittal-plane pose mirroring) and single-controller
 //!   role switching.
+//! * [`bindings`]: which control of the controllers sends which of the title's
+//!   pad, per mode of play.
 //!
 //! All lengths are metres, times are seconds, angles are radians unless a
 //! function's name says otherwise.
@@ -31,6 +33,7 @@
 pub mod abi;
 pub mod ads;
 pub mod arbiter;
+pub mod bindings;
 pub mod bridge;
 pub mod door;
 pub mod handedness;

@@ -267,9 +267,79 @@ pub fn blend_heavy_light(heavy: f32, light: f32, cross_bleed: f32) -> (f32, f32)
     (mixed_heavy, mixed_light)
 }
 
+/// How strong and how high a haptic waveform is, read block by block: what a motor driven by strength and pitch can
+/// give of a track made for a voice coil.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wave {
+    level: f32,
+    /// Of the last sample not near zero.
+    positive: bool,
+    crossings: f32,
+    seconds: f32,
+}
+
+impl Wave {
+    /// Below this a sample is silence, not a side of zero.
+    const FLOOR: f32 = 0.01;
+    /// The strength falls to a third in this long after the wave stops; it rises at once.
+    const FALL_S: f32 = 0.025;
+    /// The pitch is that of about this much of the wave.
+    const PITCH_S: f32 = 0.08;
+
+    /// Strength (0 to 1) and pitch (Hz, 0 while silent) after `samples`, `rate` a second.
+    pub fn read(&mut self, samples: impl Iterator<Item = f32>, rate: f32) -> (f32, f32) {
+        let (mut peak, mut n, mut crossings) = (0.0f32, 0u32, 0u32);
+        for sample in samples {
+            n += 1;
+            let size = sanitize_amplitude(sample.abs());
+            peak = peak.max(size);
+            if size > Self::FLOOR && (sample > 0.0) != self.positive {
+                self.positive = !self.positive;
+                crossings += 1;
+            }
+        }
+        let seconds = n as f32 / rate.max(1.0);
+        let keep = (-seconds / Self::PITCH_S).exp();
+        self.crossings = self.crossings * keep + crossings as f32;
+        self.seconds = self.seconds * keep + seconds;
+        self.level = peak.max(self.level * (-seconds / Self::FALL_S).exp());
+        if self.level < Self::FLOOR || self.seconds <= 0.0 {
+            return (0.0, 0.0);
+        }
+        (self.level, self.crossings / (2.0 * self.seconds))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wave_is_read_as_its_strength_and_pitch() {
+        for hz in [60.0f32, 170.0, 300.0] {
+            let mut wave = Wave::default();
+            let mut read = (0.0, 0.0);
+            for block in 0..25 {
+                let at = |i: i32| {
+                    (std::f32::consts::TAU * hz * (block * 384 + i) as f32 / 48_000.0).sin() * 0.6
+                };
+                read = wave.read((0..384).map(at), 48_000.0);
+            }
+            assert!(
+                (read.0 - 0.6).abs() < 0.05 && (read.1 / hz - 1.0).abs() < 0.12,
+                "{hz}: {read:?}"
+            );
+            // Silence ends it within a tenth of a second.
+            for _ in 0..13 {
+                read = wave.read((0..384).map(|_| 0.0), 48_000.0);
+            }
+            assert_eq!(read, (0.0, 0.0));
+        }
+        assert_eq!(
+            Wave::default().read([f32::NAN, 0.001].into_iter(), 48_000.0),
+            (0.0, 0.0)
+        );
+    }
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-6

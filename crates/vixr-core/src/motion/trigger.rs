@@ -199,6 +199,17 @@ pub mod trigger {
             reset_pos: 0.15,
         };
 
+        /// The break of an adaptive trigger's weapon effect, whose wall is from `start` to `end`, ninths of the travel.
+        pub fn of_wall(start: u8, end: u8) -> Self {
+            let break_pos = (f32::from(end) / 9.0).clamp(0.35, 0.85);
+            let reset_pos = (f32::from(start) / 9.0).clamp(0.15, break_pos - 0.15);
+            Self {
+                break_pos,
+                reset_pos,
+                ..Self::SEMI_PISTOL
+            }
+        }
+
         #[inline]
         pub fn remap(&self, raw: f32) -> f32 {
             let span = (self.remap_hi - self.remap_lo).max(0.01);
