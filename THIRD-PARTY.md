@@ -683,3 +683,20 @@ From egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, comm
 The camera's axes (right, forward, up rows, Z up) were checked against Villain-FPS
 (<https://github.com/Villain-GH/Villain-FPS>, GPL-3.0, `src/drivecam/game.rs`) and through it fp-drivecam
 (MIT, Copyright (c) 2026 reqlay), and against LeonidaFPV (GPL-3.0, `fpvhost/fpvhost.c`). No code is taken from them.
+
+## VI-XR motion controls (`crates/vixr-play`, `crates/pengvin-xr/src/{input,overlay,interface}.rs`)
+
+Nothing is copied; methods and facts are from:
+
+- egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
+  `crates/larp-gpu/src/vr/mod.rs` and `crates/larp-hle/src/mouselook.rs`: the title's look led by the hand
+  while the picture stays with the head, and walking relative to the head.
+- jokinclown1's `vrprobe.c`: keeping the hand's share of the title's turn out of the picture's heading, and holding
+  the body's heading apart from the look (`crates/vixr-core/src/motion/steer.rs`). Method only.
+- bvrmods' larp-vr (GPL-3.0), `crates/larp-gpu/src/vr/pad.rs`: the Steam Frame controllers' interaction profile, how
+  its extension is asked for, and the layout as a gamepad (`crates/pengvin-xr/src/input.rs`,
+  `crates/vixr-core/src/interact/vr_pad.rs`).
+- Valve's OpenXR utilities (`SteamFrameControllerProfile.cs`, BSD-3-Clause): the profile's component names, read to
+  check the ones above.
+
+The hook on the title's look is PengVIn's own (`crates/rico/src/turn.rs`).
