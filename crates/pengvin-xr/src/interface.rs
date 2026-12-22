@@ -2,6 +2,7 @@
 //! see-through panel two metres ahead that glides after the head ([`Follow`]). The host copies the picture's bytes as
 //! they are; the swapchain names them sRGB.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use ash::vk;
@@ -11,6 +12,7 @@ use vixr_core::motion::steer;
 use vixr_core::stereo::orient::qrot;
 
 use crate::head::Pose;
+use crate::pacer::QueueLock;
 use crate::present::{Eye, Target};
 use crate::{G, XrError, swapchain};
 
@@ -29,16 +31,33 @@ pub struct Picture {
     pub aspect: f32,
 }
 
+/// The swapchains the interface goes into: one for each set of the eyes', made when that set is first used.
 pub(crate) struct Interface {
-    chain: Option<(Eye, u32)>,
+    chains: Vec<Eye>,
+    /// Their size and format.
+    made: Option<([u32; 2], u32)>,
     /// Of other sizes; frames in flight may still write them.
     old: Vec<Eye>,
-    /// While the last frame had an interface: its size in metres and its centre from the panel's, right and up.
-    shown: Option<([f32; 2], [f32; 2])>,
+    /// While the last frame had an interface.
+    panel: Option<Panel>,
+    refused: bool,
+}
+
+/// One picture of the interface.
+#[derive(Clone)]
+pub(crate) struct Panel {
+    pub chain: Arc<xr::Swapchain<G>>,
+    extent: [u32; 2],
+    /// Its size in metres and its centre from the panel's, right and up.
+    size: [f32; 2],
+    at: [f32; 2],
+}
+
+/// Where the panel hangs; stepped by whoever ends the headset's frames.
+pub(crate) struct Place {
     follow: Follow,
     stepped: Option<Instant>,
     pose: xr::Posef,
-    refused: bool,
 }
 
 /// The format whose bytes are `format`'s, read as sRGB.
@@ -65,46 +84,64 @@ fn on_panel(picture: &Picture) -> ([f32; 2], [f32; 2]) {
 
 impl Interface {
     pub fn new() -> Self {
-        Self {
-            chain: None,
-            old: Vec::new(),
-            shown: None,
-            follow: Follow::default(),
-            stepped: None,
-            pose: xr::Posef::IDENTITY,
-            refused: false,
-        }
+        Self { chains: Vec::new(), made: None, old: Vec::new(), panel: None, refused: false }
     }
 
-    /// An image to copy `picture` into; `None` when its bytes are not ones the headset takes.
-    pub fn acquire(&mut self, session: &xr::Session<G>, picture: &Picture) -> Result<Option<Target>, XrError> {
-        self.shown = None;
+    /// An image of `set` to copy `picture` into; `None` when its bytes are not ones the headset takes. `queue` as in
+    /// [`Eye::acquire`].
+    pub fn acquire(
+        &mut self,
+        session: &xr::Session<G>,
+        picture: &Picture,
+        set: usize,
+        queue: Option<&QueueLock>,
+    ) -> Result<Option<Target>, XrError> {
+        self.panel = None;
         let format = as_srgb(picture.format).filter(|_| picture.size.iter().all(|&n| n > 0));
         let Some(format) = format.filter(|_| !self.refused) else {
             return Ok(None);
         };
-        if self.chain.as_ref().is_none_or(|(eye, made)| eye.size() != picture.size || *made != format) {
+        if self.made != Some((picture.size, format)) {
             if !swapchain::formats(session)?.contains(&format) {
                 tracing::warn!(?picture, "vr.interface: the headset takes no such picture; none is shown");
                 self.refused = true;
                 return Ok(None);
             }
-            let made = Eye::new(session, format, picture.size)?;
-            self.old.extend(self.chain.replace((made, format)).map(|(eye, _)| eye));
+            self.old.append(&mut self.chains);
+            self.made = Some((picture.size, format));
         }
-        let Some((eye, _)) = &mut self.chain else { return Ok(None) };
-        let target = eye.acquire([0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0)?;
-        self.shown = Some(on_panel(picture));
+        while self.chains.len() <= set {
+            self.chains.push(Eye::new(session, format, picture.size)?);
+        }
+        let eye = &mut self.chains[set];
+        let target = eye.acquire([0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0, queue)?;
+        let (size, at) = on_panel(picture);
+        self.panel = Some(Panel { chain: Arc::clone(&eye.chain), extent: eye.size(), size, at });
         Ok(Some(target))
     }
 
     /// Nothing to show from this frame on.
     pub fn hide(&mut self) {
-        self.shown = None;
+        self.panel = None;
+    }
+
+    pub fn panel(&self) -> Option<Panel> {
+        self.panel.clone()
     }
 
     pub fn release(&mut self) -> Result<(), XrError> {
-        self.chain.as_mut().map_or(Ok(()), |(eye, _)| eye.release())
+        self.chains.iter_mut().try_for_each(Eye::release)
+    }
+
+    /// Whoever shows the image releases it.
+    pub fn give(&mut self) {
+        self.chains.iter_mut().for_each(Eye::give);
+    }
+}
+
+impl Place {
+    pub fn new() -> Self {
+        Self { follow: Follow::default(), stepped: None, pose: xr::Posef::IDENTITY }
     }
 
     /// Where the panel is for a head at `head`, in the head's space.
@@ -133,39 +170,45 @@ impl Interface {
     pub fn pose(&self) -> xr::Posef {
         self.pose
     }
+}
 
-    /// The panel's size in metres, while the whole of it is shown.
-    pub fn size(&self) -> Option<[f32; 2]> {
-        self.shown
-            .filter(|(_, at)| *at == [0.0; 2])
-            .map(|(size, _)| size)
+impl Panel {
+    /// Its size in metres, when it is the whole screen's.
+    pub fn whole(&self) -> Option<[f32; 2]> {
+        (self.at == [0.0; 2]).then_some(self.size)
     }
 
-    /// The panel; while the title's aim is elsewhere (`aim`: its place, turned to the eye, and metres away), with the
-    /// middle cut out and hung there, as large as it looked on the panel: the title draws its crosshair in it.
+    /// The panel at `hangs`; while the title's aim is elsewhere (`aim`: its place, turned to the eye, and metres away),
+    /// with the middle cut out and hung there, as large as it looked on the panel: the title draws its crosshair in it.
     pub fn layers<'a>(
         &'a self,
+        hangs: xr::Posef,
         space: &'a xr::Space,
         aim: Option<(([f32; 4], [f32; 3]), f32)>,
     ) -> Vec<xr::CompositionLayerQuad<'a, G>> {
-        let (Some((size, at)), Some((eye, _))) = (self.shown, &self.chain) else { return Vec::new() };
+        let Self { size, at, extent: [wide, high], .. } = *self;
+        let part = |[x, y, width, height]: [i32; 4]| {
+            xr::SwapchainSubImage::new()
+                .swapchain(&self.chain)
+                .image_array_index(0)
+                .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x, y }, extent: xr::Extent2Di { width, height } })
+        };
         let quad = |[x, y, w, h]: [u32; 4], pose: xr::Posef, [width, height]: [f32; 2]| {
             // Its colours are already multiplied by its alpha.
             xr::CompositionLayerQuad::new()
                 .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
                 .space(space)
                 .eye_visibility(xr::EyeVisibility::BOTH)
-                .sub_image(eye.part([x, y, w, h]))
+                .sub_image(part([x, y, w, h].map(|n| n as i32)))
                 .pose(pose)
                 .size(xr::Extent2Df { width, height })
         };
-        let [wide, high] = eye.size();
         let metre = [size[0] / wide as f32, size[1] / high as f32];
         let on_panel = |rect: [u32; 4]| {
             let [x, y, w, h] = rect.map(|n| n as f32);
             let right = at[0] + (x + w * 0.5) * metre[0] - size[0] * 0.5;
             let up = at[1] + size[1] * 0.5 - (y + h * 0.5) * metre[1];
-            quad(rect, beside(self.pose, right, up), [w * metre[0], h * metre[1]])
+            quad(rect, beside(hangs, right, up), [w * metre[0], h * metre[1]])
         };
         // Only the whole screen's picture has the crosshair in its middle.
         let Some(((orientation, position), away)) = aim.filter(|_| at == [0.0; 2] && wide > high) else {
@@ -242,11 +285,11 @@ mod tests {
 
     #[test]
     fn the_panel_hangs_level_before_a_tilted_head() {
-        let mut interface = Interface::new();
+        let mut place = Place::new();
         let half = std::f32::consts::FRAC_PI_4;
         // Looking left.
-        interface.follow(Pose { orientation: [0.0, half.sin(), 0.0, half.cos()], position: [1.0, 1.6, 0.0] });
-        let at = interface.pose().position;
+        place.follow(Pose { orientation: [0.0, half.sin(), 0.0, half.cos()], position: [1.0, 1.6, 0.0] });
+        let at = place.pose().position;
         assert!((at.x + 1.0).abs() < 1e-5 && (at.y - 1.6).abs() < 1e-6 && at.z.abs() < 1e-5, "{at:?}");
     }
 }

@@ -47,8 +47,12 @@
 # late_split_holes = "mark"      # "fill" (background beside a hole) or "mark" (magenta, for counting holes); default: "fill"
 # late_split_ipd_mm = 63         # eye distance in millimetres, 0 for the headset's own with openxr; default: 63
 # late_split_max_px = 96         # largest per-eye shift searched, output pixels (max 256); default: 96
-# camera_fov = "eyes"            # with openxr: "title" (its own), "eyes" (as wide as both eyes see) or "whole" (all both eyes see; use a 3:2 output and head_pose); default: "title"
+# camera_fov = "eyes"            # with openxr: "title" (its own), "eyes" (as wide as both eyes see), "whole" (all both eyes see; use a 3:2 output and head_pose) or "lens" (all the lenses show; an output like 3072x2560 and head_pose); default: "title"
 # camera_margin_deg = 3          # degrees drawn beyond the eyes' width on each side; default: 3
 # head_pose = "rotation"         # with late_split = "sbs": "off" (picture fixed to the head), "rotation" or "full" (position too); default: "off"
 # camera_base = "pitch"          # the head is added to the title camera's heading ("level"), heading and pitch ("pitch") or all ("full"); default: "level"
 # flat_quad = true               # shows menus and loading screens in the headset as a flat screen; default: false
+# lens_mask = true               # leaves the corners the lenses hide out of the eyes' pictures; default: false
+# eye_scale = 0.85               # the eyes' pictures' width and height against what the headset asks for, 0.5 to 1; default: 1
+# pacing = "refresh"             # "refresh": the headset runs at its own rate and shows the newest pair; default: "title"
+# frame_trace = true             # logs once a second where every headset frame's time went; default: false

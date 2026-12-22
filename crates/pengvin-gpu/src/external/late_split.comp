@@ -28,6 +28,8 @@ layout(push_constant) uniform Push {
     // What the title's camera was moved by for this frame, depth texels: a texel's sample lies that much
     // before its centre. The upscaled picture does not have it.
     vec2 jitter;
+    // The first group of this dispatch: one band of what the lens shows.
+    uvec2 first;
 } pc;
 
 const float STEP = 1.0;
@@ -38,6 +40,8 @@ const float SPREAD_MOST = 10.0;
 float to_depth; // depth texels a source pixel
 // How far any pixel of the group has to walk, depth texels.
 shared uint reach;
+// The least and the greatest shift within that reach, 1/256 texel.
+shared uint least_shift, most_shift;
 
 vec4 shifts(vec4 stored) {
     return clamp(pc.k * (stored - pc.a), 0.0, float(pc.max_px)) * to_depth;
@@ -46,6 +50,23 @@ vec4 shifts(vec4 stored) {
 // The shifts of the four texels that meet at a corner: (0, 1), (1, 1), (1, 0), (0, 0).
 vec4 corner_shifts(ivec2 corner) {
     return shifts(textureGather(sampler2D(depth, nearest), vec2(corner) / vec2(pc.depth_size)));
+}
+
+// Where nothing steps the surface is followed to where it lands on the pixel (vixr_core's Shifts::smooth).
+float smooth_place(vec2 from, float ahead) {
+    float place = from.x;
+    for (int n = 0; n < 3; ++n) {
+        float left = floor(place - 0.5) + 0.5;
+        // The gather's lower two texels are this row's.
+        vec2 pair = corner_shifts(ivec2(int(left) + 1, int(floor(from.y)))).xy;
+        if (n < 2) {
+            place = from.x + ahead * mix(pair.x, pair.y, place - left);
+        } else {
+            float slope = 1.0 - ahead * (pair.y - pair.x);
+            place = left + clamp((from.x + ahead * pair.x - left) / max(slope, 1e-3), 0.0, 1.0);
+        }
+    }
+    return clamp(place, 0.5, float(pc.depth_size.x) - 0.5);
 }
 
 // A walk along the depth row, a texel at a time: two gathers read two columns of rows -1 to +2.
@@ -308,12 +329,14 @@ vec3 look(vec2 p) {
 // A texel matters to a pixel only if its shift takes it there. The group reads the rows and columns its
 // pixels can reach once, together (two or three gathers a pixel), and keeps the farthest that does: most
 // of a picture moves by a few texels, where the greatest shift allowed is about sixty.
-void find_reach(vec2 scale) {
+//
+// The second time round, with the reach known, it looks whether the shifts within it differ at all.
+void find_reach(vec2 scale, bool again) {
     uint most = uint(ceil(float(pc.max_px) * to_depth)) + 2 + SLIVER;
     vec2 low = vec2(1e30), high = vec2(-1e30);
     bool whole = pc.transfer != 0u;
     for (int n = 0; n < 4; ++n) {
-        vec2 corner = vec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy) + 0.5 + 7.0 * vec2(n & 1, n >> 1);
+        vec2 corner = vec2((gl_WorkGroupID.xy + pc.first) * gl_WorkGroupSize.xy) + 0.5 + 7.0 * vec2(n & 1, n >> 1);
         vec3 seen = look(corner);
         whole = whole && seen.z > 0.0;
         vec2 at = seen.xy / scale + pc.jitter;
@@ -324,6 +347,7 @@ void find_reach(vec2 scale) {
     vec2 size = vec2(pc.depth_size);
     if (!whole) {
         found = most;
+        atomicMax(most_shift, 0xffffffffu);
     } else if (all(lessThan(low, size + 1.0)) && all(greaterThan(high, vec2(-1.0)))) {
         low = max(low, vec2(-1.0));
         high = min(high, size + 1.0);
@@ -331,10 +355,11 @@ void find_reach(vec2 scale) {
         // From the first texel a pixel starts at; one more all round for the widening.
         ivec2 from = ivec2(floor(low)) - 2;
         ivec2 to = ivec2(floor(high)) + 2;
+        int far_to = int(again ? min(reach, most) : most);
         if (dir > 0) {
-            to.x += int(most);
+            to.x += far_to;
         } else {
-            from.x -= int(most);
+            from.x -= far_to;
         }
         from = max(from, ivec2(-1));
         to = min(to, ivec2(size));
@@ -342,6 +367,11 @@ void find_reach(vec2 scale) {
         for (int n = int(gl_LocalInvocationIndex); n < blocks.x * blocks.y; n += 64) {
             ivec2 at = from + 2 * ivec2(n % blocks.x, n / blocks.x);
             vec4 four = corner_shifts(at + 1);
+            if (again) {
+                atomicMin(least_shift, uint(256.0 * min(min(four.x, four.y), min(four.z, four.w))));
+                atomicMax(most_shift, uint(256.0 * max(max(four.x, four.y), max(four.z, four.w))));
+                continue;
+            }
             // The least and the most any pixel of the group is away from these two columns.
             float least = dir > 0 ? float(at.x) - high.x : low.x - float(at.x + 2);
             float far = dir > 0 ? float(at.x + 2) - low.x : high.x - float(at.x);
@@ -351,22 +381,30 @@ void find_reach(vec2 scale) {
         }
         found = min(found + 4u + SLIVER, most);
     }
-    atomicMax(reach, found);
+    if (!again) {
+        atomicMax(reach, found);
+    }
 }
 
 void main() {
     if (gl_LocalInvocationIndex == 0u) {
         reach = 0u;
+        least_shift = 0xffffffffu;
+        most_shift = 0u;
     }
     memoryBarrierShared();
     barrier();
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy + pc.first * gl_WorkGroupSize.xy);
     vec2 source = vec2(pc.source_size);
     vec2 scale = source / vec2(pc.depth_size);
     to_depth = 1.0 / scale.x;
-    find_reach(scale);
+    find_reach(scale, false);
     memoryBarrierShared();
     barrier();
+    find_reach(scale, true);
+    memoryBarrierShared();
+    barrier();
+    bool even = most_shift >= least_shift && most_shift - least_shift <= uint(256.0 * STEP);
     if (any(greaterThanEqual(p, ivec2(pc.out_size)))) {
         return;
     }
@@ -392,7 +430,13 @@ void main() {
     }
     vec2 from = ray / scale + pc.jitter;
     Part parts[3];
-    bool hole = gather(from, sigma > 0.0 ? 1 : -1, parts);
+    bool hole = false;
+    if (even) {
+        parts[0] = Part(smooth_place(from, sigma > 0.0 ? 1.0 : -1.0), 1.0, 0.0, 0.0);
+        parts[1] = parts[2] = Part(0.0, 0.0, 0.0, 0.0);
+    } else {
+        hole = gather(from, sigma > 0.0 ? 1 : -1, parts);
+    }
     vec4 c = vec4(0.0);
     if (hole && pc.mark != 0u) {
         c = vec4(1.0, 0.0, 1.0, 1.0);

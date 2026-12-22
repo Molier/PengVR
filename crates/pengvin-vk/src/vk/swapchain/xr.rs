@@ -5,11 +5,14 @@ use super::{FRAMES_IN_FLIGHT, Plane, VkContext};
 use crate::vk::compose::Space;
 use crate::vk::dlssg::{self, OwnImage, Prepare, barrier, image_barrier, xr_depth};
 use crate::vk::ffi::*;
-use pengvin_loader::stereo::LateSplit;
+use pengvin_loader::stereo::{LateSplit, Pacing};
 use pengvin_probe::MutexGuard;
+pub use pengvin_xr::head::with_outlines;
 pub use pengvin_xr::present::Target;
 use pengvin_xr::interface::Picture;
+use pengvin_xr::pacer::Host;
 use pengvin_xr::present::{Content, Display, Pair, Work};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub struct Warp<'a> {
@@ -31,6 +34,8 @@ pub struct Eye {
 
 type Record = fn(Warp<'_>) -> Result<(), &'static str>;
 static RECORD: OnceLock<Record> = OnceLock::new();
+/// Where the submissions with the eyes' pictures end, for a session with a pace of its own; as long as the context, for ever.
+static DONE: OnceLock<(VkSemaphore, AtomicU64)> = OnceLock::new();
 
 /// Installed by the GPU crate, which owns the late-split shader.
 pub fn install(record: Record) {
@@ -50,6 +55,8 @@ pub(super) struct Frame {
     /// The depth copy's timeline point; a flat picture waits for nothing of ours.
     ready: Option<(VkSemaphore, u64)>,
     recorded: bool,
+    /// Our point on [`DONE`], 0 without a session of its own pace.
+    point: u64,
 }
 
 impl Resources {
@@ -73,14 +80,40 @@ impl Resources {
             scene.source.unwrap_or([0, 0, image.desc.width as i32, image.desc.height as i32]);
         let source = [end_x - x, end_y - y].map(|n| n.max(0) as u32);
         let record = RECORD.get().filter(|_| settings.late_split == LateSplit::Sbs);
-        let taken = record.and_then(|_| xr_depth::take(title_frame));
+        let (taken, lost) = match record.map(|_| xr_depth::take(title_frame)) {
+            Some(Ok(taken)) => (Some(taken), false),
+            Some(Err(lost)) => (None, lost),
+            None => (None, false),
+        };
+        display.eye_scale = settings.eye_scale;
+        display.trace = settings.vr_trace;
+        if settings.pacing == Pacing::Refresh {
+            let host = || Host {
+                queue: Arc::new(move || Box::new(ctx.graphics_queue().lock()) as Box<dyn std::any::Any>),
+                reached: Arc::new(move || {
+                    // A lost device reaches nothing: the presenter ends the session then.
+                    DONE.get().and_then(|(clock, _)| ctx.get_timeline_value(*clock).ok()).unwrap_or(0)
+                }),
+            };
+            let clock = match DONE.get() {
+                Some(_) => Ok(()),
+                None => ctx.create_timeline_semaphore(0).map(|clock| {
+                    let _ = DONE.set((clock, AtomicU64::new(0)));
+                }),
+            };
+            let paced = clock.map_err(|e| e.to_string()).and_then(|()| display.pace(host).map_err(|e| e.to_string()));
+            if let Err(error) = paced {
+                display.disable(error);
+                return None;
+            }
+        }
         let content = match (&taken, settings.late_split) {
             (Some(taken), _) => {
                 pengvin_xr::head::set_source(source);
                 Content::Scene { fov_y: taken.values.fov, head: taken.head }
             }
-            (None, LateSplit::Sbs) if settings.flat_quad && record.is_some() => Content::Flat(source),
-            (None, LateSplit::Sbs) => Content::Flat([0; 2]),
+            (None, LateSplit::Sbs) if settings.flat_quad && record.is_some() => Content::Flat { size: source, lost },
+            (None, LateSplit::Sbs) => Content::Flat { size: [0; 2], lost },
             (None, _) => Content::Nothing,
         };
         let shown = settings.vr_play.interface_deg;
@@ -101,6 +134,10 @@ impl Resources {
             }
         };
         let record = record.expect("only a recorder's content gets images");
+        let point = match DONE.get().filter(|_| display.paced()) {
+            Some((_, last)) => last.fetch_add(1, Ordering::Relaxed) + 1,
+            None => 0,
+        };
         let work = pair.work;
         let interface = over.zip(pair.interface);
         let mut frame = Frame {
@@ -109,6 +146,7 @@ impl Resources {
             pair: Some(pair),
             ready: taken.as_ref().map(|taken| taken.ready),
             recorded: false,
+            point,
         };
         let result = match (work, taken) {
             (Work::Eyes([left, right]), Some(taken)) => {
@@ -143,20 +181,29 @@ impl Resources {
         targets: &[(Target, Option<Eye>)],
         record: impl Fn(Target, Option<Eye>, VkImageView) -> Result<(), &'static str>,
     ) -> Result<(), String> {
-        if self.scratch.is_none() {
+        let made = self.scratch.is_none();
+        if made {
             // Any target fits: a frame in flight may still read the image, so it is never replaced.
             let size = [pengvin_xr::present::MAX_SIDE; 2];
             self.scratch = Some(OwnImage::new(
                 ctx,
                 size,
                 VK_FORMAT_R16G16B16A16_SFLOAT,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT,
                 "XR eye",
             )?);
         }
         let scratch = self.scratch.as_ref().unwrap();
         barrier(ctx, cmd, scratch.to_general().as_slice());
+        if made {
+            // What no warp writes, the corners the lenses hide, is black.
+            // SAFETY: the command buffer records outside a render pass, and the image is in GENERAL.
+            unsafe {
+                (ctx.dev.cmd_clear_color_image)(cmd, scratch.image, VK_IMAGE_LAYOUT_GENERAL, &[0.0, 0.0, 0.0, 1.0], 1, &scratch.range());
+            }
+            barrier(ctx, cmd, &[]);
+        }
         for &(target, eye) in targets {
             record(target, eye, scratch.view)?;
             let layout = |from, to| image_barrier(target.image, dlssg::COLOUR, from, to);
@@ -233,14 +280,28 @@ impl Frame {
         }
     }
 
+    pub(super) fn add_signal(&self, signals: &mut Vec<VkSemaphoreSubmitInfo>, window: VkSemaphoreSubmitInfo) {
+        if let Some((clock, _)) = DONE.get().filter(|_| self.point > 0) {
+            if signals.is_empty() {
+                signals.push(window);
+            }
+            signals.push(VkSemaphoreSubmitInfo {
+                semaphore: *clock,
+                value: self.point,
+                stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                ..window
+            });
+        }
+    }
+
     pub(super) fn finish(mut self) {
         self.end(self.recorded);
     }
 
     fn end(&mut self, submitted: bool) {
         if let Some(pair) = self.pair.take() {
-            let _queue = self.ctx.graphics_queue().lock();
-            if let Err(error) = self.display.finish(pair, submitted) {
+            let _queue = (!self.display.paced()).then(|| self.ctx.graphics_queue().lock());
+            if let Err(error) = self.display.finish(pair, submitted, self.point) {
                 xr_depth::stop();
                 self.display.disable(error);
             }

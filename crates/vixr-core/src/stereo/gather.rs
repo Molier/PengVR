@@ -118,6 +118,26 @@ impl Shifts<'_> {
         taps.iter().map(|&[x, y, w]| [x, y, w / sum]).collect()
     }
 
+    /// Where the eye pixel at (`x`, `y`) looks when all the shifts it can reach differ by no more than [`STEP`]: there
+    /// is no step then, so nothing to walk along, only the one surface to follow to where it lands on x.
+    pub fn smooth(&self, x: f32, y: f32, dir: i32) -> f32 {
+        let ahead = dir as f32;
+        let r = y.floor() as i32;
+        let pair = |c: f32| {
+            let i = (c - 0.5).floor();
+            (i + 0.5, self.own(i as i32, r), self.own(i as i32 + 1, r))
+        };
+        let near = (0..2).fold(x, |c, _| {
+            let (left, a, b) = pair(c);
+            x + ahead * (a + (b - a) * (c - left))
+        });
+        // Between those two texels the shift is a straight line, and where it lands on x is known.
+        let (left, a, b) = pair(near);
+        let slope = 1.0 - ahead * (b - a);
+        let place = left + ((x + ahead * a - left) / slope.max(1e-3)).clamp(0.0, 1.0);
+        place.clamp(0.5, self.size[0] as f32 - 0.5)
+    }
+
     /// What the eye pixel at (`x`, `y`) sees, looking at most `reach` texels away, the greatest shift there is.
     pub fn gather(&self, x: f32, y: f32, dir: i32, reach: f32) -> Seen {
         let width = self.size[0];
@@ -297,6 +317,33 @@ mod tests {
             last = right.weight;
         }
         assert!(last > 0.8, "{last}");
+    }
+
+    #[test]
+    fn where_nothing_steps_the_short_way_ends_where_the_walk_does() {
+        // Far, a floor's slope, a wall seen from the side, and a wave: all within a step over what a pixel reaches.
+        let rows: [&dyn Fn(i32) -> f32; 4] =
+            [&|_| 0.3, &|i| 9.0 + 0.01 * i as f32, &|i| 4.0 - (0.05 * i as f32) % 1.0, &|i| 6.0 + 0.4 * (i as f32 * 0.2).sin()];
+        for (n, row) in rows.iter().enumerate() {
+            let at = |i, _| row(i);
+            let shifts = Shifts { at: &at, size: [WIDTH, 9] };
+            for dir in [1, -1] {
+                for step in 0..400 {
+                    let x = 100.0 + 0.37 * step as f32;
+                    let reached = || (0..16).map(|k| row((x as i32 + dir * k).clamp(0, WIDTH - 1)));
+                    let spread = reached().fold(f32::MIN, f32::max) - reached().fold(f32::MAX, f32::min);
+                    if spread > STEP {
+                        continue;
+                    }
+                    let seen = shifts.gather(x, 4.5, dir, REACH);
+                    assert!(!seen.hole && seen.parts[0].weight == 1.0);
+                    let short = shifts.smooth(x, 4.5, dir);
+                    // A texel is 1.7 output pixels. The third row falls by almost a whole step in one, the most there can be here.
+                    let most = if n == 2 { 0.25 } else { 0.05 };
+                    assert!((short - seen.parts[0].place).abs() < most, "{n} {x} {dir}: {short} {}", seen.parts[0].place);
+                }
+            }
+        }
     }
 
     #[test]

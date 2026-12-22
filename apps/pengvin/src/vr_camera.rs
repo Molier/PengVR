@@ -58,8 +58,13 @@ fn cover() -> Option<Cover> {
     // 0 is the headset's own, which the warp has; here it only widens the edges a little.
     let ipd_mm = if s.late_split_ipd_mm > 0.0 { s.late_split_ipd_mm } else { DEFAULT_IPD_MM };
     let (ipd_m, margin) = (ipd_mm / 1000.0, s.camera_margin_deg);
-    if s.camera_fov == CameraFov::Whole {
-        // Only a frame with a head pose tells the warp which way it was drawn.
+    // Only a frame with a head pose tells the warp which way it was drawn.
+    if s.camera_fov == CameraFov::Lens
+        && let Some(seen) = head::with_outlines(|outlines| camera::cover_seen(outlines, aspect, ipd_m, margin, head_on(s))).flatten()
+    {
+        return Some(seen);
+    }
+    if matches!(s.camera_fov, CameraFov::Whole | CameraFov::Lens) {
         return camera::cover_eyes(&eyes, aspect, ipd_m, margin, head_on(s));
     }
     camera::cover_width_vfov_deg(&eyes, aspect, ipd_m, margin).map(|vfov_deg| Cover { vfov_deg, pitch_deg: 0.0 })

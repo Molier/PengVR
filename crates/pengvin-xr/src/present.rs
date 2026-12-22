@@ -3,6 +3,7 @@
 //! host submits to the bound queue before returning the images and serializes runtime
 //! queue use with its own submissions.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use ash::vk;
@@ -10,12 +11,12 @@ use openxr as xr;
 use vixr_core::stereo::orient::{angle_deg, dst_to_src};
 
 use crate::head::{self, Pose, Rendered};
+use crate::pacer::{self, Backdrop, Frames, Host, Pacer, QueueLock, Shown, Spaces};
 use crate::{G, SessionStateMachine, XrError, frame, host::Binding, input, interface, overlay, session, swapchain, views};
 
 /// The longest side of any image drawn into: the headset's recommended 3036 fits.
 pub const MAX_SIDE: u32 = 3072;
-/// The flat picture: metres ahead, and wide (62 degrees).
-const QUAD_AWAY: f32 = interface::AWAY;
+/// The flat picture without the interface over it, metres wide (62 degrees).
 const QUAD_WIDE: f32 = 2.4;
 /// Presents without a 3D frame that still show the last one, so that a lone miss is no flash of the quad.
 const HELD_PRESENTS: u32 = 6;
@@ -28,7 +29,7 @@ fn size(width: u32, height: u32) -> [u32; 2] {
 }
 
 pub(crate) struct Eye {
-    chain: xr::Swapchain<G>,
+    pub(crate) chain: Arc<xr::Swapchain<G>>,
     images: Vec<u64>,
     extent: xr::Extent2Di,
     waited: bool,
@@ -62,7 +63,7 @@ impl Eye {
             "vr.openxr: eye swapchain"
         );
         Ok(Self {
-            chain,
+            chain: Arc::new(chain),
             images,
             extent,
             waited: false,
@@ -73,24 +74,13 @@ impl Eye {
         [self.extent.width as u32, self.extent.height as u32]
     }
 
-    /// `rect`: x, y, wide, high.
-    pub(crate) fn part(&self, rect: [u32; 4]) -> xr::SwapchainSubImage<'_, G> {
-        let [x, y, width, height] = rect.map(|n| n as i32);
-        xr::SwapchainSubImage::new()
-            .swapchain(&self.chain)
-            .image_array_index(0)
-            .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x, y }, extent: xr::Extent2Di { width, height } })
-    }
-
-    /// `tangents`, `turn` and `ipd_mm` as in [`Target`].
-    pub(crate) fn acquire(&mut self, tangents: [f32; 4], turn: [f32; 4], ipd_mm: f32) -> Result<Target, XrError> {
-        let index = self
-            .chain
-            .acquire_image()
-            .map_err(|r| XrError::from_call("xrAcquireSwapchainImage", r))?;
-        self.chain
-            .wait_image(xr::Duration::INFINITE)
-            .map_err(|r| XrError::from_call("xrWaitSwapchainImage", r))?;
+    /// `tangents`, `turn` and `ipd_mm` as in [`Target`]. `queue` when another thread ends the frames.
+    pub(crate) fn acquire(&mut self, tangents: [f32; 4], turn: [f32; 4], ipd_mm: f32, queue: Option<&QueueLock>) -> Result<Target, XrError> {
+        let index = {
+            let _queue = queue.map(|lock| lock());
+            swapchain::acquire(&self.chain)?
+        };
+        swapchain::wait(&self.chain)?;
         self.waited = true;
         Ok(Target {
             image: self.images[index as usize],
@@ -101,11 +91,14 @@ impl Eye {
         })
     }
 
+    /// Whoever shows the image releases it.
+    pub(crate) fn give(&mut self) {
+        self.waited = false;
+    }
+
     pub(crate) fn release(&mut self) -> Result<(), XrError> {
         if std::mem::take(&mut self.waited) {
-            self.chain
-                .release_image()
-                .map_err(|r| XrError::from_call("xrReleaseSwapchainImage", r))?;
+            swapchain::release(&self.chain)?;
         }
         Ok(())
     }
@@ -123,10 +116,43 @@ pub struct Target {
     pub ipd_mm: f32,
 }
 
+/// The lenses' outlines (XR_KHR_visibility_mask), empty without.
+pub(crate) fn outlines(session: &xr::Session<G>) -> [Vec<[f32; 2]>; 2] {
+    if session.instance().exts().khr_visibility_mask.is_none() {
+        return Default::default();
+    }
+    for kind in [xr::VisibilityMaskTypeKHR::HIDDEN_TRIANGLE_MESH, xr::VisibilityMaskTypeKHR::VISIBLE_TRIANGLE_MESH, xr::VisibilityMaskTypeKHR::LINE_LOOP] {
+        let mask = session.get_visibility_mask_khr(views::VIEW_TYPE, 0, kind).map(|m| (m.vertices.len(), m.indices.len()));
+        tracing::info!(?kind, ?mask, "vr.openxr: a lens mesh of the runtime, points and corners");
+    }
+    let found = [0, 1].map(|eye| {
+        session
+            .get_visibility_mask_khr(views::VIEW_TYPE, eye, xr::VisibilityMaskTypeKHR::LINE_LOOP)
+            .map(|mask| mask.indices.iter().filter_map(|&i| mask.vertices.get(i as usize)).map(|v| [v.x, v.y]).collect::<Vec<_>>())
+            .unwrap_or_default()
+    });
+    for (eye, outline) in found.iter().enumerate() {
+        let edge = |i: usize| outline.iter().fold([f32::MAX, f32::MIN], |[lo, hi], p| [lo.min(p[i]), hi.max(p[i])]);
+        tracing::info!(eye, points = outline.len(), across = ?edge(0), up = ?edge(1), "vr.openxr: what the lens shows, tangents");
+    }
+    found
+}
+
 fn ipd_mm(views: &[xr::View; 2]) -> f32 {
     let [left, right] = views.map(|v| Pose::from(v.pose).position);
     let apart: [f32; 3] = std::array::from_fn(|i| right[i] - left[i]);
     apart.iter().map(|d| d * d).sum::<f32>().sqrt() * 1000.0
+}
+
+/// Which of [`Counts::steps`] a pair shown this long after the last one is.
+pub(crate) fn step(after_ns: i64, refresh_ns: i64) -> usize {
+    ((after_ns + refresh_ns / 2) / refresh_ns.max(1)).clamp(1, 4) as usize - 1
+}
+
+/// When a pair begun now can be seen, `state` being the pacer's newest frame, which is already ended: the next one takes
+/// the pair, and the card may need until the one after that.
+fn ahead(state: &xr::FrameState) -> xr::Time {
+    xr::Time::from_nanos(state.predicted_display_time.as_nanos() + 2 * state.predicted_display_period.as_nanos())
 }
 
 fn tangents(fov: xr::Fovf) -> [f32; 4] {
@@ -150,8 +176,9 @@ pub enum Content {
     /// A 3D picture with its depth, drawn with this vertical field of view (radians) and, when the camera hook
     /// wrote its camera, head pose; the flag says that the frame's own tag named it.
     Scene { fov_y: f32, head: Option<(Rendered, bool)> },
-    /// A picture of this size without depth: a menu or a loading screen. An empty size shows nothing for it.
-    Flat([u32; 2]),
+    /// A picture of this size without depth. An empty size shows nothing for it. `lost` tells a 3D frame whose depth did
+    /// not reach its present from a menu or a loading screen, where the title draws no 3D.
+    Flat { size: [u32; 2], lost: bool },
 }
 
 /// What to draw for a frame, into images that are ours until [`Display::finish`].
@@ -173,12 +200,20 @@ struct Counts {
     waits: u32,
     wait_us: u64,
     empty: u32,
-    missing: u32,
+    flat: u32,
+    lost: u32,
     invalid: u32,
     pairs: u32,
     quads: u32,
     held: u32,
     period_ns: i64,
+    /// Pairs by how many refreshes after the one before they are to be shown: 1, 2, 3, more.
+    steps: [u32; 4],
+    /// The same by the time that really passed between their ends, and the longest of it.
+    gaps: [u32; 4],
+    gap_most_ns: i64,
+    /// From the wait's return to the pair's end.
+    work_us: u64,
     heads: Heads,
 }
 
@@ -197,25 +232,51 @@ struct Heads {
 }
 
 pub struct Display {
-    eyes: Option<[Eye; 2]>,
+    /// Swapchains for as many pairs as the card may be drawing at once, and the one in use.
+    eyes: Vec<[Eye; 2]>,
+    set: usize,
     quad: Option<Eye>,
     /// The last projection sent, whose images the runtime still has.
     last: Option<(Vec<xr::View>, bool)>,
     misses: u32,
     configs: [xr::ViewConfigurationView; 2],
-    over: Option<overlay::Overlay>,
     interface: interface::Interface,
-    space: xr::Space,
-    local: xr::Space,
-    waiter: xr::FrameWaiter,
-    stream: xr::FrameStream<G>,
+    spaces: Arc<Spaces>,
+    /// The frame loop while the title's presents run it; the pacer's thread has it otherwise.
+    frames: Option<Frames>,
+    pacer: Option<Pacer>,
     session: xr::Session<G>,
-    machine: SessionStateMachine,
     blend: xr::EnvironmentBlendMode,
     since: Instant,
     counts: Counts,
     disabled: bool,
     idle_since: Option<Instant>,
+    /// The display time of the last pair, and the shortest period the runtime has named: the refresh.
+    shown_ns: i64,
+    refresh_ns: i64,
+    ended: Option<Instant>,
+    /// `[vr] frame_trace`: where every frame's time went, in one line a second.
+    pub trace: bool,
+    steps: Vec<Step>,
+    came: Instant,
+    /// Of the size the runtime asks for; read when the eyes' images are made.
+    pub eye_scale: f32,
+}
+
+/// A frame for `frame_trace`, tenths of a millisecond: from the frame before to our start, in xrWaitFrame, up to the
+/// images being ours, up to the submission, in xrEndFrame; the runtime's period, and how far its display time moved.
+#[derive(Clone, Copy, Default)]
+struct Step([i32; 7]);
+
+impl std::fmt::Debug for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [others, wait, images, record, end, period, moved] = self.0;
+        write!(f, "{others}+{wait}+{images}+{record}+{end}/{period}/{moved}")
+    }
+}
+
+fn tenths(from: Instant, to: Instant) -> i32 {
+    (to.duration_since(from).as_micros() / 100) as i32
 }
 
 pub struct Pair {
@@ -224,6 +285,9 @@ pub struct Pair {
     pub interface: Option<Target>,
     layer: Layer,
     state: xr::FrameState,
+    begun: Instant,
+    ready: Instant,
+    step: Step,
 }
 
 impl Binding {
@@ -260,6 +324,7 @@ impl Binding {
         let space = session::create_reference_space(&session, xr::ReferenceSpaceType::VIEW)?;
         let local = session::create_reference_space(&session, xr::ReferenceSpaceType::LOCAL)?;
         head::start(&session)?;
+        head::set_outlines(outlines(&session));
         // Only with the controllers: nothing else asks for a layer over the picture.
         let over = input::start(&session).then(|| {
             let host = overlay::Host { gipa: self.gipa, instance, physical, device, queue };
@@ -269,24 +334,29 @@ impl Binding {
         let over = over.and_then(|made| made.inspect_err(|error| tracing::warn!(%error, "vr.overlay: none")).ok());
         tracing::info!(?queue, "vr.openxr: session created on host Vulkan device");
         Ok(Display {
-            eyes: None,
+            eyes: Vec::new(),
+            set: 0,
             quad: None,
             last: None,
             misses: 0,
             configs,
-            over,
             interface: interface::Interface::new(),
-            space,
-            local,
-            waiter,
-            stream,
+            spaces: Arc::new(Spaces { head: space, room: local }),
+            frames: Some(Frames { waiter, stream, machine: SessionStateMachine::new(), over, place: interface::Place::new() }),
+            pacer: None,
             session,
-            machine: SessionStateMachine::new(),
             blend,
             since: Instant::now(),
             counts: Counts::default(),
             disabled: false,
             idle_since: None,
+            shown_ns: 0,
+            refresh_ns: i64::MAX,
+            ended: None,
+            trace: false,
+            steps: Vec::new(),
+            came: Instant::now(),
+            eye_scale: 1.0,
         })
     }
 }
@@ -302,55 +372,23 @@ impl Display {
             crate::host::fallback(error);
             input::stop();
             head::stop();
+            if let Some(pacer) = &self.pacer {
+                pacer.stop();
+            }
             self.disabled = true;
         }
     }
 
-    fn poll<L>(&mut self, lock: &impl Fn() -> L) -> Result<(), XrError> {
-        let mut buffer = xr::EventDataBuffer::new();
-        while let Some(event) = self
-            .session
-            .instance()
-            .poll_event(&mut buffer)
-            .map_err(|r| XrError::from_call("xrPollEvent", r))?
-        {
-            match event {
-                xr::Event::SessionStateChanged(e) => {
-                    let state = e.state().into();
-                    tracing::info!(?state, "vr.openxr: state");
-                    let _queue = lock();
-                    match self.machine.on_state_changed(state) {
-                        session::Action::BeginSession => {
-                            self.session
-                                .begin(views::VIEW_TYPE)
-                                .map_err(|r| XrError::from_call("xrBeginSession", r))?;
-                        }
-                        session::Action::EndSession => {
-                            self.session
-                                .end()
-                                .map_err(|r| XrError::from_call("xrEndSession", r))?;
-                        }
-                        session::Action::Exit => {
-                            return Err(XrError::Unsupported("session exited"));
-                        }
-                        session::Action::None => {}
-                    }
-                }
-                xr::Event::ReferenceSpaceChangePending(e)
-                    if e.reference_space_type() == xr::ReferenceSpaceType::LOCAL =>
-                {
-                    head::space_changed();
-                    self.interface.reset();
-                    self.last = None;
-                }
-                xr::Event::InteractionProfileChanged(_) => input::profile_changed(),
-                xr::Event::InstanceLossPending(_) => {
-                    return Err(XrError::Unsupported("instance loss pending"));
-                }
-                _ => {}
-            }
+    /// Gives the frame loop to a thread of its own, which runs it at the headset's rate. For good, once asked.
+    pub fn pace(&mut self, host: impl FnOnce() -> Host) -> Result<(), XrError> {
+        if let Some(frames) = self.frames.take_if(|_| self.pacer.is_none() && !self.disabled) {
+            self.pacer = Some(Pacer::start(frames, self.session.clone(), Arc::clone(&self.spaces), self.blend, host())?);
         }
         Ok(())
+    }
+
+    pub fn paced(&self) -> bool {
+        self.pacer.is_some()
     }
 
     /// Both eyes at `state`'s display time, or `None` without valid poses.
@@ -369,12 +407,16 @@ impl Display {
         fov_y: f32,
         drawn: Option<(Rendered, bool)>,
     ) -> Result<(Work, Layer), XrError> {
-        if self.eyes.is_none() {
+        let sets = if self.pacer.is_some() { pacer::PENDING } else { 1 };
+        while self.eyes.len() < sets {
             let format = swapchain_format(&self.session)?;
+            let scale = if self.eye_scale.is_finite() { self.eye_scale.clamp(0.5, 1.0) } else { 1.0 };
+            let part = |n: u32| (n as f32 * scale / 4.0).round() as u32 * 4;
             let [left, right] = self.configs.map(|c| {
-                size(c.recommended_image_rect_width, c.recommended_image_rect_height)
+                let full = size(c.recommended_image_rect_width, c.recommended_image_rect_height);
+                if scale < 1.0 { full.map(part) } else { full }
             });
-            self.eyes = Some([
+            self.eyes.push([
                 Eye::new(&self.session, format, left)?,
                 Eye::new(&self.session, format, right)?,
             ]);
@@ -388,7 +430,7 @@ impl Display {
             fits
         });
         let world = match drawn {
-            Some(_) => self.locate(state, &self.local)?,
+            Some(_) => self.locate(state, &self.spaces.room)?,
             None => None,
         };
         let heads = &mut self.counts.heads;
@@ -410,11 +452,13 @@ impl Display {
         };
         let turns = views.map(|v| dst_to_src(from, Pose::from(v.pose).orientation));
         let ipd = ipd_mm(&views);
-        let [left, right] = self.eyes.as_mut().unwrap();
+        let queue = self.pacer.as_ref().map(|p| &p.host.queue);
+        self.set = (self.set + 1) % self.eyes.len();
+        let [left, right] = &mut self.eyes[self.set];
         Ok((
             Work::Eyes([
-                left.acquire(tangents(views[0].fov), turns[0], ipd)?,
-                right.acquire(tangents(views[1].fov), turns[1], ipd)?,
+                left.acquire(tangents(views[0].fov), turns[0], ipd, queue)?,
+                right.acquire(tangents(views[1].fov), turns[1], ipd, queue)?,
             ]),
             Layer::Views { views: views.to_vec(), local },
         ))
@@ -427,11 +471,12 @@ impl Display {
         }
         let quad = self.quad.as_mut().unwrap();
         let height = QUAD_WIDE * source[1] as f32 / source[0].max(1) as f32;
-        Ok((Work::Quad(quad.acquire([0.0; 4], AHEAD, 0.0)?), Layer::Quad { wide: QUAD_WIDE, height, panel: false }))
+        let queue = self.pacer.as_ref().map(|p| &p.host.queue);
+        Ok((Work::Quad(quad.acquire([0.0; 4], AHEAD, 0.0, queue)?), Layer::Quad { wide: QUAD_WIDE, height, panel: false }))
     }
 
     fn release(&mut self) -> Result<(), XrError> {
-        if let Some([left, right]) = &mut self.eyes {
+        if let Some([left, right]) = self.eyes.get_mut(self.set) {
             left.release().and(right.release())?;
         }
         if let Some(quad) = &mut self.quad {
@@ -451,56 +496,133 @@ impl Display {
         if self.disabled {
             return Ok(None);
         }
-        self.poll(&lock)?;
         self.report();
         self.counts.presents += 1;
-        if !self.machine.should_render() {
-            if self
-                .idle_since
-                .get_or_insert_with(Instant::now)
-                .elapsed()
-                .as_secs()
-                >= 15
-            {
-                return Err(XrError::Unsupported(
-                    "session did not become ready in 15 seconds",
-                ));
-            }
+        if let Some(pacer) = &self.pacer {
+            let state = pacer.state()?;
+            self.ready(state.is_some())?;
+            return match state {
+                Some(state) => self.start_paced(state, content, interface),
+                None => Ok(None),
+            };
+        }
+        let frames = self.frames.as_mut().ok_or(XrError::Unsupported("no frame loop"))?;
+        if frames.poll(&self.session, &lock)? {
+            self.last = None;
+        }
+        let running = frames.machine.should_render();
+        self.ready(running)?;
+        if !running {
             return Ok(None);
         }
-        self.idle_since = None;
         let start = Instant::now();
-        let state = frame::wait(&mut self.waiter)?;
+        let frames = self.frames.as_mut().expect("asked for above");
+        let state = frame::wait(&mut frames.waiter)?;
+        let mut step = Step([tenths(self.came, start), tenths(start, Instant::now()), 0, 0, 0,
+            (state.predicted_display_period.as_nanos() / 100_000) as i32, 0]);
         self.counts.waits += 1;
         self.counts.wait_us += start.elapsed().as_micros() as u64;
         self.counts.period_ns = state.predicted_display_period.as_nanos();
+        if self.counts.period_ns > 0 {
+            self.refresh_ns = self.refresh_ns.min(self.counts.period_ns);
+        }
+        let begun = Instant::now();
         {
             let _queue = lock();
-            frame::begin(&mut self.stream)?;
+            frame::begin(&mut frames.stream)?;
         }
         head::waited(state.predicted_display_time.as_nanos());
         if state.should_render {
-            match self.prepare(&state, content).and_then(|made| self.with_interface(&state, made, interface)) {
-                Ok(Some((work, layer, interface))) => return Ok(Some(Pair { work, interface, layer, state })),
+            match self.prepare(&state, content).and_then(|made| self.with_interface(made, interface)) {
+                Ok(Some((work, layer, interface))) => {
+                    let ready = Instant::now();
+                    step.0[2] = tenths(begun, ready);
+                    return Ok(Some(Pair { work, interface, layer, state, begun, ready, step }));
+                }
                 Ok(None) => {}
                 Err(error) => {
                     let _queue = lock();
                     let _ = self.release();
-                    let _ = frame::end_empty(&mut self.stream, &state, self.blend);
+                    let _ = self.end_empty(&state);
                     return Err(error);
                 }
             }
         }
         let _queue = lock();
         // Only a frame that brought nothing may show the last picture again.
-        let held = matches!(content, Content::Flat([width, _]) if width > 0) && self.misses <= HELD_PRESENTS && state.should_render;
+        let held = matches!(content, Content::Flat { size: [width, _], .. } if width > 0) && self.misses <= HELD_PRESENTS && state.should_render;
         if let Some((views, local)) = self.last.take_if(|_| held) {
             self.counts.held += 1;
-            return self.project(&state, views, local).map(|()| None);
+            return self.project(&state, views, local, 0).map(|()| None);
         }
-        frame::end_empty(&mut self.stream, &state, self.blend)?;
+        self.end_empty(&state)?;
         self.counts.empty += 1;
         Ok(None)
+    }
+
+    /// Fails when the session has not run for long.
+    fn ready(&mut self, running: bool) -> Result<(), XrError> {
+        if running {
+            self.idle_since = None;
+        } else if self.idle_since.get_or_insert_with(Instant::now).elapsed().as_secs() >= 15 {
+            return Err(XrError::Unsupported("session did not become ready in 15 seconds"));
+        }
+        Ok(())
+    }
+
+    /// [`Self::start`] while the pacer runs the frames, whose newest is `state`: nothing here waits for the headset.
+    fn start_paced(
+        &mut self,
+        state: xr::FrameState,
+        content: Content,
+        interface: Option<interface::Picture>,
+    ) -> Result<Option<Pair>, XrError> {
+        let begun = Instant::now();
+        let period = state.predicted_display_period;
+        self.counts.period_ns = period.as_nanos();
+        if period.as_nanos() > 0 {
+            self.refresh_ns = self.refresh_ns.min(period.as_nanos());
+        }
+        if !state.should_render {
+            self.counts.empty += 1;
+            return Ok(None);
+        }
+        let state = xr::FrameState { predicted_display_time: ahead(&state), ..state };
+        let mut step = Step([tenths(self.came, begun), 0, 0, 0, 0, (period.as_nanos() / 100_000) as i32, 0]);
+        let prepared = match (&self.pacer, content) {
+            (Some(pacer), Content::Scene { .. }) => pacer.make_room(pacer::PENDING),
+            (Some(pacer), Content::Flat { size: [width, _], .. }) if width > 0 => pacer.make_room(1),
+            _ => Ok(()),
+        }
+        .and_then(|()| self.prepare(&state, content))
+        .and_then(|made| self.with_interface(made, interface));
+        if let Ok(Some((work, layer, interface))) = prepared {
+            let ready = Instant::now();
+            step.0[2] = tenths(begun, ready);
+            return Ok(Some(Pair { work, interface, layer, state, begun, ready, step }));
+        }
+        // What is shown stays, but not in place of a menu or a loading screen.
+        let stays = matches!(content, Content::Flat { size: [width, _], .. } if width > 0) || self.misses <= HELD_PRESENTS;
+        if matches!(content, Content::Nothing) || !stays {
+            self.last = None;
+            if let Some(pacer) = &self.pacer {
+                pacer.clear();
+            }
+        }
+        if let Err(error) = prepared {
+            let _queue = self.pacer.as_ref().map(|p| (p.host.queue)());
+            let _ = self.release();
+            return Err(error);
+        }
+        self.counts.empty += 1;
+        Ok(None)
+    }
+
+    fn end_empty(&mut self, state: &xr::FrameState) -> Result<(), XrError> {
+        match &mut self.frames {
+            Some(frames) => frame::end_empty(&mut frames.stream, state, self.blend),
+            None => Ok(()),
+        }
     }
 
     /// The images to draw into for `content`; `None` for a frame without a new picture.
@@ -508,9 +630,9 @@ impl Display {
         let source = match content {
             Content::Nothing => return Ok(None),
             Content::Scene { .. } => None,
-            Content::Flat(source) => Some(source),
+            Content::Flat { size, .. } => Some(size),
         };
-        let Some(fixed) = self.locate(state, &self.space)? else {
+        let Some(fixed) = self.locate(state, &self.spaces.head)? else {
             self.counts.invalid += 1;
             return Ok(None);
         };
@@ -519,7 +641,8 @@ impl Display {
             self.misses = 0;
             return self.acquire(state, fixed, fov_y, head).map(Some);
         }
-        self.counts.missing += 1;
+        let lost = matches!(content, Content::Flat { lost: true, .. });
+        *(if lost { &mut self.counts.lost } else { &mut self.counts.flat }) += 1;
         self.misses = self.misses.saturating_add(1);
         match source {
             Some(size) if size[0] > 0 && (self.last.is_none() || self.misses > HELD_PRESENTS) => {
@@ -530,11 +653,10 @@ impl Display {
         }
     }
 
-    /// The interface's image beside the frame's own, and the panel's place for this frame.
+    /// The interface's image beside the frame's own, of the same set of swapchains.
     #[allow(clippy::type_complexity)]
     fn with_interface(
         &mut self,
-        state: &xr::FrameState,
         made: Option<(Work, Layer)>,
         picture: Option<interface::Picture>,
     ) -> Result<Option<(Work, Layer, Option<Target>)>, XrError> {
@@ -543,12 +665,8 @@ impl Display {
             self.interface.hide();
             return Ok(Some((work, layer, None)));
         };
-        if let Some(views) = self.locate(state, &self.local)? {
-            let [left, right] = views.map(|v| Pose::from(v.pose));
-            let position = std::array::from_fn(|i| (left.position[i] + right.position[i]) * 0.5);
-            self.interface.follow(Pose { orientation: left.orientation, position });
-        }
-        let target = self.interface.acquire(&self.session, &picture)?;
+        let queue = self.pacer.as_ref().map(|p| &p.host.queue);
+        let target = self.interface.acquire(&self.session, &picture, self.set, queue)?;
         let layer = match layer {
             // The flat picture is the interface's background: both hang in the same place.
             Layer::Quad { height, .. } if target.is_some() => {
@@ -561,69 +679,85 @@ impl Display {
     }
 
     /// Ends the frame with the eyes' images as last released.
-    fn project(&mut self, state: &xr::FrameState, views: Vec<xr::View>, local: bool) -> Result<(), XrError> {
-        let [left, right] = self.eyes.as_ref().unwrap();
-        let mut layers = self.interface.layers(&self.local, overlay::aimed());
-        if let Some(over) = &self.over {
-            layers.extend(over.layers(&self.local, &self.space));
-            layers.extend(batteries(over, &self.interface, &self.local));
-        }
-        frame::end_projection(
-            &mut self.stream,
-            state,
-            self.blend,
-            if local { &self.local } else { &self.space },
-            &views,
-            &[&left.chain, &right.chain],
-            &[left.extent, right.extent],
-            &layers,
-        )?;
+    fn project(&mut self, state: &xr::FrameState, views: Vec<xr::View>, local: bool, point: u64) -> Result<(), XrError> {
+        let eyes = &self.eyes[self.set];
+        let backdrop = Backdrop::Views {
+            views: views.clone(),
+            local,
+            chains: [0, 1].map(|i| Arc::clone(&eyes[i].chain)),
+            extents: [0, 1].map(|i| eyes[i].extent),
+        };
+        self.show(state, Shown { backdrop, panel: self.interface.panel() }, point)?;
         self.last = Some((views, local));
         Ok(())
     }
 
-    /// Called under the host graphics queue lock after submission, before window present.
-    pub fn finish(&mut self, pair: Pair, submitted: bool) -> Result<(), XrError> {
-        let release = self.release();
+    /// Ends the frame with a picture, or has the pacer show it once the card has reached `point`.
+    fn show(&mut self, state: &xr::FrameState, shown: Shown, point: u64) -> Result<(), XrError> {
+        if let Some(pacer) = &self.pacer {
+            pacer.show(shown, point);
+        } else if let Some(frames) = &mut self.frames {
+            frames.show(&self.session, state, self.blend, &self.spaces, &shown)?;
+        }
+        Ok(())
+    }
+
+    /// Called after submission, before window present, and under the lock of the session's queue unless [`Self::paced`].
+    /// `point` is where the submission ends on the clock of [`Host::reached`].
+    pub fn finish(&mut self, mut pair: Pair, submitted: bool, point: u64) -> Result<(), XrError> {
+        let ending = Instant::now();
+        let release = if self.pacer.is_some() && submitted {
+            // The pacer releases them, when the card has drawn them.
+            self.eyes.iter_mut().flatten().chain(&mut self.quad).for_each(Eye::give);
+            self.interface.give();
+            Ok(())
+        } else {
+            let _queue = self.pacer.as_ref().map(|p| (p.host.queue)());
+            self.release()
+        };
         if !submitted || release.is_err() {
-            frame::end_empty(&mut self.stream, &pair.state, self.blend)?;
+            if let Some(pacer) = &self.pacer {
+                // The images went back without a new picture in them.
+                pacer.clear();
+            }
+            self.last = None;
+            self.end_empty(&pair.state)?;
             self.counts.empty += 1;
             return release;
         }
         match pair.layer {
             Layer::Views { views, local } => {
-                self.project(&pair.state, views, local)?;
+                self.project(&pair.state, views, local, point)?;
                 self.counts.pairs += 1;
+                self.counts.work_us += pair.begun.elapsed().as_micros() as u64;
+                let shown = pair.state.predicted_display_time.as_nanos();
+                if self.shown_ns > 0 {
+                    self.counts.steps[step(shown - self.shown_ns, self.refresh_ns)] += 1;
+                }
+                let now = Instant::now();
+                if self.trace {
+                    pair.step.0[3] = tenths(pair.ready, ending);
+                    pair.step.0[4] = tenths(ending, now);
+                    pair.step.0[6] = ((shown - self.shown_ns) / 100_000) as i32;
+                    self.steps.push(pair.step);
+                    self.came = now;
+                }
+                self.shown_ns = shown;
+                if let Some(before) = self.ended.replace(now) {
+                    let gap = now.duration_since(before).as_nanos() as i64;
+                    self.counts.gaps[step(gap, self.refresh_ns)] += 1;
+                    self.counts.gap_most_ns = self.counts.gap_most_ns.max(gap);
+                }
             }
             Layer::Quad { wide, height, panel } => {
                 let quad = self.quad.as_ref().unwrap();
-                let mut pose = xr::Posef::IDENTITY;
-                pose.position.z = -QUAD_AWAY;
-                let mut layers = self.interface.layers(&self.local, None);
-                layers.extend(
-                    self.over
-                        .iter()
-                        .flat_map(|over| batteries(over, &self.interface, &self.local)),
-                );
-                let (space, pose) = if panel {
-                    (&self.local, self.interface.pose())
-                } else {
-                    (&self.space, pose)
+                let backdrop = Backdrop::Quad {
+                    chain: Arc::clone(&quad.chain),
+                    extent: quad.extent,
+                    size: xr::Extent2Df { width: wide, height },
+                    on_panel: panel,
                 };
-                frame::end_quad(
-                    &mut self.stream,
-                    &pair.state,
-                    self.blend,
-                    space,
-                    &quad.chain,
-                    quad.extent,
-                    pose,
-                    xr::Extent2Df {
-                        width: wide,
-                        height,
-                    },
-                    &layers,
-                )?;
+                self.show(&pair.state, Shown { backdrop, panel: self.interface.panel() }, point)?;
                 self.counts.quads += 1;
             }
         }
@@ -636,12 +770,31 @@ impl Display {
             return;
         }
         let c = std::mem::take(&mut self.counts);
-        tracing::info!(state = ?self.machine.state(), presents = c.presents, waits = c.waits,
+        let state = match (&self.frames, &self.pacer) {
+            (Some(frames), _) => frames.machine.state(),
+            (None, Some(pacer)) => pacer.session(),
+            (None, None) => session::SessionState::Unknown,
+        };
+        tracing::info!(?state, presents = c.presents, waits = c.waits,
             wait_ms = c.wait_us as f64 / 1000.0 / f64::from(c.waits.max(1)),
-            period_ms = c.period_ns as f64 / 1e6, empty = c.empty, missing = c.missing,
+            period_ms = c.period_ns as f64 / 1e6, empty = c.empty, flat = c.flat, lost = c.lost,
             invalid = c.invalid, quads = c.quads, held = c.held,
-            pairs = c.pairs, pairs_per_s = f64::from(c.pairs) / seconds,
+            pairs = c.pairs, pairs_per_s = f64::from(c.pairs) / seconds, refreshes = ?c.steps,
+            gaps = ?c.gaps, gap_most_ms = c.gap_most_ns as f64 / 1e6,
+            work_ms = c.work_us as f64 / 1000.0 / f64::from(c.pairs.max(1)),
             "vr.openxr: per second");
+        if let Some(pacer) = &self.pacer {
+            let e = pacer.ends();
+            let mean = |us: u64| us as f64 / 1e3 / f64::from(e.frames.max(1));
+            tracing::info!(frames_per_s = f64::from(e.frames) / seconds, empty = e.empty, wait_ms = mean(e.wait_us),
+                queue_ms = mean(e.queue_us), end_ms = mean(e.end_us), end_most_ms = e.end_most_us as f64 / 1e3,
+                gap_most_ms = e.gap_most_us as f64 / 1e3, shown_per_s = f64::from(e.pairs) / seconds, passed = e.passed,
+                shown_gaps = ?e.pair_gaps, shown_gap_most_ms = e.pair_gap_most_us as f64 / 1e3, "vr.pacer: per second");
+        }
+        if !self.steps.is_empty() {
+            tracing::info!(frames = ?std::mem::take(&mut self.steps),
+                "vr.trace: others+wait+images+record+end/period/moved, 0.1 ms");
+        }
         let h = c.heads;
         if h.tagged + h.guessed + h.without > 0 {
             let posed = f64::from((h.tagged + h.guessed).max(1));
@@ -653,22 +806,6 @@ impl Display {
         }
         self.since = Instant::now();
     }
-}
-
-/// The controllers' batteries that are asked for, on the interface's panel.
-fn batteries<'a>(
-    over: &'a overlay::Overlay,
-    panel: &interface::Interface,
-    local: &'a xr::Space,
-) -> Vec<xr::CompositionLayerQuad<'a, G>> {
-    let Some(size) = panel.size() else {
-        return Vec::new();
-    };
-    let xr::Posef {
-        orientation: q,
-        position: p,
-    } = panel.pose();
-    over.on_panel(local, ([q.x, q.y, q.z, q.w], [p.x, p.y, p.z]), size)
 }
 
 impl Drop for Display {
@@ -704,6 +841,14 @@ mod tests {
         assert_eq!(size(1500, 1200), [1500, 1200]);
         assert_eq!(size(4800, 6000), [2457, 3072]);
         assert_eq!(size(3840, 2560), [3072, 2048]);
+    }
+
+    #[test]
+    fn pairs_are_sorted_by_the_refreshes_between_them() {
+        let ms = |n: f64| (n * 1e6) as i64;
+        for (after, want) in [(11.0, 0), (22.3, 1), (30.0, 2), (44.4, 3), (900.0, 3), (0.0, 0)] {
+            assert_eq!(step(ms(after), ms(11.111)), want, "{after}");
+        }
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub mod host;
 pub mod input;
 pub mod interface;
 pub mod overlay;
+pub mod pacer;
 pub mod present;
 pub mod instance;
 pub mod refresh;

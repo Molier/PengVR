@@ -89,6 +89,8 @@ struct Tracker {
 
 static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
 static SCREEN: Mutex<Screen> = Mutex::new(Screen { eyes: None, source: None });
+/// What the lenses show of each eye's picture: closed outlines, tangents, right and up positive. Empty when not given.
+static OUTLINES: Mutex<[Vec<[f32; 2]>; 2]> = Mutex::new([const { Vec::new() }; 2]);
 static RING: Mutex<Ring> = Mutex::new(Ring::new());
 
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
@@ -154,6 +156,16 @@ pub(crate) fn lead_ms() -> f64 {
 
 pub(crate) fn set_eyes(eyes: [[f32; 4]; 2]) {
     lock(&SCREEN).eyes = Some(eyes);
+}
+
+pub(crate) fn set_outlines(outlines: [Vec<[f32; 2]>; 2]) {
+    *lock(&OUTLINES) = outlines;
+}
+
+/// `f` with both lenses' outlines; `None` when the runtime gave none.
+pub fn with_outlines<T>(f: impl FnOnce(&[Vec<[f32; 2]>; 2]) -> T) -> Option<T> {
+    let outlines = lock(&OUTLINES);
+    outlines.iter().all(|o| o.len() >= 3).then(|| f(&outlines))
 }
 
 /// The size of the title's picture, from the present that shows it.

@@ -37,3 +37,34 @@ pub fn create_single_eye<G: openxr::Graphics>(
         })
         .map_err(|r| XrError::from_call("xrCreateSwapchain", r))
 }
+
+// The crate's own calls want the swapchain for themselves, which a thread that shows its last image cannot give up.
+
+/// `xrAcquireSwapchainImage`.
+pub fn acquire<G: openxr::Graphics>(chain: &openxr::Swapchain<G>) -> Result<u32, XrError> {
+    let mut index = 0;
+    // SAFETY: a live swapchain, null for the optional info, and a place for the answer.
+    let result = unsafe { (chain.instance().fp().acquire_swapchain_image)(chain.as_raw(), std::ptr::null(), &mut index) };
+    done("xrAcquireSwapchainImage", result).map(|()| index)
+}
+
+/// `xrWaitSwapchainImage`, for as long as it takes.
+pub fn wait<G: openxr::Graphics>(chain: &openxr::Swapchain<G>) -> Result<(), XrError> {
+    let info = openxr::sys::SwapchainImageWaitInfo {
+        ty: openxr::sys::SwapchainImageWaitInfo::TYPE,
+        next: std::ptr::null(),
+        timeout: openxr::Duration::INFINITE,
+    };
+    // SAFETY: a live swapchain and a complete info.
+    done("xrWaitSwapchainImage", unsafe { (chain.instance().fp().wait_swapchain_image)(chain.as_raw(), &info) })
+}
+
+/// `xrReleaseSwapchainImage`.
+pub fn release<G: openxr::Graphics>(chain: &openxr::Swapchain<G>) -> Result<(), XrError> {
+    // SAFETY: a live swapchain, null for the optional info.
+    done("xrReleaseSwapchainImage", unsafe { (chain.instance().fp().release_swapchain_image)(chain.as_raw(), std::ptr::null()) })
+}
+
+fn done(call: &'static str, result: openxr::sys::Result) -> Result<(), XrError> {
+    if result.into_raw() >= 0 { Ok(()) } else { Err(XrError::from_call(call, result)) }
+}

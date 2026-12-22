@@ -42,6 +42,12 @@ pub struct Settings {
     pub head_pose: crate::stereo::HeadPose,
     pub camera_base: crate::stereo::CameraBase,
     pub flat_quad: bool,
+    /// The eyes' pictures only where the lenses show them, and their size against what the runtime asks for.
+    pub lens_mask: bool,
+    pub eye_scale: f32,
+    pub pacing: crate::stereo::Pacing,
+    /// `[vr] frame_trace`.
+    pub vr_trace: bool,
     pub vr_play: VrPlay,
 }
 

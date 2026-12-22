@@ -133,10 +133,14 @@ pub(crate) struct Taken {
     pub head: Option<Head>,
 }
 
-pub(crate) fn take(frame: u64) -> Option<Taken> {
-    let (depth, values, ready) = DEPTH.lock().unwrap_or_else(|e| e.into_inner()).take(frame)?;
+/// The depth `frame` was drawn with, or whether one was copied for it and did not arrive: without, the title drew no 3D.
+pub(crate) fn take(frame: u64) -> Result<Taken, bool> {
+    let mut ring = DEPTH.lock().unwrap_or_else(|e| e.into_inner());
+    let copied = ring.frames.iter().any(|p| p.title_frame <= frame);
+    let (depth, values, ready) = ring.take(frame).ok_or(copied)?;
+    drop(ring);
     let heads = HEADS.lock().unwrap_or_else(|e| e.into_inner());
     let head = heads.iter().find(|(image, _)| *image == depth.image).map(|(_, head)| *head);
     drop(heads);
-    Some(Taken { depth, values, ready, head })
+    Ok(Taken { depth, values, ready, head })
 }

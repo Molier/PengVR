@@ -156,11 +156,31 @@ pub fn cover_eyes(eyes: &[[f32; 4]; 2], aspect: f32, ipd_m: f32, margin_deg: f32
     }
     let [left, right, up, down] = needed_window(eyes, ipd_m, EDGE_NEAR_M);
     let side = left.max(right);
-    let pitch = if may_pitch { (up.atan() - down.atan()) * 0.5 } else { 0.0 };
+    cover(&[[side, up], [side, -down]], aspect, margin_deg, may_pitch)
+}
+
+/// As [`cover_eyes`] for the lenses' own outlines (each eye's, tangents, right and up positive) in place of the
+/// rectangles around them: the corners no lens shows are not drawn for.
+pub fn cover_seen(outlines: &[Vec<[f32; 2]>; 2], aspect: f32, ipd_m: f32, margin_deg: f32, may_pitch: bool) -> Option<Cover> {
+    let parallax = ipd_m * 0.5 / EDGE_NEAR_M;
+    let points: Vec<[f32; 2]> = outlines.iter().flatten().map(|&[x, y]| [x.abs() + parallax, y]).collect();
+    if points.len() < 3 || !points.as_flattened().iter().all(|tan| tan.is_finite()) {
+        return None;
+    }
+    cover(&points, aspect, margin_deg, may_pitch)
+}
+
+/// The narrowest camera of `aspect` that holds rays (right, up, 1 ahead), and their mirror images.
+fn cover(rays: &[[f32; 2]], aspect: f32, margin_deg: f32, may_pitch: bool) -> Option<Cover> {
+    if !(aspect.is_finite() && aspect > 0.0) {
+        return None;
+    }
+    let (low, high) = rays.iter().fold((f32::MAX, f32::MIN), |(low, high), ray| (low.min(ray[1]), high.max(ray[1])));
+    let pitch = if may_pitch { (high.atan() + low.atan()) * 0.5 } else { 0.0 };
     let (sin, cos) = pitch.sin_cos();
     let mut half = [0f32; 2];
-    for y in [up, -down] {
-        // The corner's ray (side, y, 1 ahead) in the pitched camera.
+    for &[side, y] in rays {
+        // The ray in the pitched camera.
         let ahead = cos + sin * y;
         if ahead <= 0.05 {
             return None;
@@ -344,6 +364,28 @@ mod tests {
         assert_eq!(cover_width_vfov_deg(&EYES, 0.0, 0.063, 3.0), None);
         assert_eq!(cover_width_vfov_deg(&[[f32::NAN; 4]; 2], 1.0, 0.063, 3.0), None);
         assert_eq!(cover_width_vfov_deg(&EYES, 0.5, 0.063, 3.0), Some(130.0));
+    }
+
+    #[test]
+    fn the_lens_alone_fits_a_narrower_picture() {
+        // Ellipses that touch each eye's edges, as lens outlines roughly are.
+        let outline = |[left, right, up, down]: [f32; 4]| -> Vec<[f32; 2]> {
+            (0..64)
+                .map(|n| (n as f32 / 64.0 * std::f32::consts::TAU).sin_cos())
+                .map(|(y, x)| [if x < 0.0 { -x * left } else { x * right }, if y < 0.0 { -y * down } else { y * up }])
+                .collect()
+        };
+        let seen = EYES.map(outline);
+        let whole = cover_eyes(&EYES, 1.5, 0.063, 1.0, true).unwrap();
+        let wide = cover_seen(&seen, 1.5, 0.063, 1.0, true).unwrap();
+        let narrow = cover_seen(&seen, 1.25, 0.063, 1.0, true).unwrap();
+        // The height decides in both, so the narrow picture loses nothing in the middle.
+        assert!((narrow.vfov_deg - wide.vfov_deg).abs() < 0.01 && narrow.vfov_deg < whole.vfov_deg + 0.01, "{wide:?} {narrow:?}");
+        // Below about 1.22 the width decides, and the picture has to open up.
+        assert!(cover_seen(&seen, 1.15, 0.063, 1.0, true).unwrap().vfov_deg > wide.vfov_deg + 3.0);
+        assert!((narrow.pitch_deg + 5.2).abs() < 0.1);
+        assert!(cover_eyes(&EYES, 1.2, 0.063, 1.0, true).unwrap().vfov_deg > whole.vfov_deg + 5.0);
+        assert_eq!(cover_seen(&[vec![], vec![]], 1.2, 0.063, 1.0, true), None);
     }
 
     /// Every pixel of both eyes must read inside the title's picture, through the matrix the warp uses.

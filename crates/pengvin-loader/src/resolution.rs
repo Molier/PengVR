@@ -147,10 +147,10 @@ pub fn common_sizes(aspect: f32) -> &'static [(u32, u32)] {
         .map_or(&[], |&(_, sizes)| sizes)
 }
 
-pub const SUPPORTED: &str = "a listed resolution, an even 16:10 (768 to 3840 wide), 3:2 (1280 to 3840 wide), or ultrawide size (720 to 2160 high, at most 7680 wide)";
+pub const SUPPORTED: &str = "a listed resolution, an even 16:10 (768 to 3840 wide), 3:2 (1280 to 3840 wide), ultrawide (720 to 2160 high, at most 7680 wide), or a headset's shape (1280 to 3840 wide, at most 2560 high, 1.15 to 1.5 times as wide as high)";
 
 pub fn supported(size: (u32, u32)) -> bool {
-    MODES.contains(&size) || native_tall(size) || wide(size) || COMMON_SIZES.iter().any(|(_, sizes)| sizes.contains(&size))
+    MODES.contains(&size) || native_tall(size) || headset_shape(size) || wide(size) || COMMON_SIZES.iter().any(|(_, sizes)| sizes.contains(&size))
 }
 
 pub fn native_tall((width, height): (u32, u32)) -> bool {
@@ -160,6 +160,17 @@ pub fn native_tall((width, height): (u32, u32)) -> bool {
 
 pub fn three_by_two((width, height): (u32, u32)) -> bool {
     (1280..=3840).contains(&width) && width.is_multiple_of(2) && u64::from(width) * 2 == u64::from(height) * 3
+}
+
+/// Between nearly square and 3:2, as both eyes of a headset together see: a wider picture is drawn for nobody. Only by
+/// name: a monitor of such a shape gets what it got before ([`automatic_output`]).
+pub fn headset_shape((width, height): (u32, u32)) -> bool {
+    (1280..=3840).contains(&width)
+        && height <= 2560
+        && width.is_multiple_of(2)
+        && height.is_multiple_of(2)
+        && u64::from(width) * 100 >= u64::from(height) * 115
+        && u64::from(width) * 2 < u64::from(height) * 3
 }
 
 /// Wider than 16:9 by more than 1% (21:9, 32:9); the title lays its UI out at 3840x2160 for it and the host keeps the UI at 16:9, centred.
@@ -848,7 +859,7 @@ static BOOT_OUTPUT: std::sync::Mutex<Option<((u32, u32), Option<usize>)>> = std:
 /// Whether the output boot wrote can move to `w`x`h` while the title runs: no more pixels than boot sized the
 /// back-buffer pool for.
 pub fn live_output_fits(w: u32, h: u32) -> bool {
-    if native_tall((w, h)) {
+    if native_tall((w, h)) || headset_shape((w, h)) {
         return false;
     }
     BOOT_OUTPUT
@@ -991,6 +1002,16 @@ pub unsafe fn apply_asked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_headset_shape_lies_between_nearly_square_and_three_by_two() {
+        for size in [(3072, 2560), (3200, 2560), (2400, 2000), (1536, 1280)] {
+            assert!(headset_shape(size) && supported(size) && !native_tall(size), "{size:?}");
+        }
+        for size in [(2560, 2560), (3840, 2560), (3073, 2560), (3840, 2800), (1024, 800)] {
+            assert!(!headset_shape(size), "{size:?}");
+        }
+    }
 
     #[test]
     fn a_series_s_back_buffer_pool_never_falls_below_its_stock_size() {

@@ -99,12 +99,16 @@ pub enum CameraFov {
     Eyes,
     /// All of both eyes. With the head on the camera it is also pitched to the middle of their height.
     Whole,
+    /// As `Whole`, but only what the lenses show of it: the corners of the eyes' pictures stay black. Lets a picture only
+    /// about 1.25 times as wide as high hold everything.
+    Lens,
 }
 
 pengvin_core::choices!(CameraFov {
     CameraFov::Title => "Title default",
     CameraFov::Eyes => "Both eyes' width",
     CameraFov::Whole => "All of both eyes",
+    CameraFov::Lens => "All the lenses show",
 });
 
 /// `[vr] head_pose`: what of the head goes on the title's camera.
@@ -149,6 +153,22 @@ pengvin_core::choices!(Aim {
     Aim::Title => "Right stick",
     Aim::Head => "Head",
     Aim::Hand => "Gun hand",
+});
+
+/// `[vr] pacing`: who runs the headset's frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pacing {
+    /// Each present of the title is a frame of the headset, and waits for it.
+    #[default]
+    Title,
+    /// A thread of its own at the headset's rate, showing the newest pair.
+    Refresh,
+}
+
+pengvin_core::choices!(Pacing {
+    Pacing::Title => "The title's frames",
+    Pacing::Refresh => "The headset's refresh",
 });
 
 /// `[vr] camera_base`: what of the title's camera the head is added to.

@@ -1851,7 +1851,7 @@ impl SwapchainPresenter {
                 signals.push(info(done_sig.0, done_sig.1));
             }
         }
-        if let Some(frame) = &xr { frame.add_wait(&mut waits, wait_info); }
+        if let Some(frame) = &xr { frame.add_wait(&mut waits, wait_info); frame.add_signal(&mut signals, signal_info); }
         let waits = if waits.is_empty() { std::slice::from_ref(&wait_info) } else { waits.as_slice() };
         let signals = if signals.is_empty() { std::slice::from_ref(&signal_info) } else { signals.as_slice() };
         let submit = VkSubmitInfo2 {

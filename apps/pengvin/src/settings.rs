@@ -1154,10 +1154,10 @@ pengvin_core::section! {
         #[help = "Largest per-eye shift searched, in output pixels (at most 256)."]
         pub late_split_max_px: u32 = 96,
         #[title = "Camera field of view"]
-        #[help = "With openxr on, eyes makes the title draw as wide as both eyes see, and the output's shape decides the height; whole draws all they see, best with head_pose on and a 3:2 output. With title the picture is a small window."]
+        #[help = "With openxr on, eyes makes the title draw as wide as both eyes see, and the output's shape decides the height; whole draws all they see, best with head_pose on and a 3:2 output; lens leaves out the corners the lenses hide, for an output 1.25 times as wide as high. With title the picture is a small window."]
         pub camera_fov: pengvin_loader::stereo::CameraFov = pengvin_loader::stereo::CameraFov::Title,
         #[title = "Camera margin (degrees)"]
-        #[help = "Drawn beyond what the eyes see on each side, for the head turning while a frame is made. Used with camera_fov eyes and whole."]
+        #[help = "Drawn beyond what the eyes see on each side, for the head turning while a frame is made. Used with camera_fov eyes, whole and lens."]
         pub camera_margin_deg: f32 = 3.0,
         #[title = "Head on the camera"]
         #[help = "With openxr on and late_split sbs, turns (rotation) or turns and moves (full) the title's camera with the head. Aiming stays with the title's own camera."]
@@ -1222,6 +1222,18 @@ pengvin_core::section! {
         #[title = "Controller batteries"]
         #[help = "Shows both batteries under the interface's panel, in menus and wheels and whenever one is low. Needs interface_deg."]
         pub battery: bool = false,
+        #[title = "Only what the lenses show"]
+        #[help = "With openxr on, leaves the corners the lenses hide out of the eyes' pictures. Costs nothing to look at and saves the card their warp."]
+        pub lens_mask: bool = false,
+        #[title = "Eye picture size"]
+        #[help = "The eyes' pictures' width and height against what the headset asks for, 0.5 to 1. Less costs less, and shows less once it is coarser than the output."]
+        pub eye_scale: f32 = 1.0,
+        #[title = "Headset pacing"]
+        #[help = "refresh runs the headset's frames on a thread of their own at its refresh rate, showing the newest pair, so that the title never waits for the headset. title makes every present of the title a frame of the headset."]
+        pub pacing: pengvin_loader::stereo::Pacing = pengvin_loader::stereo::Pacing::Title,
+        #[title = "Trace the headset's frames"]
+        #[help = "Logs once a second where every frame's time went: the runtime's calls, our own work, the rest."]
+        pub frame_trace: bool = false,
     }
     maps {
         pub bindings: BTreeMap<VrControl, VrSends>,
@@ -2179,6 +2191,10 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             fine_haptics: s.vr.fine_haptics,
             battery: s.vr.battery,
         },
+        lens_mask: s.vr.lens_mask,
+        eye_scale: s.vr.eye_scale,
+        pacing: s.vr.pacing,
+        vr_trace: s.vr.frame_trace,
     };
     (loader, fly)
 }
@@ -3063,6 +3079,13 @@ mod tests {
         }
         let loader = loader_settings(&settings).0;
         assert_eq!((loader.camera_fov, loader.late_split_ipd_mm), (CameraFov::Whole, 0.0));
+        assert_eq!((loader.lens_mask, loader.eye_scale), (false, 1.0));
+        for text in ["vr.camera_fov=lens", "vr.lens_mask=true", "vr.eye_scale=0.85"] {
+            let flag = Flag::set(text).expect("vr eye flag parses");
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+        }
+        let loader = loader_settings(&settings).0;
+        assert_eq!((loader.camera_fov, loader.lens_mask, loader.eye_scale), (CameraFov::Lens, true, 0.85));
     }
 
     #[test]

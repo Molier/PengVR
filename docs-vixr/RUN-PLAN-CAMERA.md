@@ -24,7 +24,7 @@ grep -hE 'vr\.(camera|head|openxr)|gameplay fov' logs/*.console.log "$root"/stat
 |---|---|---|---|
 | c0 | As before: a window fixed to the head | no `vr.camera: hooked`, pairs as before | The warp's new matrix is wrong: compare `to_source` with XR-PRESENT's rectangle |
 | c1 | The picture fills the width, a black strip below, still fixed to the head | `vr.camera: hooked`, `drawn_vfov_deg` equals `vfov_deg`, about 95 | See below |
-| c2 | Menus and loading on a flat screen ahead | `first flat picture`, `quads` above 0 in menus and 0 in play | `quads` but black: check `transfer` and `source`. Quads flashing in play: `missing` frames |
+| c2 | Menus and loading on a flat screen ahead | `first flat picture`, `quads` above 0 in menus and 0 in play | `quads` but black: check `transfer` and `source`. Quads flashing in play: `lost` frames |
 | c3 | The world stands still when the head turns | `posed` equals `frames`, `tagged` equals pairs, `guessed` 0 | See below |
 | c4 | Leaning moves the viewpoint, near things shift more | `head_at` in metres, 0.1 for a 10 cm lean | World swims: scale. Hair off heads: known gap |
 | c5 | Less black below | `drawn_vfov_deg` about 104 | Broken UI or no start: go back to 2560x1440 |
