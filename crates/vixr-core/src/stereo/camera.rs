@@ -133,11 +133,53 @@ pub fn cover_width_vfov_deg(eyes: &[[f32; 4]; 2], aspect: f32, ipd_m: f32, margi
     (aspect > 0.0 && tan.is_finite() && tan > 0.0).then(|| (2.0 * tan.atan()).to_degrees().clamp(VFOV_DEG[0], VFOV_DEG[1]))
 }
 
-/// How much of the eyes' height above and below straight ahead a picture of `vfov_deg` holds, 0 to 1 each.
-pub fn held_height(eyes: &[[f32; 4]; 2], vfov_deg: f32) -> [f32; 2] {
-    let window = needed_window(eyes, 0.0, EDGE_NEAR_M);
-    let half = vfov_deg * 0.5;
-    [window[2], window[3]].map(|tan| (half / tan.atan().to_degrees().max(1.0)).min(1.0))
+/// A symmetric camera for both eyes: its vertical field of view, and how far it is pitched up from the head.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cover {
+    pub vfov_deg: f32,
+    pub pitch_deg: f32,
+}
+
+/// The narrowest camera of `aspect` that holds all of both eyes, `margin_deg` more on every side, and the parallax at
+/// the outer edges. An eye reaches further down than up and the title draws symmetric views only, so with `may_pitch`
+/// the camera is pitched to the middle; the warp takes the pitch out again as it does a head turn. A pitch leaves the
+/// line between the eyes along the picture's rows, so the depth shift stays horizontal.
+pub fn cover_eyes(eyes: &[[f32; 4]; 2], aspect: f32, ipd_m: f32, margin_deg: f32, may_pitch: bool) -> Option<Cover> {
+    if !eyes.as_flattened().iter().all(|tan| tan.is_finite()) || !(aspect.is_finite() && aspect > 0.0) {
+        return None;
+    }
+    let [left, right, up, down] = needed_window(eyes, ipd_m, EDGE_NEAR_M);
+    let side = left.max(right);
+    let pitch = if may_pitch { (up.atan() - down.atan()) * 0.5 } else { 0.0 };
+    let (sin, cos) = pitch.sin_cos();
+    let mut half = [0f32; 2];
+    for y in [up, -down] {
+        // The corner's ray (side, y, 1 ahead) in the pitched camera.
+        let ahead = cos + sin * y;
+        if ahead <= 0.05 {
+            return None;
+        }
+        half[0] = half[0].max(side / ahead);
+        half[1] = half[1].max(((cos * y - sin) / ahead).abs());
+    }
+    let margin = margin_deg.max(0.0).to_radians();
+    let [x, y] = half.map(|tan| (tan.atan() + margin).min(85f32.to_radians()).tan());
+    let vfov_deg = (2.0 * y.max(x / aspect).atan()).to_degrees();
+    (vfov_deg > 0.0).then(|| Cover { vfov_deg: vfov_deg.clamp(VFOV_DEG[0], VFOV_DEG[1]), pitch_deg: pitch.to_degrees() })
+}
+
+/// The head's orientation for a camera pitched up from it by `pitch_deg`.
+pub fn pitched(head: [f32; 4], pitch_deg: f32) -> [f32; 4] {
+    let (sin, cos) = (pitch_deg.to_radians() * 0.5).sin_cos();
+    qnorm(qmul(head, [sin, 0.0, 0.0, cos]))
+}
+
+/// How much of the eyes' height above and below straight ahead the camera holds, 0 to 1 each.
+pub fn held_height(eyes: &[[f32; 4]; 2], cover: Cover) -> [f32; 2] {
+    let [_, _, up, down] = needed_window(eyes, 0.0, EDGE_NEAR_M);
+    let half = cover.vfov_deg * 0.5;
+    [(up, half + cover.pitch_deg), (down, half - cover.pitch_deg)]
+        .map(|(tan, held)| (held / tan.atan().to_degrees().max(1.0)).clamp(0.0, 1.0))
 }
 
 #[cfg(test)]
@@ -291,10 +333,42 @@ mod tests {
         }
         let wide = cover_width_vfov_deg(&EYES, 16.0 / 9.0, 0.063, 3.0).unwrap();
         assert!((91.0..95.0).contains(&wide), "{wide}");
-        let [up, down] = held_height(&EYES, wide);
+        let [up, down] = held_height(&EYES, Cover { vfov_deg: wide, pitch_deg: 0.0 });
         assert!((0.90..0.97).contains(&up) && (0.75..0.82).contains(&down), "{up} {down}");
         assert_eq!(cover_width_vfov_deg(&EYES, 0.0, 0.063, 3.0), None);
         assert_eq!(cover_width_vfov_deg(&[[f32::NAN; 4]; 2], 1.0, 0.063, 3.0), None);
         assert_eq!(cover_width_vfov_deg(&EYES, 0.5, 0.063, 3.0), Some(130.0));
+    }
+
+    /// Every pixel of both eyes must read inside the title's picture, through the matrix the warp uses.
+    #[test]
+    fn a_pitched_camera_holds_every_corner_of_both_eyes() {
+        use crate::stereo::late_split::eye_homography;
+        use crate::stereo::orient::dst_to_src;
+        for (source, may_pitch) in [([3840u32, 2560u32], true), ([2560, 1440], true), ([3840, 2560], false)] {
+            let aspect = source[0] as f32 / source[1] as f32;
+            let cover = cover_eyes(&EYES, aspect, 0.063, 1.0, may_pitch).unwrap();
+            assert_eq!(held_height(&EYES, cover), [1.0, 1.0]);
+            let focal = source[1] as f32 * 0.5 / (cover.vfov_deg.to_radians() * 0.5).tan();
+            // Any head: only the difference counts.
+            let head = turn([0.6, 0.8, 0.0], 40.0);
+            let to_camera = dst_to_src(pitched(head, cover.pitch_deg), head);
+            for eye in EYES {
+                let m = eye_homography(source, focal, eye, [3036, 3036], to_camera).unwrap();
+                for (x, y) in [(0.0, 0.0), (3036.0, 0.0), (0.0, 3036.0), (3036.0, 3036.0), (1518.0, 0.0), (1518.0, 3036.0)] {
+                    let [u, v, w] = [0, 1, 2].map(|r| m[r][0] * x + m[r][1] * y + m[r][2]);
+                    assert!(w > 0.0);
+                    let at = [u / w, v / w];
+                    assert!(at[0] > 0.0 && at[0] < source[0] as f32, "{source:?} {at:?}");
+                    assert!(at[1] > 0.0 && at[1] < source[1] as f32, "{source:?} {at:?}");
+                }
+            }
+        }
+        let with = cover_eyes(&EYES, 1.5, 0.063, 1.0, true).unwrap();
+        let without = cover_eyes(&EYES, 1.5, 0.063, 1.0, false).unwrap();
+        assert!((with.pitch_deg + 5.2).abs() < 0.1 && (with.vfov_deg - 111.5).abs() < 0.2, "{with:?}");
+        assert!(without.vfov_deg > with.vfov_deg + 9.0, "{without:?}");
+        assert_eq!(cover_eyes(&[[f32::NAN; 4]; 2], 1.5, 0.063, 1.0, true), None);
+        assert_eq!(cover_eyes(&EYES, 0.0, 0.063, 1.0, true), None);
     }
 }
