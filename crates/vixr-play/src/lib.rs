@@ -112,6 +112,8 @@ struct Pad {
     view_steps: u32,
     view_asked: Option<Instant>,
     playing_since: Option<Instant>,
+    /// First person was shown when play was last settled: a save loaded since then comes up in its own view.
+    was_first: bool,
     idle: Option<IdleKeepalive>,
     nudge: f32,
     nudge_until: f32,
@@ -718,7 +720,18 @@ impl State {
     }
 }
 
-/// Presses View's camera step until the title shows first person: once a session, when play has gone on a while.
+/// Whether first person is to be asked for again: play came back from a gap (a save loaded, a scene) in another view than
+/// it was left in. A view changed in the middle of play is the player's own choice.
+fn lost_first(was_first: &mut bool, shown: Option<bool>, playing: Duration) -> bool {
+    const SETTLED: Duration = Duration::from_secs(6);
+    if shown == Some(true) || shown == Some(false) && playing >= SETTLED {
+        *was_first = shown == Some(true);
+    }
+    *was_first && shown == Some(false)
+}
+
+/// Presses View's camera step until the title shows first person, when play has gone on a while: at the start, and after
+/// a gap in play that lost it.
 fn start_in_first_person(play: &VrPlay, menu: bool) {
     const STEPS: u32 = 8;
     if !play.first_person_start {
@@ -729,16 +742,25 @@ fn start_in_first_person(play: &VrPlay, menu: bool) {
         if !live {
             s.pad.playing_since = None;
         }
-        if s.pad.view_steps >= STEPS || !live {
-            return;
-        }
-        if first_person::shown() == Some(true) {
-            tracing::info!(steps = s.pad.view_steps, "vr.play: in first person");
-            s.pad.view_steps = STEPS;
+        if !live {
             return;
         }
         let now = Instant::now();
         let playing = now.duration_since(*s.pad.playing_since.get_or_insert(now));
+        let shown = first_person::shown();
+        if s.pad.view_steps >= STEPS {
+            if !lost_first(&mut s.pad.was_first, shown, playing) {
+                return;
+            }
+            tracing::info!("vr.play: play came back in another view: first person again");
+            s.pad.was_first = false;
+            s.pad.view_steps = 0;
+        }
+        if shown == Some(true) {
+            tracing::info!(steps = s.pad.view_steps, "vr.play: in first person");
+            s.pad.view_steps = STEPS;
+            return;
+        }
         let waited = s.pad.view_asked.is_none_or(|at| at.elapsed() >= Duration::from_millis(900));
         if playing >= Duration::from_secs(2) && waited {
             keyboard_events::ask_view_step();
@@ -775,6 +797,19 @@ fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loaded_save_goes_back_to_first_person_and_a_chosen_view_stays() {
+        let (early, late) = (Duration::from_secs(1), Duration::from_secs(20));
+        let mut was = false;
+        assert!(!lost_first(&mut was, Some(true), late));
+        // A save loads: another view, soon after play came back.
+        assert!(!lost_first(&mut was, None, early));
+        assert!(lost_first(&mut was, Some(false), early));
+        // Changed in the middle of play, and still so after the next gap.
+        assert!(!lost_first(&mut was, Some(false), late));
+        assert!(!lost_first(&mut was, Some(false), early));
+    }
 
     #[test]
     fn without_controllers_nothing_changes() {
