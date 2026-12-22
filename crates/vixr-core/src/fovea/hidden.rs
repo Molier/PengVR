@@ -75,6 +75,47 @@ pub fn hidden_in(f: &Fov, v: Visible, x: f32, y: f32) -> bool {
         }
     }
 }
+/// The part of a `size` picture an outline shows, as rectangles of `cell`-pixel cells (first column, first row,
+/// columns, rows), one for every `rows` rows that has any; `margin` pixels more on every side. `fov` is what the picture
+/// spans. An outline that is no polygon shows it all.
+pub fn shown_bands(outline: &[[f32; 2]], fov: &Fov, size: [u32; 2], cell: u32, rows: u32, margin: f32) -> Vec<[u32; 4]> {
+    let cells = size.map(|n| n.div_ceil(cell));
+    let (wide, high) = (fov.right - fov.left, fov.up - fov.down);
+    if outline.len() < 3 || !(wide > 0.0) || !(high > 0.0) || outline.iter().flatten().any(|t| !t.is_finite()) {
+        return vec![[0, 0, cells[0], cells[1]]];
+    }
+    let points: Vec<[f32; 2]> = outline
+        .iter()
+        .map(|&[x, y]| [(x - fov.left) / wide * size[0] as f32, (fov.up - y) / high * size[1] as f32])
+        .collect();
+    let mut bands = Vec::new();
+    for first in (0..cells[1]).step_by(rows.max(1) as usize) {
+        let count = rows.max(1).min(cells[1] - first);
+        let (top, bottom) = ((first * cell) as f32 - margin, ((first + count) * cell) as f32 + margin);
+        // Where each edge runs within the band: its ends, moved along it onto the band's.
+        let (mut low, mut high) = (f32::MAX, f32::MIN);
+        for (n, &a) in points.iter().enumerate() {
+            let b = points[(n + 1) % points.len()];
+            if a[1].max(b[1]) < top || a[1].min(b[1]) > bottom {
+                continue;
+            }
+            for (from, to) in [(a, b), (b, a)] {
+                let y = from[1].clamp(top, bottom);
+                let along = if to[1] == from[1] { 0.0 } else { (y - from[1]) / (to[1] - from[1]) };
+                let x = from[0] + (to[0] - from[0]) * along;
+                (low, high) = (low.min(x), high.max(x));
+            }
+        }
+        if low > high {
+            continue;
+        }
+        let from = ((low - margin).max(0.0) as u32 / cell).min(cells[0] - 1);
+        let to = ((high + margin).max(0.0) as u32).div_ceil(cell).clamp(from + 1, cells[0]);
+        bands.push([from, first, to - from, count]);
+    }
+    bands
+}
+
 /// The rectangles of `cell`-pixel cells hidden in full whose neighbours within `margin` cells are hidden too, for a
 /// width x height target rendering the window `rendered`; rows with identical runs merged.
 pub fn build_rects(
@@ -312,6 +353,33 @@ mod tests {
             up: t,
             down: -t,
         }
+    }
+
+    #[test]
+    fn the_bands_hold_everything_inside_the_outline_and_little_else() {
+        let fov = Fov { left: -1.6755, right: 1.2054, up: 1.1723, down: -1.7265 };
+        let outline: Vec<[f32; 2]> = (0..64)
+            .map(|n| (n as f32 / 64.0 * std::f32::consts::TAU).sin_cos())
+            .map(|(y, x)| [if x < 0.0 { -x * fov.left } else { x * fov.right }, if y < 0.0 { -y * fov.down } else { y * fov.up }])
+            .collect();
+        let size = [3036u32, 3036];
+        let bands = shown_bands(&outline, &fov, size, 8, 8, 0.0);
+        let held = |x: u32, y: u32| {
+            bands.iter().any(|b| (b[0]..b[0] + b[2]).contains(&(x / 8)) && (b[1]..b[1] + b[3]).contains(&(y / 8)))
+        };
+        for y in (0..size[1]).step_by(37) {
+            for x in (0..size[0]).step_by(37) {
+                let tan = [
+                    fov.left + (x as f32 + 0.5) / 3036.0 * (fov.right - fov.left),
+                    fov.up - (y as f32 + 0.5) / 3036.0 * (fov.up - fov.down),
+                ];
+                assert!(held(x, y) || !inside_polygon(&outline, tan[0], tan[1]), "{x} {y}");
+            }
+        }
+        let share = |bands: &[[u32; 4]]| bands.iter().map(|b| b[2] * b[3]).sum::<u32>() as f32 / (380.0 * 380.0);
+        assert!((0.78..0.82).contains(&share(&bands)), "{}", share(&bands));
+        assert!(share(&shown_bands(&outline, &fov, size, 8, 8, 64.0)) < 0.88);
+        assert_eq!(shown_bands(&[], &fov, size, 8, 8, 0.0), [[0, 0, 380, 380]]);
     }
 
     #[test]

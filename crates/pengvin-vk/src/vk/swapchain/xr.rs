@@ -6,6 +6,7 @@ use crate::vk::dlssg::{self, OwnImage, Prepare, barrier, image_barrier, xr_depth
 use crate::vk::ffi::*;
 use pengvin_loader::stereo::LateSplit;
 use pengvin_probe::MutexGuard;
+pub use pengvin_xr::head::with_outlines;
 pub use pengvin_xr::present::Target;
 use pengvin_xr::present::{Content, Display, Pair, Work};
 use std::sync::{Arc, OnceLock};
@@ -75,6 +76,7 @@ impl Resources {
             Some(Err(lost)) => (None, lost),
             None => (None, false),
         };
+        display.eye_scale = settings.eye_scale;
         let content = match (&taken, settings.late_split) {
             (Some(taken), _) => {
                 pengvin_xr::head::set_source(source);
@@ -131,20 +133,29 @@ impl Resources {
         targets: &[(Target, Option<Eye>)],
         record: impl Fn(Target, Option<Eye>, VkImageView) -> Result<(), &'static str>,
     ) -> Result<(), String> {
-        if self.scratch.is_none() {
+        let made = self.scratch.is_none();
+        if made {
             // Any target fits: a frame in flight may still read the image, so it is never replaced.
             let size = [pengvin_xr::present::MAX_SIDE; 2];
             self.scratch = Some(OwnImage::new(
                 ctx,
                 size,
                 VK_FORMAT_R16G16B16A16_SFLOAT,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                 VK_IMAGE_ASPECT_COLOR_BIT,
                 "XR eye",
             )?);
         }
         let scratch = self.scratch.as_ref().unwrap();
         barrier(ctx, cmd, scratch.to_general().as_slice());
+        if made {
+            // What no warp writes, the corners the lenses hide, is black.
+            // SAFETY: the command buffer records outside a render pass, and the image is in GENERAL.
+            unsafe {
+                (ctx.dev.cmd_clear_color_image)(cmd, scratch.image, VK_IMAGE_LAYOUT_GENERAL, &[0.0, 0.0, 0.0, 1.0], 1, &scratch.range());
+            }
+            barrier(ctx, cmd, &[]);
+        }
         for &(target, eye) in targets {
             record(target, eye, scratch.view)?;
             let layout = |from, to| image_barrier(target.image, dlssg::COLOUR, from, to);

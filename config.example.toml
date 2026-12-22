@@ -52,3 +52,5 @@
 # head_pose = "rotation"         # with late_split = "sbs": "off" (picture fixed to the head), "rotation" or "full" (position too); default: "off"
 # camera_base = "pitch"          # the head is added to the title camera's heading ("level"), heading and pitch ("pitch") or all ("full"); default: "level"
 # flat_quad = true               # shows menus and loading screens in the headset as a flat screen; default: false
+# lens_mask = true               # leaves the corners the lenses hide out of the eyes' pictures; default: false
+# eye_scale = 0.85               # the eyes' pictures' width and height against what the headset asks for, 0.5 to 1; default: 1

@@ -183,6 +183,9 @@ struct Counts {
     period_ns: i64,
     /// Pairs by how many refreshes after the one before they are to be shown: 1, 2, 3, more.
     steps: [u32; 4],
+    /// The same by the time that really passed between their ends, and the longest of it.
+    gaps: [u32; 4],
+    gap_most_ns: i64,
     /// From the wait's return to the pair's end.
     work_us: u64,
     heads: Heads,
@@ -223,6 +226,9 @@ pub struct Display {
     /// The display time of the last pair, and the shortest period the runtime has named: the refresh.
     shown_ns: i64,
     refresh_ns: i64,
+    ended: Option<Instant>,
+    /// Of the size the runtime asks for; read when the eyes' images are made.
+    pub eye_scale: f32,
 }
 
 pub struct Pair {
@@ -287,6 +293,8 @@ impl Binding {
             idle_since: None,
             shown_ns: 0,
             refresh_ns: i64::MAX,
+            ended: None,
+            eye_scale: 1.0,
         })
     }
 }
@@ -377,8 +385,11 @@ impl Display {
     ) -> Result<(Work, Layer), XrError> {
         if self.eyes.is_none() {
             let format = self.swapchain_format()?;
+            let scale = if self.eye_scale.is_finite() { self.eye_scale.clamp(0.5, 1.0) } else { 1.0 };
+            let part = |n: u32| (n as f32 * scale / 4.0).round() as u32 * 4;
             let [left, right] = self.configs.map(|c| {
-                size(c.recommended_image_rect_width, c.recommended_image_rect_height)
+                let full = size(c.recommended_image_rect_width, c.recommended_image_rect_height);
+                if scale < 1.0 { full.map(part) } else { full }
             });
             self.eyes = Some([
                 Eye::new(&self.session, format, left)?,
@@ -574,6 +585,12 @@ impl Display {
                     self.counts.steps[step(shown - self.shown_ns, self.refresh_ns)] += 1;
                 }
                 self.shown_ns = shown;
+                let now = Instant::now();
+                if let Some(before) = self.ended.replace(now) {
+                    let gap = now.duration_since(before).as_nanos() as i64;
+                    self.counts.gaps[step(gap, self.refresh_ns)] += 1;
+                    self.counts.gap_most_ns = self.counts.gap_most_ns.max(gap);
+                }
             }
             Layer::Quad { height } => {
                 let quad = self.quad.as_ref().unwrap();
@@ -606,6 +623,7 @@ impl Display {
             period_ms = c.period_ns as f64 / 1e6, empty = c.empty, flat = c.flat, lost = c.lost,
             invalid = c.invalid, quads = c.quads, held = c.held,
             pairs = c.pairs, pairs_per_s = f64::from(c.pairs) / seconds, refreshes = ?c.steps,
+            gaps = ?c.gaps, gap_most_ms = c.gap_most_ns as f64 / 1e6,
             work_ms = c.work_us as f64 / 1000.0 / f64::from(c.pairs.max(1)),
             "vr.openxr: per second");
         let h = c.heads;

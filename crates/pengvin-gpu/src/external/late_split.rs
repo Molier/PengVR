@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use pengvin_loader::stereo::{LateSplit, LateSplitHoles};
+use vixr_core::fovea::hidden::{Fov, shown_bands};
 use vixr_core::stereo::late_split::{self as maths, Projection};
 
 use super::{DXGI_R16G16B16A16_FLOAT, DXGI_R32_UINT, Upscale, VK_E5B9G9R9_UFLOAT, blit, handle, own_image};
@@ -43,6 +44,7 @@ struct Push {
     white: f32,
     to_source: [[f32; 4]; 3],
     jitter: [f32; 2],
+    first: [u32; 2],
 }
 
 /// The title's projection for the upscaling about to be recorded, set by the upscaler's HLE.
@@ -123,6 +125,7 @@ fn plan(
         white: 0.0,
         to_source: [[0.0; 4]; 3],
         jitter: [0.0; 2],
+        first: [0; 2],
     };
     Ok((push, w))
 }
@@ -266,7 +269,7 @@ fn try_record(
         .ok_or("no image of our own for the eye")?;
     let depth_view = depth.depth_view.unwrap_or(depth.default_view);
     let eye_view = eye.typed_storage_view().map_err(|_| "no storage view of the eye")?;
-    dispatch(args.cmd, colour.default_view, depth_view, eye_view, &push)?;
+    dispatch(args.cmd, colour.default_view, depth_view, eye_view, &push, &[])?;
     if out.format == VK_E5B9G9R9_UFLOAT {
         let packed = own_image(out.width, out.height, DXGI_R32_UINT, "the packed RGB9E5 output")
             .ok_or("no image for packing RGB9E5")?;
@@ -312,7 +315,8 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     };
     push.white = crate::vk::hdr_settings::settings().ui_white;
     let depth = warp.eye.map_or(image.default_view, |eye| eye.depth);
-    dispatch(warp.cmd, image.default_view, depth, warp.output, &push)?;
+    let bands = warp.eye.as_ref().map_or_else(Vec::new, |eye| shown(eye, &warp.target));
+    dispatch(warp.cmd, image.default_view, depth, warp.output, &push, &bands)?;
     static FIRST: [OnceLock<()>; 3] = [const { OnceLock::new() }; 3];
     match warp.eye {
         Some(eye) => {
@@ -329,6 +333,26 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+/// The groups the lens shows (`vr.lens_mask`), with some degrees more for the head turning after the warp; empty for all.
+fn shown(eye: &xr::Eye, target: &xr::Target) -> Vec<[u32; 4]> {
+    const MARGIN: f32 = 0.03;
+    if !pengvin_loader::settings::settings().lens_mask {
+        return Vec::new();
+    }
+    let [left, right, up, down] = target.tangents;
+    let fov = Fov { left, right, up, down };
+    let bands = xr::with_outlines(|outlines| {
+        shown_bands(&outlines[usize::from(eye.sign > 0.0)], &fov, target.size, GROUP, 8, MARGIN * target.size[0] as f32)
+    })
+    .unwrap_or_default();
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        let all = target.size[0].div_ceil(GROUP) * target.size[1].div_ceil(GROUP);
+        tracing::info!(bands = bands.len(), groups = bands.iter().map(|b| b[2] * b[3]).sum::<u32>(), all, "vr.openxr: what the warp makes of an eye");
+    }
+    bands
 }
 
 fn eye_push(eye: &xr::Eye, source: [u32; 2], target: &xr::Target) -> Result<Push, &'static str> {
@@ -372,6 +396,7 @@ fn flat_push(source: [u32; 2], out: [u32; 2]) -> Push {
         white: 0.0,
         to_source: [[scale(0), 0.0, 0.0, 0.0], [0.0, scale(1), 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
         jitter: [0.0; 2],
+        first: [0; 2],
     }
 }
 
@@ -515,6 +540,7 @@ fn dispatch(
     depth: VkImageView,
     eye_view: VkImageView,
     push: &Push,
+    bands: &[[u32; 4]],
 ) -> Result<(), &'static str> {
     let p = pipeline()?;
     let vk = backend::get().ok_or("no Vulkan backend")?;
@@ -548,15 +574,19 @@ fn dispatch(
     unsafe {
         (ctx.dev.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
         push_set(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, writes.len() as u32, writes.as_ptr());
-        (ctx.dev.cmd_push_constants)(
-            cmd,
-            p.layout,
-            VK_SHADER_STAGE_COMPUTE_BIT,
-            0,
-            size_of::<Push>() as u32,
-            (push as *const Push).cast(),
-        );
-        (ctx.dev.cmd_dispatch)(cmd, push.out_size[0].div_ceil(GROUP), push.out_size[1].div_ceil(GROUP), 1);
+        let whole = [[0, 0, push.out_size[0].div_ceil(GROUP), push.out_size[1].div_ceil(GROUP)]];
+        for &[x, y, wide, high] in if bands.is_empty() { &whole } else { bands } {
+            let push = Push { first: [x, y], ..*push };
+            (ctx.dev.cmd_push_constants)(
+                cmd,
+                p.layout,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                size_of::<Push>() as u32,
+                (&raw const push).cast(),
+            );
+            (ctx.dev.cmd_dispatch)(cmd, wide, high, 1);
+        }
     }
     Ok(())
 }
@@ -616,7 +646,8 @@ mod tests {
     #[test]
     fn push_layout_matches_the_shader() {
         // Vulkan promises 128 bytes of push constants.
-        assert_eq!(size_of::<Push>(), 120);
+        assert_eq!(size_of::<Push>(), 128);
+        assert_eq!(std::mem::offset_of!(Push, first), 120);
         assert_eq!(std::mem::offset_of!(Push, source_size), 40);
         assert_eq!(std::mem::offset_of!(Push, to_source), 64);
         assert_eq!(std::mem::offset_of!(Push, jitter), 112);

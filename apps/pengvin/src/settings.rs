@@ -1168,6 +1168,12 @@ pengvin_core::section! {
         #[title = "Menus as a flat screen"]
         #[help = "With openxr on and late_split sbs, shows frames without a 3D picture as a screen two metres ahead."]
         pub flat_quad: bool = false,
+        #[title = "Only what the lenses show"]
+        #[help = "With openxr on, leaves the corners the lenses hide out of the eyes' pictures. Costs nothing to look at and saves the card their warp."]
+        pub lens_mask: bool = false,
+        #[title = "Eye picture size"]
+        #[help = "The eyes' pictures' width and height against what the headset asks for, 0.5 to 1. Less costs less, and shows less once it is coarser than the output."]
+        pub eye_scale: f32 = 1.0,
     }
 }
 
@@ -2053,6 +2059,8 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         head_pose: s.vr.head_pose,
         camera_base: s.vr.camera_base,
         flat_quad: s.vr.flat_quad,
+        lens_mask: s.vr.lens_mask,
+        eye_scale: s.vr.eye_scale,
     };
     (loader, fly)
 }
@@ -2877,6 +2885,13 @@ mod tests {
         }
         let loader = loader_settings(&settings).0;
         assert_eq!((loader.camera_fov, loader.late_split_ipd_mm), (CameraFov::Whole, 0.0));
+        assert_eq!((loader.lens_mask, loader.eye_scale), (false, 1.0));
+        for text in ["vr.camera_fov=lens", "vr.lens_mask=true", "vr.eye_scale=0.85"] {
+            let flag = Flag::set(text).expect("vr eye flag parses");
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+        }
+        let loader = loader_settings(&settings).0;
+        assert_eq!((loader.camera_fov, loader.lens_mask, loader.eye_scale), (CameraFov::Lens, true, 0.85));
     }
 
     #[test]
