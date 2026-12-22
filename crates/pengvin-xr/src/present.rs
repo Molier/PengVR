@@ -115,6 +115,10 @@ fn outlines(session: &xr::Session<G>) -> [Vec<[f32; 2]>; 2] {
     if session.instance().exts().khr_visibility_mask.is_none() {
         return Default::default();
     }
+    for kind in [xr::VisibilityMaskTypeKHR::HIDDEN_TRIANGLE_MESH, xr::VisibilityMaskTypeKHR::VISIBLE_TRIANGLE_MESH, xr::VisibilityMaskTypeKHR::LINE_LOOP] {
+        let mask = session.get_visibility_mask_khr(views::VIEW_TYPE, 0, kind).map(|m| (m.vertices.len(), m.indices.len()));
+        tracing::info!(?kind, ?mask, "vr.openxr: a lens mesh of the runtime, points and corners");
+    }
     let found = [0, 1].map(|eye| {
         session
             .get_visibility_mask_khr(views::VIEW_TYPE, eye, xr::VisibilityMaskTypeKHR::LINE_LOOP)
@@ -227,8 +231,28 @@ pub struct Display {
     shown_ns: i64,
     refresh_ns: i64,
     ended: Option<Instant>,
+    /// `[vr] frame_trace`: where every frame's time went, in one line a second.
+    pub trace: bool,
+    steps: Vec<Step>,
+    came: Instant,
     /// Of the size the runtime asks for; read when the eyes' images are made.
     pub eye_scale: f32,
+}
+
+/// A frame for `frame_trace`, tenths of a millisecond: from the frame before to our start, in xrWaitFrame, up to the
+/// images being ours, up to the submission, in xrEndFrame; the runtime's period, and how far its display time moved.
+#[derive(Clone, Copy, Default)]
+struct Step([i32; 7]);
+
+impl std::fmt::Debug for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [others, wait, images, record, end, period, moved] = self.0;
+        write!(f, "{others}+{wait}+{images}+{record}+{end}/{period}/{moved}")
+    }
+}
+
+fn tenths(from: Instant, to: Instant) -> i32 {
+    (to.duration_since(from).as_micros() / 100) as i32
 }
 
 pub struct Pair {
@@ -236,6 +260,8 @@ pub struct Pair {
     layer: Layer,
     state: xr::FrameState,
     begun: Instant,
+    ready: Instant,
+    step: Step,
 }
 
 impl Binding {
@@ -294,6 +320,9 @@ impl Binding {
             shown_ns: 0,
             refresh_ns: i64::MAX,
             ended: None,
+            trace: false,
+            steps: Vec::new(),
+            came: Instant::now(),
             eye_scale: 1.0,
         })
     }
@@ -331,6 +360,7 @@ impl Display {
                             self.session
                                 .begin(views::VIEW_TYPE)
                                 .map_err(|r| XrError::from_call("xrBeginSession", r))?;
+                            head::set_outlines(outlines(&self.session));
                         }
                         session::Action::EndSession => {
                             self.session
@@ -487,6 +517,8 @@ impl Display {
         self.idle_since = None;
         let start = Instant::now();
         let state = frame::wait(&mut self.waiter)?;
+        let mut step = Step([tenths(self.came, start), tenths(start, Instant::now()), 0, 0, 0,
+            (state.predicted_display_period.as_nanos() / 100_000) as i32, 0]);
         self.counts.waits += 1;
         self.counts.wait_us += start.elapsed().as_micros() as u64;
         self.counts.period_ns = state.predicted_display_period.as_nanos();
@@ -501,7 +533,11 @@ impl Display {
         head::waited(state.predicted_display_time.as_nanos());
         if state.should_render {
             match self.prepare(&state, content) {
-                Ok(Some((work, layer))) => return Ok(Some(Pair { work, layer, state, begun })),
+                Ok(Some((work, layer))) => {
+                    let ready = Instant::now();
+                    step.0[2] = tenths(begun, ready);
+                    return Ok(Some(Pair { work, layer, state, begun, ready, step }));
+                }
                 Ok(None) => {}
                 Err(error) => {
                     let _queue = lock();
@@ -568,7 +604,8 @@ impl Display {
     }
 
     /// Called under the host graphics queue lock after submission, before window present.
-    pub fn finish(&mut self, pair: Pair, submitted: bool) -> Result<(), XrError> {
+    pub fn finish(&mut self, mut pair: Pair, submitted: bool) -> Result<(), XrError> {
+        let ending = Instant::now();
         let release = self.release();
         if !submitted || release.is_err() {
             frame::end_empty(&mut self.stream, &pair.state, self.blend)?;
@@ -584,8 +621,15 @@ impl Display {
                 if self.shown_ns > 0 {
                     self.counts.steps[step(shown - self.shown_ns, self.refresh_ns)] += 1;
                 }
-                self.shown_ns = shown;
                 let now = Instant::now();
+                if self.trace {
+                    pair.step.0[3] = tenths(pair.ready, ending);
+                    pair.step.0[4] = tenths(ending, now);
+                    pair.step.0[6] = ((shown - self.shown_ns) / 100_000) as i32;
+                    self.steps.push(pair.step);
+                    self.came = now;
+                }
+                self.shown_ns = shown;
                 if let Some(before) = self.ended.replace(now) {
                     let gap = now.duration_since(before).as_nanos() as i64;
                     self.counts.gaps[step(gap, self.refresh_ns)] += 1;
@@ -626,6 +670,10 @@ impl Display {
             gaps = ?c.gaps, gap_most_ms = c.gap_most_ns as f64 / 1e6,
             work_ms = c.work_us as f64 / 1000.0 / f64::from(c.pairs.max(1)),
             "vr.openxr: per second");
+        if !self.steps.is_empty() {
+            tracing::info!(frames = ?std::mem::take(&mut self.steps),
+                "vr.trace: others+wait+images+record+end/period/moved, 0.1 ms");
+        }
         let h = c.heads;
         if h.tagged + h.guessed + h.without > 0 {
             let posed = f64::from((h.tagged + h.guessed).max(1));

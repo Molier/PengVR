@@ -1174,6 +1174,9 @@ pengvin_core::section! {
         #[title = "Eye picture size"]
         #[help = "The eyes' pictures' width and height against what the headset asks for, 0.5 to 1. Less costs less, and shows less once it is coarser than the output."]
         pub eye_scale: f32 = 1.0,
+        #[title = "Trace the headset's frames"]
+        #[help = "Logs once a second where every frame's time went: the runtime's calls, our own work, the rest."]
+        pub frame_trace: bool = false,
     }
 }
 
@@ -2061,6 +2064,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         flat_quad: s.vr.flat_quad,
         lens_mask: s.vr.lens_mask,
         eye_scale: s.vr.eye_scale,
+        vr_trace: s.vr.frame_trace,
     };
     (loader, fly)
 }

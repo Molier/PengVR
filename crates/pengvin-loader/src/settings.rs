@@ -45,6 +45,8 @@ pub struct Settings {
     /// The eyes' pictures only where the lenses show them, and their size against what the runtime asks for.
     pub lens_mask: bool,
     pub eye_scale: f32,
+    /// `[vr] frame_trace`.
+    pub vr_trace: bool,
 }
 
 /// Host session identity and completed export states.

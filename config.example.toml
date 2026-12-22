@@ -54,3 +54,4 @@
 # flat_quad = true               # shows menus and loading screens in the headset as a flat screen; default: false
 # lens_mask = true               # leaves the corners the lenses hide out of the eyes' pictures; default: false
 # eye_scale = 0.85               # the eyes' pictures' width and height against what the headset asks for, 0.5 to 1; default: 1
+# frame_trace = true             # logs once a second where every headset frame's time went; default: false

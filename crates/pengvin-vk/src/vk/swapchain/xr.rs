@@ -77,6 +77,7 @@ impl Resources {
             None => (None, false),
         };
         display.eye_scale = settings.eye_scale;
+        display.trace = settings.vr_trace;
         let content = match (&taken, settings.late_split) {
             (Some(taken), _) => {
                 pengvin_xr::head::set_source(source);
