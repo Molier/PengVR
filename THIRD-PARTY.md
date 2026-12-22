@@ -756,3 +756,10 @@ Half-Life: Alyx (`vr_shots.rs`); nothing else of that game, no code, text or ass
 Filling what an eye sees past a near thing from the program's own earlier frame, reprojected and checked by depth, is the
 method of egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, GPL-3.0),
 `crates/larp-gpu/src/vr/hybrid.hlsl`. Nothing is copied; the kept background layer is ours.
+
+## VI-XR finer middle (`crates/vixr-core/src/fovea/inset.rs`, `crates/pengvin-gpu/src/external/inset.rs`)
+
+From cyberpunk-vr-port at `f5a2684` (MIT License, Copyright (c) 2026 dariulone), `rust/crates/cvr-render/src/foveated.rs`,
+`foveated_fsr.rs` and `rust/crates/cvr-gpu/src/foveated_gpu.rs`: the upscaling of a crop with the crop's move in its motion
+vectors and the jump that starts its history anew (`compute_crop_step`), and the crop's field of view. The local linear fit of
+`inset_post.comp` is the method of He, Sun and Tang, "Guided Image Filtering" (2010), written anew.

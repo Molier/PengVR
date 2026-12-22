@@ -361,11 +361,16 @@ pub fn stamp(near: f32, rendered: Rendered) -> f32 {
 /// What the frame with these camera planes (in either order) was drawn with, and whether its tag said so. When the
 /// tag did not come through, the newest pose stands in while the camera is still being written.
 pub fn rendered(near: f32, far: f32) -> Option<(Rendered, bool)> {
-    let found = lock(&RING).find([near, far]).filter(|(r, _)| r.sampled.elapsed() < CLOCK_STALE);
+    let found = seen(near, far);
     let exact = matches!(found, Some((_, true)));
     // One caller at a time: the title's upscaling.
     TAGGED.store(if exact { TAGGED.load(Ordering::Relaxed).saturating_add(1) } else { 0 }, Ordering::Relaxed);
     found
+}
+
+/// The same for any other caller: it counts nothing.
+pub fn seen(near: f32, far: f32) -> Option<(Rendered, bool)> {
+    lock(&RING).find([near, far]).filter(|(r, _)| r.sampled.elapsed() < CLOCK_STALE)
 }
 
 /// Frames in a row whose tag came through.

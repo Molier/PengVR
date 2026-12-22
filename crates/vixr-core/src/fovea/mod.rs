@@ -11,6 +11,7 @@
 pub mod crop;
 pub mod gaze;
 pub mod hidden;
+pub mod inset;
 pub mod mask;
 pub mod pass;
 pub mod seqlock;

@@ -1,0 +1,106 @@
+#version 450
+// The inset as the title would have finished it. The title's post (tone curve, grading, bloom) runs after its upscaler
+// and never sees the inset, but it leaves two pictures of the same place: the upscaled one before it, and the finished
+// one. Here each pixel gets the finished picture plus the inset's extra detail, times the slope that leads from the one
+// to the other round it. Where the post is no function of the place's own colour (blur, interface), the slope goes to
+// nothing and the finished picture stays as it is.
+//
+// A local linear fit is the guided filter's (He, Sun and Tang, 2010). Code is ours.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D finished;
+layout(binding = 1) uniform texture2D before; // the title's upscaled picture round the box
+layout(binding = 2, rgba16f) writeonly uniform image2D dst;
+layout(binding = 4) uniform texture2D inset;
+layout(push_constant) uniform Push {
+    uvec2 size;
+    uvec2 before_size;
+    ivec2 before_at; // its first pixel in the picture
+    ivec2 origin;    // the picture's first pixel in the finished image
+    uvec2 source_size;
+    vec2 at;    // the box's corner in the picture
+    vec2 scale; // the box's pixels to one of the picture's
+} pc;
+
+const float SMALL = 2e-5; // variance under which the near fit leans on the wide one
+const float STEEPEST = 6.0;
+const int WIDE = 6;
+const float ROOM = 0.5;
+const float LEAST_TOLD = 0.5;
+
+vec3 finished_at(ivec2 p) {
+    return texelFetch(finished, pc.origin + clamp(p, ivec2(0), ivec2(pc.source_size) - 1), 0).rgb;
+}
+
+vec3 before_at(ivec2 p) {
+    vec3 c = texelFetch(before, clamp(p - pc.before_at, ivec2(0), ivec2(pc.before_size) - 1), 0).rgb;
+    return any(isnan(c)) || any(isinf(c)) ? vec3(0.0) : max(c, 0.0);
+}
+
+vec4 cubic(float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(pc.size)))) {
+        return;
+    }
+    vec2 place = pc.at + (vec2(p) + 0.5) / pc.scale - 0.5;
+    ivec2 corner = ivec2(floor(place));
+    vec2 t = place - vec2(corner);
+    vec4 wx = cubic(t.x), wy = cubic(t.y);
+    vec3 a[16], b[16];
+    float light = 0.0;
+    for (int n = 0; n < 16; ++n) {
+        ivec2 q = corner + ivec2(n & 3, n >> 2) - 1;
+        a[n] = before_at(q);
+        b[n] = finished_at(q);
+        light += dot(a[n], vec3(0.2126, 0.7152, 0.0722)) / 16.0;
+    }
+    // Scene light has no top. Over the place's own mean it does, and the curve to the finished picture is nearly straight.
+    float mean = max(light, 1e-6);
+
+    // The slope from sixteen pixels wide apart: for places too even to tell their own.
+    vec3 sa = vec3(0.0), sb = vec3(0.0), saa = vec3(0.0), sab = vec3(0.0), sbb = vec3(0.0);
+    for (int n = 0; n < 16; ++n) {
+        ivec2 q = corner + (ivec2(n & 3, n >> 2) * 2 - 3) * WIDE / 2;
+        vec3 x = before_at(q);
+        x = x / (x + mean);
+        vec3 y = finished_at(q);
+        sa += x / 16.0;
+        sb += y / 16.0;
+        saa += x * x / 16.0;
+        sab += x * y / 16.0;
+    }
+    vec3 wide = clamp((sab - sa * sb) / (max(saa - sa * sa, 0.0) + SMALL), 0.0, STEEPEST);
+
+    sa = sb = saa = sab = sbb = vec3(0.0);
+    vec3 smooth_before = vec3(0.0), smooth_finished = vec3(0.0);
+    vec3 low = vec3(1e30), high = vec3(-1e30);
+    for (int n = 0; n < 16; ++n) {
+        vec3 x = a[n] / (a[n] + mean), y = b[n];
+        sa += x / 16.0;
+        sb += y / 16.0;
+        saa += x * x / 16.0;
+        sab += x * y / 16.0;
+        sbb += y * y / 16.0;
+        float w = wx[n & 3] * wy[n >> 2];
+        smooth_before += w * x;
+        smooth_finished += w * y;
+        low = min(low, y);
+        high = max(high, y);
+    }
+    vec3 va = max(saa - sa * sa, 0.0), vb = max(sbb - sb * sb, 0.0), both = sab - sa * sb;
+    vec3 slope = clamp((both + SMALL * wide) / (va + SMALL), 0.0, STEEPEST);
+    // How much of the finished picture's change here is the place's own: a blurred one has less than its slope says.
+    vec3 told = (both * both + SMALL * SMALL) / (va * vb + SMALL * SMALL);
+    slope *= smoothstep(LEAST_TOLD, 1.0, min(told, 1.0));
+
+    vec3 own = texelFetch(inset, p, 0).rgb;
+    own = any(isnan(own)) || any(isinf(own)) ? vec3(0.0) : max(own, 0.0);
+    vec3 room = ROOM * (high - low) + 0.02;
+    vec3 c = smooth_finished + slope * (own / (own + mean) - smooth_before);
+    imageStore(dst, p, vec4(max(clamp(c, low - room, high + room), 0.0), 1.0));
+}

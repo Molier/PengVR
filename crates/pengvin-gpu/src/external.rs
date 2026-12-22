@@ -12,6 +12,7 @@ use crate::vk::ffi::*;
 pub mod capture;
 mod e5b9;
 pub mod late_split;
+pub mod inset;
 pub mod dlss;
 pub mod replay;
 pub mod rr;

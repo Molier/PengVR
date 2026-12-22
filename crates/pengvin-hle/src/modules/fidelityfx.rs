@@ -249,6 +249,8 @@ struct Session {
     last: Option<Upscaler>,
     models: Models,
     fsr: pengvin_gpu::upscaler::Provider,
+    /// `[vr] inset`'s.
+    second: inset::Second,
 }
 
 fn upscale_model(version: &str, fp8: bool) -> &'static str {
@@ -277,6 +279,9 @@ macro_rules! once {
         ONCE.call_once(|| tracing::$level!($($arg)*));
     }};
 }
+
+// After `once!`, which it uses.
+mod inset;
 
 static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
@@ -609,7 +614,7 @@ extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header,
         description: title,
         quality,
         live: Mutex::new(Some(Session {
-            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, intel: None, retiring: Vec::new(), last: None, models: Models::default(), fsr,
+            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, intel: None, retiring: Vec::new(), last: None, models: Models::default(), fsr, second: inset::Second::default(),
         })),
     });
     // The opaque title handle must outlive any particular AMD provider. A DLL
@@ -868,9 +873,10 @@ impl Session {
         self.retired.push(std::mem::replace(&mut self.amd, fresh));
     }
 
-    fn detach_amd(self) {
+    fn detach_amd(mut self) {
         let mut pending = DETACHED.lock().unwrap_or_else(|e| e.into_inner());
         pending.extend(self.retired);
+        pending.extend(self.second.retire());
         if self.amd.handle != 0 {
             pending.push(self.amd);
         }
@@ -1032,6 +1038,9 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     }
     let mut code = PARAMETER;
     let dlss = &mut session.dlss;
+    let (second, retired) = (&mut session.second, &mut session.retired);
+    // What AMD's upscaler was given, once it has recorded.
+    let sent = std::cell::Cell::new(None);
     // PengVIn's images are in GENERAL: AMD's API takes a read state as a read-only layout, and COMMON is GENERAL.
     let read = COMMON;
     // The title passes exposure only without auto exposure, and the masks only when its own switch is on: FSR 4 sets both, else null.
@@ -1104,6 +1113,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
             code = unsafe { (host.dispatch)(&mut amd_handle, &raw mut dispatch.header) };
             once!(info, code, images = ?dispatch.resources.iter().map(|r| (r.resource, r.description)).collect::<Vec<_>>(),
                 "FidelityFX: the first upscaling on AMD's upscaler DLL");
+            sent.set((code == OK).then_some(dispatch.settings));
             pengvin_gpu::upscaler::dispatched(if code == OK { fsr } else { pengvin_gpu::upscaler::Provider::Unknown });
             code == OK
         },
@@ -1129,6 +1139,9 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                     flags: ctx.description.flags,
                 },
             );
+            if let Some(settings) = sent.get() {
+                second.record(host, u, &title, settings, ctx.description, backend == Upscaler::Fsr3, retired);
+            }
             prepare_generation(&title, ctx.description.flags, u.cmd, &u.depth, &u.motion);
         },
     );
@@ -1223,6 +1236,7 @@ mod tests {
         Session {
             amd: provider(0), retired: Vec::new(), checked: 0, dlss: None, intel: None,
             retiring: Vec::new(), last: None, models: Models::default(), fsr: pengvin_gpu::upscaler::Provider::Fsr4,
+            second: inset::Second::default(),
         }
     }
 

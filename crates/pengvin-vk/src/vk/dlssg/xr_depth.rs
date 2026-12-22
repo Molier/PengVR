@@ -70,6 +70,7 @@ pub(super) fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, valu
         }
         heads.extend(head.map(|head| (saved.image, head)));
     }
+    super::xr_inset::attach(saved.image);
     COPYING.store(true, Ordering::Release);
     drop(ring);
     let mut range = saved.range();
@@ -131,6 +132,7 @@ pub(crate) struct Taken {
     pub values: Prepare,
     pub ready: (VkSemaphore, u64),
     pub head: Option<Head>,
+    pub inset: Option<super::xr_inset::Inset>,
 }
 
 /// The depth `frame` was drawn with, or whether one was copied for it and did not arrive: without, the title drew no 3D.
@@ -142,5 +144,6 @@ pub(crate) fn take(frame: u64) -> Result<Taken, bool> {
     let heads = HEADS.lock().unwrap_or_else(|e| e.into_inner());
     let head = heads.iter().find(|(image, _)| *image == depth.image).map(|(_, head)| *head);
     drop(heads);
-    Ok(Taken { depth, values, ready, head })
+    let inset = super::xr_inset::take(depth.image);
+    Ok(Taken { depth, values, ready, head, inset })
 }

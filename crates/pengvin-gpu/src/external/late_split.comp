@@ -10,19 +10,22 @@ layout(binding = 1) uniform texture2D depth;
 layout(binding = 2, rgba16f) writeonly uniform image2D dst;
 layout(binding = 3) uniform sampler nearest;
 layout(binding = 4) uniform texture2D plate; // plate.comp's, with KNOWN
+layout(binding = 5) uniform texture2D inset; // inset_post.comp's, where BOX_SIZE is not nothing
 layout(push_constant) uniform Push {
-    uvec2 out_size;
-    uvec2 depth_size;
+    // Two sixteen-bit numbers each: Vulkan promises 128 bytes, and these are all.
+    uint out_pair;
+    uint depth_pair;
+    uint source_pair;
+    uint origin_pair;
+    // The first group of this dispatch: one band of what the lens shows.
+    uint first_pair;
+    uint mark; // MARK: holes are magenta. KNOWN: there is a plate. DEPTH: shown over the picture. MIRROR: holes
+                // show the background beside them mirrored. SBS: both eyes, side by side
+    uint max_px;
+    uint transfer;
     float k;
     float a;
-    uint max_px;
     float sigma;
-    uint sbs;
-    uint mark; // MARK: holes are magenta. KNOWN: there is a plate. DEPTH: shown over the picture. MIRROR: holes
-                // show the background beside them mirrored
-    uvec2 source_size;
-    ivec2 origin;
-    uint transfer;
     float white;
     // Eye pixel centre to source pixel, homogeneous: the eye's rectangle and its turn against the
     // camera the picture was drawn with (vixr_core::stereo::late_split::eye_homography).
@@ -30,14 +33,28 @@ layout(push_constant) uniform Push {
     // What the title's camera was moved by for this frame, depth texels: a texel's sample lies that much
     // before its centre. The upscaled picture does not have it.
     vec2 jitter;
-    // The first group of this dispatch: one band of what the lens shows.
-    uvec2 first;
+    // The finer box: its corner, source pixels; its pixels to one of those; its size; its soft edge, source pixels.
+    vec2 box_at;
+    vec2 box_scale;
+    uint box_pair;
+    float box_edge;
 } pc;
+
+uvec2 pair(uint both) {
+    return uvec2(both & 0xffffu, both >> 16);
+}
+#define OUT_SIZE pair(pc.out_pair)
+#define DEPTH_SIZE pair(pc.depth_pair)
+#define SOURCE_SIZE pair(pc.source_pair)
+#define ORIGIN ivec2(pair(pc.origin_pair))
+#define FIRST pair(pc.first_pair)
+#define BOX_SIZE pair(pc.box_pair)
 
 const uint MARK = 1u;
 const uint KNOWN = 2u;
 const uint DEPTH = 4u;
 const uint MIRROR = 8u;
+const uint SBS = 16u;
 const float STEP = 1.0;
 const int SLIVER = 3;
 const float SPREAD = 0.75;
@@ -58,7 +75,7 @@ vec4 shifts(vec4 stored) {
 
 // The shifts of the four texels that meet at a corner: (0, 1), (1, 1), (1, 0), (0, 0).
 vec4 corner_shifts(ivec2 corner) {
-    return shifts(textureGather(sampler2D(depth, nearest), vec2(corner) / vec2(pc.depth_size)));
+    return shifts(textureGather(sampler2D(depth, nearest), vec2(corner) / vec2(DEPTH_SIZE)));
 }
 
 // Where nothing steps the surface is followed to where it lands on the pixel (vixr_core's Shifts::smooth).
@@ -75,7 +92,7 @@ float smooth_place(vec2 from, float ahead) {
             place = left + clamp((from.x + ahead * pair.x - left) / max(slope, 1e-3), 0.0, 1.0);
         }
     }
-    return clamp(place, 0.5, float(pc.depth_size.x) - 0.5);
+    return clamp(place, 0.5, float(DEPTH_SIZE.x) - 0.5);
 }
 
 // A walk along the depth row, a texel at a time: two gathers read two columns of rows -1 to +2.
@@ -154,7 +171,7 @@ bool gather(vec2 from, int dir, out Part parts[3]) {
     parts[1] = NOTHING;
     parts[2] = NOTHING;
     float x = from.x;
-    int width = int(pc.depth_size.x);
+    int width = int(DEPTH_SIZE.x);
     int row = int(floor(from.y));
     float ahead = float(dir);
     int first = int(dir > 0 ? floor(x - 0.5) : ceil(x - 0.5));
@@ -261,7 +278,7 @@ bool gather(vec2 from, int dir, out Part parts[3]) {
 }
 
 vec4 texel(ivec2 at) {
-    return texelFetch(colour, pc.origin + clamp(at, ivec2(0), ivec2(pc.source_size) - 1), 0);
+    return texelFetch(colour, ORIGIN + clamp(at, ivec2(0), ivec2(SOURCE_SIZE) - 1), 0);
 }
 
 vec4 cubic(float t) {
@@ -271,13 +288,13 @@ vec4 cubic(float t) {
 
 // Catmull-Rom, held to the four texels around: bilinear halves the finest detail at every second
 // pixel of a picture shifted by fractions. On the encoded values, where its lobes are even to the eye.
-vec4 resample(vec2 at) {
+vec4 resample(texture2D from, ivec2 first, ivec2 size, vec2 at) {
     vec2 corner = floor(at - 0.5);
     vec4 wx = cubic(at.x - 0.5 - corner.x), wy = cubic(at.y - 0.5 - corner.y);
     vec4 sum = vec4(0.0), low = vec4(1e30), high = vec4(-1e30);
     for (int y = 0; y < 4; ++y) {
         for (int x = 0; x < 4; ++x) {
-            vec4 c = texel(ivec2(corner) + ivec2(x - 1, y - 1));
+            vec4 c = texelFetch(from, first + clamp(ivec2(corner) + ivec2(x - 1, y - 1), ivec2(0), size - 1), 0);
             sum += c * (wx[x] * wy[y]);
             if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
                 low = min(low, c);
@@ -286,6 +303,36 @@ vec4 resample(vec2 at) {
         }
     }
     return clamp(sum, low, high);
+}
+
+// The picture at a place, for a pixel that spans this much of it.
+vec4 sampled(texture2D from, ivec2 first, ivec2 size, vec2 at, vec2 span) {
+    if (max(span.x, span.y) <= 1.0) {
+        return resample(from, first, size, at);
+    }
+    // Shrinking: four samples over the pixel, good to a factor of two.
+    vec2 q = 0.25 * max(span, vec2(1.0));
+    return 0.25 * (resample(from, first, size, at - q) + resample(from, first, size, at + q)
+        + resample(from, first, size, at + vec2(q.x, -q.y)) + resample(from, first, size, at + vec2(-q.x, q.y)));
+}
+
+// The same from the finer box where it lies there, over a soft edge.
+vec4 seen_at(vec2 at, vec2 span) {
+    float share = 0.0;
+    ivec2 size = ivec2(BOX_SIZE);
+    vec2 inside = (at - pc.box_at) * pc.box_scale;
+    if (size.x > 0) {
+        vec2 deep = min(inside, vec2(size) - inside) / pc.box_scale;
+        share = smoothstep(0.0, 1.0, min(deep.x, deep.y) / max(pc.box_edge, 1.0));
+    }
+    vec4 c = vec4(0.0);
+    if (share < 1.0) {
+        c = (1.0 - share) * sampled(colour, ORIGIN, ivec2(SOURCE_SIZE), at, span);
+    }
+    if (share > 0.0) {
+        c += share * sampled(inset, ivec2(0), size, inside, span * pc.box_scale);
+    }
+    return c;
 }
 
 vec4 bilinear(vec2 at) {
@@ -318,7 +365,7 @@ vec4 spread(Part part, float y, vec2 scale) {
 // Whether all of a place is a surface of this shift, a sloping one too, inside the picture (vixr_core's Shifts::lies).
 bool lies(vec2 at, float shift) {
     vec4 apart = abs(corner_shifts(ivec2(floor(at - 0.5)) + 1) - shift);
-    return at.x >= 0.5 && at.x <= float(pc.depth_size.x) - 0.5 && all(lessThanEqual(apart, vec4(max(STEP, 0.25 * shift))));
+    return at.x >= 0.5 && at.x <= float(DEPTH_SIZE.x) - 0.5 && all(lessThanEqual(apart, vec4(max(STEP, 0.25 * shift))));
 }
 
 // The background as far from the hole's edge as the pixel is into the hole, back and forth over what there is of it;
@@ -367,7 +414,7 @@ float rim(vec2 at, float ahead) {
 // Only what lies about as deep as the background beside the hole, or a room behind a door since closed would show.
 bool remembered(vec2 from, float ahead, out vec4 c) {
     c = vec4(0.0);
-    ivec2 size = ivec2(pc.depth_size);
+    ivec2 size = ivec2(DEPTH_SIZE);
     float shift = background;
     bool settled = false;
     for (int n = 0; n < 4 && !settled; ++n) {
@@ -437,7 +484,7 @@ void find_reach(vec2 scale, bool again) {
     vec2 low = vec2(1e30), high = vec2(-1e30);
     bool whole = pc.transfer != 0u;
     for (int n = 0; n < 4; ++n) {
-        vec2 corner = vec2((gl_WorkGroupID.xy + pc.first) * gl_WorkGroupSize.xy) + 0.5 + 7.0 * vec2(n & 1, n >> 1);
+        vec2 corner = vec2((gl_WorkGroupID.xy + FIRST) * gl_WorkGroupSize.xy) + 0.5 + 7.0 * vec2(n & 1, n >> 1);
         vec3 seen = look(corner);
         whole = whole && seen.z > 0.0;
         vec2 at = seen.xy / scale + pc.jitter;
@@ -445,7 +492,7 @@ void find_reach(vec2 scale, bool again) {
         high = max(high, at);
     }
     uint found = 0u;
-    vec2 size = vec2(pc.depth_size);
+    vec2 size = vec2(DEPTH_SIZE);
     if (!whole) {
         // Not known to be even.
         found = most;
@@ -497,9 +544,9 @@ void main() {
     }
     memoryBarrierShared();
     barrier();
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy + pc.first * gl_WorkGroupSize.xy);
-    vec2 source = vec2(pc.source_size);
-    vec2 scale = source / vec2(pc.depth_size);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy + FIRST * gl_WorkGroupSize.xy);
+    vec2 source = vec2(SOURCE_SIZE);
+    vec2 scale = source / vec2(DEPTH_SIZE);
     to_depth = 1.0 / scale.x;
     find_reach(scale, false);
     memoryBarrierShared();
@@ -508,7 +555,7 @@ void main() {
     memoryBarrierShared();
     barrier();
     bool even = most_shift >= least_shift && most_shift - least_shift <= uint(256.0 * STEP);
-    if (any(greaterThanEqual(p, ivec2(pc.out_size)))) {
+    if (any(greaterThanEqual(p, ivec2(OUT_SIZE)))) {
         return;
     }
     vec2 ray = vec2(p) + 0.5;
@@ -525,8 +572,8 @@ void main() {
         vec2 dx = (vec2(pc.to_source[0].x, pc.to_source[1].x) - ray * pc.to_source[2].x) / seen.z;
         vec2 dy = (vec2(pc.to_source[0].y, pc.to_source[1].y) - ray * pc.to_source[2].y) / seen.z;
         span = abs(dx) + abs(dy);
-    } else if (pc.sbs != 0u) {
-        int half_width = int(pc.out_size.x) / 2;
+    } else if ((pc.mark & SBS) != 0u) {
+        int half_width = int(OUT_SIZE.x) / 2;
         bool left = p.x < half_width;
         sigma = left ? -1.0 : 1.0;
         ray.x = min(float((left ? p.x : p.x - half_width) * 2) + 0.5, source.x - 0.5);
@@ -560,17 +607,13 @@ void main() {
                 seen = known ? memory : vec4(0.0);
                 vec2 beside = !known && (pc.mark & MIRROR) != 0u ? mirrored(parts[n], from.y) : vec2(0.0);
                 if (beside.y > 0.0) {
-                    seen = beside.y * resample(vec2((beside.x - pc.jitter.x) * scale.x, ray.y));
+                    seen = beside.y * resample(colour, ORIGIN, ivec2(SOURCE_SIZE), vec2((beside.x - pc.jitter.x) * scale.x, ray.y));
                 }
                 if (!known && beside.y < 1.0) {
                     seen += (1.0 - beside.y) * spread(parts[n], from.y, scale);
                 }
-            } else if (max(span.x, span.y) > 1.0) {
-                // Shrinking: four samples over the pixel, good to a factor of two.
-                vec2 q = 0.25 * max(span, vec2(1.0));
-                seen = 0.25 * (resample(at - q) + resample(at + q) + resample(at + vec2(q.x, -q.y)) + resample(at + vec2(-q.x, q.y)));
             } else {
-                seen = resample(at);
+                seen = seen_at(at, span);
             }
             c += parts[n].weight * seen;
         }
@@ -579,7 +622,7 @@ void main() {
         c = vec4(linear_colour(c.rgb), 1.0);
     }
     if ((pc.mark & DEPTH) != 0u) {
-        float shift = shifts(texelFetch(depth, clamp(ivec2(floor(vec2(parts[parts[1].weight > parts[0].weight ? 1 : 0].place, from.y))), ivec2(0), ivec2(pc.depth_size) - 1), 0).xxxx).x;
+        float shift = shifts(texelFetch(depth, clamp(ivec2(floor(vec2(parts[parts[1].weight > parts[0].weight ? 1 : 0].place, from.y))), ivec2(0), ivec2(DEPTH_SIZE) - 1), 0).xxxx).x;
         float near = shift / (shift + 8.0);
         vec3 tint = clamp(vec3(2.0 * near - 0.6, 1.0 - abs(2.4 * near - 1.2), 1.0 - 2.5 * near), 0.0, 1.0);
         c.rgb = mix(vec3(dot(c.rgb, vec3(0.2126, 0.7152, 0.0722))), tint, 0.4);
