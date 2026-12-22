@@ -20,7 +20,7 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::Instant;
 
@@ -73,8 +73,18 @@ fn faces() -> Option<f32> {
 }
 
 /// A title's view narrower than this is through a scope or a lens: far zoom, no place to stand in. A guess between the
-/// first-person view's 40 degrees and a rifle scope's few; what the title says is in `title_vfov_deg`.
+/// first-person view's 40 degrees and a rifle scope's few; what the title says is in `own_vfov_deg`.
 const SCOPE_DEG: f32 = 20.0;
+
+/// The view angle the title gave its play camera last, before ours went over it.
+static OWN_VFOV: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a play camera of the title at `vfov` degrees is a scope's, which keeps its zoom.
+pub fn scoped(vfov: f32) -> bool {
+    OWN_VFOV.store(vfov.to_bits(), Ordering::Relaxed);
+    let s = settings();
+    s.openxr && s.vr_play.sight && vfov > 0.0 && vfov < SCOPE_DEG
+}
 
 /// The fields of a camera frame the headset changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -250,7 +260,7 @@ fn apply(frame: &mut Frame) {
         [yaw, pitch, roll].map(f32::to_degrees)
     });
     let held = wide.and_then(|w| Some(camera::held_height(&head::screen()?.0, w)));
-    tracing::info!(frames, posed, no_head, no_camera, title_vfov_deg = title.vfov, vfov_deg = frame.vfov,
+    tracing::info!(frames, posed, no_head, no_camera, title_vfov_deg = title.vfov, own_vfov_deg = f32::from_bits(OWN_VFOV.load(Ordering::Relaxed)), vfov_deg = frame.vfov,
         camera_pitch_deg = wide.map_or(0.0, |wide| wide.pitch_deg),
         held_up_down = ?held, head_yaw = yaw, head_pitch = pitch, head_roll = roll,
         head_at = ?at.map(|at| at.position), title_forward = ?title.rows[1], forward = ?frame.rows[1],
