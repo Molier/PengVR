@@ -704,7 +704,8 @@ Nothing is copied; methods and facts are from:
   check the ones above.
 
 - jokinclown1's `gta6-vr-mod` at `7f11c8d` (MIT License, Copyright (c) 2026 jokinclown1), `src/vrprobe.c`: the rules and
-  numbers for kneeling and for a swing that hits (`crates/vixr-core/src/interact/gesture.rs`), written anew.
+  numbers for kneeling and for a swing that hits (`crates/vixr-core/src/interact/gesture.rs`), written anew; and the idea
+  that a raised gun presses the title's aim (`crates/vixr-play/src/lib.rs`).
 
 The hook on the title's look is PengVIn's own (`crates/rico/src/turn.rs`).
 

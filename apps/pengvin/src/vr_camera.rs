@@ -67,6 +67,10 @@ fn faces() -> Option<f32> {
     (x.hypot(y) > 0.1).then(|| (-x).atan2(y))
 }
 
+/// A title's view narrower than this is through a scope or a lens: far zoom, no place to stand in. A guess between the
+/// first-person view's 40 degrees and a rifle scope's few; what the title says is in `title_vfov_deg`.
+const SCOPE_DEG: f32 = 20.0;
+
 /// The fields of a camera frame the headset changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Frame {
@@ -218,6 +222,10 @@ fn apply(frame: &mut Frame) {
         }
     } else if head_on(s) {
         stats.no_head += 1;
+    }
+    if s.vr_play.sight && title.vfov > 0.0 && title.vfov < SCOPE_DEG {
+        // Its zoom and its mask are the title's own: without a head on the camera the picture goes on the flat panel.
+        *frame = title;
     }
     let since = *stats.since.get_or_insert_with(Instant::now);
     if since.elapsed().as_secs_f64() < 1.0 {
