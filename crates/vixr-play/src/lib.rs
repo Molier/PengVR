@@ -48,6 +48,9 @@ const HIPS_BELOW: f32 = 0.64;
 const CHEST_BELOW: f32 = 0.28;
 /// The gun stays with the hand this long after the finger left the trigger.
 const READY: Duration = Duration::from_millis(700);
+/// The kick of a shot the title gives none for.
+const KICK: f32 = 0.5;
+const KICK_LENGTH: Duration = Duration::from_millis(40);
 /// A battery below this is always shown.
 const LOW: f32 = 0.2;
 /// The right stick's value and time that keep the title's idle camera away: 0.4 ended one, 0.2 did not. While the look
@@ -507,11 +510,11 @@ impl State {
         let by_hand = matches!(self.steer.lead(), Some(Lead::Hand | Lead::BothHands));
         let one_hand = self.steer.lead() == Some(Lead::Hand);
         let mut motors = [(0.0, hz); 2];
-        motors[gun].0 = if shot && self.armed && by_hand {
-            level.max(0.5)
-        } else {
-            level
-        };
+        motors[gun].0 = level;
+        // A trigger with a wall clicks, and its shot is on the title's track.
+        if shot && self.armed && by_hand && level < KICK && !(play.fine_haptics && pulled[gun].wall) {
+            input::pulse(gun, KICK, 0.0, KICK_LENGTH);
+        }
         motors[other].0 = if one_hand { 0.0 } else { level * 0.7 };
         if play.fine_haptics {
             let mut track = self.pad.track.poll();

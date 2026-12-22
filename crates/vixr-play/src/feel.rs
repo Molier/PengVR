@@ -1,7 +1,7 @@
 //! What the title made for a DualSense, on motors that take a strength and a pitch: its haptic track, its trigger
 //! effects, and its two rumble motors where it sends no more.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pengvin_linux::input::report::Trigger;
 use pengvin_loader::haptics;
@@ -33,7 +33,16 @@ pub fn rumble([low, high]: [f32; 2]) -> Buzz {
 #[derive(Default)]
 pub struct Track {
     waves: [Wave; 2],
+    last: [Buzz; 2],
+    heard: Option<Instant>,
 }
+
+/// Fainter than this is not worth a motor's start.
+const FAINT: f32 = 0.03;
+/// A wave that crosses zero more often is a crack, not a tone: it goes out at the controller's own pitch, its strongest.
+const TONE_HZ: f32 = 320.0;
+/// The title mixes in blocks, and a poll can fall between two: until this long after the last one its strength holds.
+const GAP: Duration = Duration::from_millis(50);
 
 impl Track {
     /// What came since the last poll.
@@ -42,18 +51,21 @@ impl Track {
         let n = haptics::tapped(&mut samples);
         // As loud as on the pad it was made for.
         let gain = 2.5 * haptics::haptics_strength().get();
-        std::array::from_fn(|side| {
-            let samples = samples[..n]
-                .iter()
-                .map(|s| (s[side] * gain).clamp(-1.0, 1.0));
-            // Without samples the title's sound stands still: nothing is known, and the last strength runs out by itself.
-            if n == 0 {
-                (0.0, 0.0)
-            } else {
-                self.waves[side].read(samples, haptics::TAP_RATE as f32)
+        if n > 0 {
+            self.heard = Some(Instant::now());
+            for (side, wave) in self.waves.iter_mut().enumerate() {
+                let samples = samples[..n].iter().map(|s| (s[side] * gain).clamp(-1.0, 1.0));
+                self.last[side] = played(wave.read(samples, haptics::TAP_RATE as f32));
             }
-        })
+        } else if self.heard.is_none_or(|at| at.elapsed() > GAP) {
+            self.last = Default::default();
+        }
+        self.last
     }
+}
+
+fn played((level, hz): Buzz) -> Buzz {
+    if level < FAINT { (0.0, 0.0) } else { (level, if hz > TONE_HZ { 0.0 } else { hz }) }
 }
 
 /// One trigger under the title's effect for it.
@@ -194,6 +206,13 @@ mod tests {
             .buzz,
             (1.0, 20.0)
         );
+    }
+
+    #[test]
+    fn a_crack_goes_out_at_the_controllers_own_pitch() {
+        assert_eq!(played((0.7, 150.0)), (0.7, 150.0));
+        assert_eq!(played((0.7, 900.0)), (0.7, 0.0));
+        assert_eq!(played((0.02, 150.0)), (0.0, 0.0));
     }
 
     #[test]
