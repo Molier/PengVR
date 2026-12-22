@@ -8,6 +8,8 @@
 pub mod body;
 /// The view closed while the title's camera moves by itself.
 pub mod blink;
+/// The own body leans and crouches with the wearer.
+pub mod body_follow;
 pub mod body_yaw;
 /// The eyes against the shoulders while the character crouches.
 pub mod crouch_eyes;
