@@ -56,7 +56,7 @@ pub(super) fn take(depth: VkImage) -> Option<Inset> {
 /// old that gaze is, milliseconds; the view's middle without a gaze. The planes name the frame.
 pub fn looked_at(near: f32, far: f32) -> ([f32; 2], Option<f32>) {
     let settings = pengvin_loader::settings::settings();
-    match pengvin_xr::head::rendered(near, far).filter(|_| settings.head_pose.any()) {
+    match pengvin_xr::head::seen(near, far).filter(|_| settings.head_pose.any()) {
         Some((frame, _)) => pengvin_xr::gaze::in_picture(&frame, settings.inset_gaze),
         None => ([0.0; 2], None),
     }
