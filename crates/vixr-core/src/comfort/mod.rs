@@ -27,6 +27,7 @@ pub mod scenecut;
 /// Seated mode origin, calibration-ignore, stick-crouch policy.
 pub mod seated;
 /// The view's place held while the character moves its head.
+pub mod own_body;
 pub mod steady_view;
 /// Per-eye supersampling sizing + CAS sharpen reference math.
 pub mod supersample;

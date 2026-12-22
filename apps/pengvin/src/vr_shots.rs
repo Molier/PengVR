@@ -3,7 +3,7 @@
 // `hk_rt` with `rt_decide` (a reload is set up). VI-XR changes: a round is only looked at, because here the gun is at
 // the hand in the picture and not in the title, so the donor's "shoot along the weapon's matrix" would take the
 // animation's barrel; ours only tells how far the round goes from the drawn one. The kind of gun by its magazine is the
-// donor's v98. How far each kind kicks and for how long are numbers measured in Half-Life: Alyx's recoil animations
+// donor's v98, a long one by where its aiming pose has the other hand ours. How far each kind kicks and for how long are numbers measured in Half-Life: Alyx's recoil animations
 // (no code, text or asset of it is here). See THIRD-PARTY.md.
 //! The player's own rounds and reloads: a kick in the hand for every round, and no reload nobody asked for.
 
@@ -52,11 +52,12 @@ const AUTOMATIC: Kick = &[[0., 0., 0.], [20., 15., 0.2], [50., 8., 0.4], [110., 
 /// How many rounds a weapon's magazine takes, in the weapon.
 const MAGAZINE_AT: usize = 0x11A0;
 
-fn kind(magazine: u32) -> Kick {
+/// `long`: the title aims it with the other hand well ahead on it. A handgun can hold as few rounds as a shotgun.
+fn kind(magazine: u32, long: bool) -> Kick {
     match magazine {
-        1..=8 => SHOTGUN,
-        9..=20 => HANDGUN,
-        _ => AUTOMATIC,
+        1..=8 if long => SHOTGUN,
+        21.. => AUTOMATIC,
+        _ => HANDGUN,
     }
 }
 
@@ -84,7 +85,7 @@ fn fired(weapon: usize, parameters: usize) -> Option<()> {
     }
     let mut raw = [0; 4];
     let magazine = title_read::read((weapon + MAGAZINE_AT) as u64, &mut raw).then(|| u32::from_le_bytes(raw));
-    *FIRED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), kind(magazine.unwrap_or(0))));
+    *FIRED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), kind(magazine.unwrap_or(0), crate::vr_arms::long_gun())));
     let way = pointer(parameters + 0x70).and_then(place).zip(pointer(parameters + 0x78).and_then(place));
     let way = way.map(|(from, to)| std::array::from_fn(|i| to[i] - from[i]));
     let off = way.zip(crate::vr_arms::barrel()).and_then(|(way, barrel)| degrees(way, barrel));
@@ -157,12 +158,12 @@ mod tests {
     #[test]
     fn each_kind_of_gun_kicks_at_once_and_comes_to_rest() {
         for magazine in [6, 17, 30, 0] {
-            let kick = kind(magazine);
+            let kick = kind(magazine, magazine == 6);
             assert!(kick.array_windows().all(|[a, b]| a[0] < b[0]));
             assert_eq!([-1.0, 460.0, f32::NAN].map(|ms| kick_at(kick, ms)), [[0.0; 2]; 3]);
         }
-        assert_eq!(kick_at(kind(17), 25.0), [15.0, 12.0]);
-        assert!(kick_at(kind(6), 29.0)[0] > 100.0 && kick_at(kind(30), 119.0)[0] < 1.0);
+        assert_eq!(kick_at(kind(8, false), 25.0), [15.0, 12.0]);
+        assert!(kick_at(kind(6, true), 29.0)[0] > 100.0 && kick_at(kind(30, true), 119.0)[0] < 1.0);
     }
 
     #[test]

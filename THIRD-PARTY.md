@@ -741,7 +741,9 @@ From bvrmods/larp-vr (commit `69cf12bb`, GPL-3.0), `crates/larp-hle/src/arms.rs`
 Gunplay. From the same `src/vrprobe.c` (MIT), as rules and numbers, written anew: a gun keeps one hold in the bone it hangs
 on (`gh_ffq`; `crates/vixr-core/src/motion/arm_rig.rs`), the picture taken from the aiming eye (`bs_frame`, `bs_glide`;
 `crates/vixr-play/src/lib.rs`), how a scope's camera is told (`bino0`; `apps/pengvin/src/vr_camera.rs`), the routines of a
-round and of a reload, and that no reload starts unasked (`hk_fireinfo`, `hk_rt`, `rt_decide`; `apps/pengvin/src/vr_shots.rs`).
+round and of a reload, the body drawn under the wearer's head (`bs20_neck`, `bs20_obj`;
+`crates/vixr-core/src/comfort/own_body.rs`), the sleeves that ride on an arm (`cl71_learn`;
+`crates/vixr-core/src/motion/sleeves.rs`), and that no reload starts unasked (`hk_fireinfo`, `hk_rt`, `rt_decide`; `apps/pengvin/src/vr_shots.rs`).
 The hold learnt once and then kept is egaliTechnology/larp-vr's (`96845cc`, GPL-3.0, `place_with_anim_body`).
 Where the other hand takes the gun is the rule of REFramework (<https://github.com/praydog/REFramework>, commit
 `d8f215ac`, MIT License, Copyright (c) 2019 praydog), `RE8VR.cpp`; no code of it is copied.

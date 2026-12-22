@@ -281,6 +281,8 @@ fn apply(frame: &mut Frame) {
             frame.position = std::array::from_fn(|i| frame.position[i] + by[i]);
             let [x, y, z] = frame.position;
             crate::vr_arms::camera(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
+            let [ex, ey, ez] = title.position;
+            crate::vr_arms::stand(body.as_ref(), [ex, ey, ez, f32::from_bits(frame.steps)], [x, y, z, f32::from_bits(frame.steps)], sample);
             crate::vr_arms::shoulders(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
             // After the arms, which hang on the head and not on the camera; and only with the tag that takes it out again.
             let tag = frame.near.is_finite() && frame.near > 0.0;

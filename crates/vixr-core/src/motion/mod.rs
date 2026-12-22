@@ -38,6 +38,7 @@
 pub mod aim;
 pub mod aim_check;
 pub mod arm_calm;
+pub mod sleeves;
 pub mod arm_rig;
 #[allow(
     clippy::excessive_precision,

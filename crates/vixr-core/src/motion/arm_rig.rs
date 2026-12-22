@@ -16,6 +16,7 @@
 use super::arm_calm::{self, Calm};
 use super::grip_target::{WristTarget, qfrom_columns};
 use super::model_ik::{share_roll, solve, solve_with};
+use super::sleeves::Limb;
 use super::qmath::{cross3, dot3, quat_conj, quat_mul, quat_norm, quat_rotate_vec};
 
 type V = [f32; 3];
@@ -382,6 +383,14 @@ pub fn plan_with(
     let mut seen = vec![false; poses.len()];
     let mut sides = [false; 2];
     let mut animated = [[f32::NAN; 3]; 2];
+    // Places no bone names: clothes.
+    let loose: Vec<(usize, V)> = if calm.is_some() {
+        let mut named = vec![false; poses.len()];
+        (0..map.len()).filter_map(index).for_each(|i| named[i] = true);
+        (0..poses.len()).filter(|&i| !named[i] && valid(poses[i])).map(|i| (i, position(poses[i]))).collect()
+    } else {
+        Vec::new()
+    };
     for arm in rig {
         let [s, e, w] = arm.joints;
         let joints = [poses[index(s)?], poses[index(e)?], poses[index(w)?]];
@@ -446,6 +455,26 @@ pub fn plan_with(
                 return None;
             }
             changes.push((idx, bone));
+        }
+        if let Some(calm) = &mut calm {
+            // The trunk: what the collarbone hangs on.
+            let up = |i: usize| parents.get(i).and_then(|&p| usize::try_from(p).ok());
+            let trunk = up(s).and_then(|i| up(i).or(Some(i))).and_then(index).map(|i| poses[i]).filter(|b| valid(*b));
+            if let Some(trunk) = trunk {
+                let limb = |bone: Bone, to: V| Limb { turn: qnorm(orientation(bone)), at: position(bone), to };
+                let limbs = [limb(joints[0], old[1]), limb(joints[1], old[2]), limb(trunk, position(trunk))];
+                for (idx, part) in calm.sleeves[side].riders(&loose, &limbs) {
+                    let mut bone = poses[idx];
+                    let rot = qnorm(qmul(turns[part], orientation(bone)));
+                    let pos = add(new[part], qrot(turns[part], sub(position(bone), old[part])));
+                    bone[..4].copy_from_slice(&rot);
+                    bone[4..7].copy_from_slice(&pos);
+                    if !seen[idx] && valid(bone) {
+                        seen[idx] = true;
+                        changes.push((idx, bone));
+                    }
+                }
+            }
         }
         wrists[side] = Some(wrist);
     }
@@ -543,6 +572,21 @@ pub fn plan_with(
     (!changes.is_empty()).then_some(changes)
 }
 
+/// The bones that lie along an upper arm and are none of the arm's: skeleton bone, its parent, side, metres from it.
+pub fn beside_the_upper_arms(rig: &Rig, parents: &[i16], poses: &[Bone], map: &[i16]) -> Vec<(usize, i16, usize, f32)> {
+    let at = |i: usize| poses.get(usize::try_from(*map.get(i)?).ok()?).copied().filter(|b| valid(*b)).map(position);
+    let mut found = Vec::new();
+    for (side, arm) in rig.iter().enumerate() {
+        let (Some(s), Some(e)) = (at(arm.joints[0]), at(arm.joints[1])) else { continue };
+        for i in (0..parents.len()).filter(|i| !arm.members.iter().any(|(m, _)| m == i)) {
+            if let Some(d) = at(i).map(|p| distance(p, s, e)).filter(|&d| d < 0.12) {
+                found.push((i, parents[i], side, d));
+            }
+        }
+    }
+    found
+}
+
 impl Wrist {
     /// Whether the skeleton's `bone` goes with this hand.
     pub fn carries(&self, bone: usize) -> bool {
@@ -589,6 +633,8 @@ pub struct Binding {
     /// Frames it is the mean of, and frames since the title had it there.
     learnt: u32,
     off: u32,
+    /// It is the aiming pose's, which is the one to keep: carried, the title has the gun elsewhere in the hand.
+    aimed: bool,
 }
 
 impl Binding {
@@ -601,17 +647,18 @@ impl Binding {
         let thing = Joint { turn: qfrom_columns(&ahead, &cross3(&right, &ahead), &right), at: posed.at };
         let grip = thing.within(wrist.joint(bone)?);
         let finite = grip.turn.iter().chain(&grip.at).chain(&size).all(|x| x.is_finite());
-        finite.then_some(Self { bone, grip, size, learnt: 1, off: 0 })
+        finite.then_some(Self { bone, grip, size, learnt: 1, off: 0, aimed: false })
     }
 
     /// Where `held`, as the animation has it, goes: along with the hand, its axes as the hand was turned for.
-    /// `learn`: this is the frame's first sample of the grip; the title places a thing several times in one.
-    pub fn place(slot: &mut Option<Self>, wrist: &Wrist, bone: usize, held: &Held, learn: bool) -> Option<Held> {
+    /// `learn`: this is the frame's first sample of the grip (the title places a thing several times in one), and
+    /// whether the title stands aiming in it.
+    pub fn place(slot: &mut Option<Self>, wrist: &Wrist, bone: usize, held: &Held, learn: Option<bool>) -> Option<Held> {
         let now = Self::seen(wrist, bone, held)?;
         let b = slot.get_or_insert(now);
         b.size = now.size;
-        if learn {
-            b.learn(&now.grip);
+        if let Some(aims) = learn {
+            b.learn(&now.grip, aims);
         }
         let Joint { turn, at } = b.grip.out_of(wrist.joint(bone)?);
         // Its own axes: the first, the second to the left of it, the third up.
@@ -620,7 +667,14 @@ impl Binding {
         placed.axes.as_flattened().iter().chain(&placed.at).all(|x| x.is_finite()).then_some(placed)
     }
 
-    fn learn(&mut self, now: &Joint) {
+    fn learn(&mut self, now: &Joint, aims: bool) {
+        if self.aimed && !aims {
+            self.off = 0;
+            return;
+        }
+        if aims && !self.aimed {
+            (self.aimed, self.learnt, self.off) = (true, 3, 0);
+        }
         let same = dot4(&self.grip.turn, &now.turn);
         let (far, tipped, frames) = ELSEWHERE;
         let elsewhere = length(sub(now.at, self.grip.at)) > far || 2.0 * same.abs().min(1.0).acos().to_degrees() > tipped;
@@ -636,6 +690,11 @@ impl Binding {
         let near = if same < 0.0 { now.turn.map(|x| -x) } else { now.turn };
         self.grip.turn = qnorm(std::array::from_fn(|i| self.grip.turn[i] + (near[i] - self.grip.turn[i]) * share));
         self.grip.at = add(self.grip.at, scale(sub(now.at, self.grip.at), share));
+    }
+
+    /// The thing's place in the bone it hangs on, and whether it is the aiming pose's.
+    pub fn kept(&self) -> (V, bool) {
+        (self.grip.at, self.aimed)
     }
 
     /// The skeleton's bone it hangs on.
@@ -786,6 +845,7 @@ mod tests {
         let rig = discover(&parents, &poses, &map).unwrap();
         let goal = ahead([0.2, 0.4, 1.2]);
         let mut votes = arm_calm::Votes::default();
+        let mut sleeves = Default::default();
         let shoulders = [[-0.18, -0.05, 1.32], [0.18, -0.05, 1.32]];
         let mut elbows = Vec::new();
         for frame in 0..60 {
@@ -798,7 +858,7 @@ mod tests {
                 }
             }
             now[N + 1][5] += if frame % 4 == 0 { 0.0 } else { 0.4 };
-            let calm = Calm { shoulders, votes: &mut votes };
+            let calm = Calm { shoulders, votes: &mut votes, sleeves: &mut sleeves };
             let changes = plan_with(&rig, &parents, &now, &map, [None, Some(goal)], &mut [None, None], Some(calm)).unwrap();
             let at = |bone: usize| changes.iter().find(|&&(i, _)| i == bone).map(|&(_, b)| position(b));
             close(at(33).unwrap(), goal.wrist);
@@ -839,7 +899,7 @@ mod tests {
             let goal = slot.map_or(aim, |b| b.gripping(aim, &palm));
             let mut wrists = [None, None];
             let changes = plan(&rig, &parents, &poses, &map, [None, Some(goal)], &mut wrists).unwrap();
-            let placed = Binding::place(&mut slot, wrists[1].as_ref().unwrap(), 34, &gun, true).unwrap();
+            let placed = Binding::place(&mut slot, wrists[1].as_ref().unwrap(), 34, &gun, Some(false)).unwrap();
             if frame == 0 {
                 continue;
             }
@@ -856,23 +916,33 @@ mod tests {
             let mut wrists = [None, None];
             plan(&rig, &parents, &poses, &map, [None, Some(aim)], &mut wrists).unwrap();
             wrists[1].take().unwrap()
-        }, 34, &Held { at: [3., 0., 0.], ..tipped(0.0).1 }, true).is_none());
+        }, 34, &Held { at: [3., 0., 0.], ..tipped(0.0).1 }, Some(false)).is_none());
     }
 
     #[test]
     fn a_kept_place_ignores_a_late_frame_and_is_learnt_anew_when_the_title_moves_the_thing() {
         let (_, gun) = tipped(0.0);
         let there = Joint { turn: [0., 0., 0., 1.], at: gun.at };
-        let mut b = Binding { bone: 34, grip: there, size: [1.; 3], learnt: LEARN, off: 0 };
+        let mut b = Binding { bone: 34, grip: there, size: [1.; 3], learnt: LEARN, off: 0, aimed: false };
         let moved = Joint { at: add(gun.at, [0.05, 0., 0.]), ..there };
         for frame in 0..200 {
-            b.learn(if frame % 3 == 0 { &moved } else { &there });
+            b.learn(if frame % 3 == 0 { &moved } else { &there }, false);
         }
         assert_eq!(b.grip, there);
         for _ in 0..200 {
-            b.learn(&moved);
+            b.learn(&moved, false);
         }
         assert!(length(sub(b.grip.at, moved.at)) < 0.01);
+        // The aiming pose's own place wins at the first aim, and carrying does not take it back.
+        for _ in 0..200 {
+            b.learn(&there, true);
+        }
+        let aimed = b.grip;
+        assert!(length(sub(aimed.at, there.at)) < 0.003);
+        for _ in 0..200 {
+            b.learn(&moved, false);
+        }
+        assert_eq!(b.grip, aimed);
     }
 
     #[test]
@@ -886,7 +956,7 @@ mod tests {
         let aim = ahead([0.1, 0.37, 1.25]);
         plan(&rig, &parents, &poses, &map, [None, Some(aim)], &mut wrists).unwrap();
         let mut slot = None;
-        Binding::place(&mut slot, wrists[1].as_ref().unwrap(), 34, &gun, true).unwrap();
+        Binding::place(&mut slot, wrists[1].as_ref().unwrap(), 34, &gun, Some(false)).unwrap();
         let goal = slot.unwrap().gripping(aim, &palm);
         let left = Binding::support(&goal, &palm, &other).unwrap();
         // As far from the gun hand as in the animation.

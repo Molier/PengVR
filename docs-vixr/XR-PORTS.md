@@ -13,6 +13,8 @@ What `VI-XR` took from other mods rather than wrote again: where from, which set
 | The picture from the aiming eye while the gun is before it | `sight` | jokinclown1/gta6-vr-mod `bs_frame` | `vixr-play/lib.rs`, `apps/pengvin/src/vr_camera.rs` | not seen in the title |
 | A scope or binoculars on the flat panel at their own zoom | `sight` | jokinclown1/gta6-vr-mod `bino0` | `apps/pengvin/src/vr_camera.rs` | unit test; not seen in the title |
 | A round kicks the drawn gun, by the kind of gun | `arms` | numbers from Half-Life: Alyx; the round from jokinclown1/gta6-vr-mod `hk_fireinfo` | `apps/pengvin/src/vr_shots.rs` | unit tests; not seen in the title |
+| The own body stands under the wearer's head, its neck behind the eyes when they look down | `arms_calm` | jokinclown1/gta6-vr-mod `bs20_neck`, `bs20_obj` | `vixr-core/comfort/own_body.rs`, `apps/pengvin/src/vr_arms.rs` | unit tests; not seen in the title |
+| Sleeves go with the drawn arm | `arms_calm` | jokinclown1/gta6-vr-mod `cl71_learn` | `vixr-core/motion/sleeves.rs` | unit test; not seen in the title |
 | No reload that was not asked for | `reload_hand` | jokinclown1/gta6-vr-mod `hk_rt` | `apps/pengvin/src/vr_shots.rs` | not seen in the title |
 
 ## Gunplay

@@ -128,6 +128,8 @@ pub struct Calm<'a> {
     /// Where the shoulders (left, right) are to be, in model space.
     pub shoulders: [V; 2],
     pub votes: &'a mut Votes,
+    /// The left and the right arm's.
+    pub sleeves: &'a mut [super::sleeves::Sleeve; 2],
 }
 
 impl Calm<'_> {
@@ -212,7 +214,7 @@ mod tests {
     #[test]
     fn a_shoulder_goes_no_further_than_an_arm_can_hide() {
         let mut votes = Votes::default();
-        let calm = Calm { shoulders: [[-0.18, 0.0, 1.4], [0.18, 1.0, 1.4]], votes: &mut votes };
+        let calm = Calm { shoulders: [[-0.18, 0.0, 1.4], [0.18, 1.0, 1.4]], votes: &mut votes, sleeves: &mut Default::default() };
         assert!(calm.shift(0, [-0.18, 0.0, 1.35]).iter().zip([0.0, 0.0, 0.05]).all(|(a, b)| (a - b).abs() < 1e-6));
         assert!((calm.shift(1, [0.18, 0.0, 1.4])[1] - SHOULDER_MOST_M).abs() < 1e-6);
         assert_eq!(calm.shift(0, [f32::NAN; 3]), [0.0; 3]);

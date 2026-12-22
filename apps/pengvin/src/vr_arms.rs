@@ -12,19 +12,21 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use pengvin_loader::settings::settings;
 use pengvin_loader::title_read;
 use pengvin_xr::{head, input};
+use vixr_core::comfort::own_body::{OwnBody, neck_back};
 use vixr_core::comfort::scale::Fit;
 use vixr_core::motion::arm_calm::{Calm, Torso, Votes};
 use vixr_core::motion::arm_rig::{self, Binding, Bone, Held, Rig, Wrist};
 use vixr_core::motion::grip_target::{GripPose, WristTarget, camera_basis, grip_offset_valid, grip_target, wrist_tilt};
 use vixr_core::motion::qmath::{dot3, quat_mul, quat_norm, quat_rotate_vec};
 use vixr_core::motion::reacquire::Reacquire;
+use vixr_core::motion::sleeves::Sleeve;
 use vixr_core::motion::two_hand_grip::{Target, TwoHandGrip};
 use vixr_core::stereo::camera::Basis;
 
@@ -53,7 +55,7 @@ const MAIN_PALETTES: [usize; 2] = [0x268, 0x2A8];
 const LIVE: Duration = Duration::from_millis(100);
 const HELD_LIVE: Duration = Duration::from_millis(300);
 /// A binding outlives short pauses, so that a gun is not bound again in the middle of a move.
-const BOUND: Duration = Duration::from_secs(2);
+const BOUND: Duration = Duration::from_secs(600);
 
 /// Three rows and a place; the fourth numbers are the title's, the last one two 16-bit steps of 32 m.
 pub(crate) type Matrix = [[f32; 4]; 4];
@@ -152,6 +154,10 @@ struct State {
     torso: (Torso, Option<Instant>),
     shoulders: Option<[[f32; 3]; 2]>,
     worn: Votes,
+    sleeves: [Sleeve; 2],
+    /// `[vr] arms_calm` too: the drawn body under the view, and how far it goes in the title's world.
+    own: (OwnBody, Option<Instant>),
+    under: [f32; 3],
     found: Option<Found>,
     wrists: [Option<Posed>; 2],
     holds: [Hold; 2],
@@ -176,7 +182,11 @@ impl State {
         let [mut other, aim] = hands.targets;
         let palm = arm_rig::between(poses, map, gun.bone(), right)?;
         let goal = gun.gripping(aim?, &palm);
-        let spot = arm_rig::between(poses, map, left, gun.bone()).and_then(|at| Binding::support(&goal, &palm, &at));
+        let support = arm_rig::between(poses, map, left, gun.bone());
+        if let Some(at) = support.filter(|_| vixr_play::stands_aiming()) {
+            LONG_GUN.store((0.2..0.55).contains(&at.from_origin()), Ordering::Relaxed);
+        }
+        let spot = support.and_then(|at| Binding::support(&goal, &palm, &at));
         let share = self.support.step(hands.when, hands.support.as_ref(), spot.as_ref(), self.two_handed.held());
         if let (Some(hand), Some(spot)) = (&mut other, spot) {
             *hand = blend(*hand, spot, share);
@@ -335,6 +345,29 @@ pub fn barrel() -> Option<[f32; 3]> {
     Some(out_of(&camera_basis(&rows(&hands.body))?, quat_rotate_vec(&aim.rotation, &[1.0, 0.0, 0.0])))
 }
 
+/// Puts the drawn body under the view for `[vr] arms_calm`; after [`camera`], with what it was given. `eyes` is the
+/// title's own camera, which is at the body's eyes.
+pub fn stand(base: Option<&Basis>, eyes: [f32; 4], place: [f32; 4], seen: &head::Sample) {
+    let off = base.filter(|_| settings().vr_play.arms_calm).map(|base| {
+        let by = between(eyes, place);
+        let [right, back] = neck_back(seen.recentred.orientation);
+        ([by[0], by[1]], [0, 1].map(|i| base[0][i] * right - base[1][i] * back))
+    });
+    state(|s| {
+        let now = Instant::now();
+        let dt = s.own.1.replace(now).map_or(0.0, |at| now.duration_since(at).as_secs_f32());
+        let [x, y] = s.own.0.step(off, dt);
+        s.under = [x, y, 0.0];
+    });
+}
+
+static LONG_GUN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title aims the gun in the hand with the other hand well ahead on it.
+pub fn long_gun() -> bool {
+    LONG_GUN.load(Ordering::Relaxed)
+}
+
 /// Where the shoulders hang under the headset, for `[vr] arms_calm`; after [`camera`], with what it was given.
 pub fn shoulders(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
     if !asked() || BASE.load(Ordering::Acquire) == 0 {
@@ -407,30 +440,30 @@ fn report(led: bool, targets: Option<[Option<WristTarget>; 2]>) {
     let count = |n: &AtomicU32| n.swap(0, Ordering::Relaxed);
     let wrists = targets.map(|t| t.map(|t| t.map(|t| t.wrist)));
     tracing::info!(led, ?wrists, palettes = count(&PALETTES), bones = count(&BONES), busy = count(&BUSY),
+        under_cm = ?state(|s| s.under).map(|v| v * 100.0),
         behind_ms_m_deg = ?std::mem::take(&mut *BEHIND.lock().unwrap_or_else(|e| e.into_inner())),
+        sleeves = ?state(|s| s.sleeves.each_ref().map(Sleeve::known)),
+        kept = ?state(|s| s.gun().map(|gun| gun.kept())),
         palm_m_support = ?std::mem::take(&mut *GRIPPED.lock().unwrap_or_else(|e| e.into_inner())),
         held_moved = count(&HELD_MOVED), held_left = count(&HELD_LEFT), "vr.arms: per second");
 }
 
 /// Puts the title's bones back when the routine they were moved for has returned.
 struct Moved {
-    before: Vec<(usize, Bone)>,
+    before: Vec<(usize, Vec<Bone>)>,
     _alone: MutexGuard<'static, ()>,
 }
 
 impl Drop for Moved {
     fn drop(&mut self) {
-        for (at, bone) in &self.before {
-            write(*at, bone);
+        for (at, bones) in &self.before {
+            write(*at, bones);
         }
     }
 }
 
-fn write(at: usize, bone: &Bone) -> bool {
-    let mut raw = [0; 48];
-    for (to, from) in raw.chunks_exact_mut(4).zip(bone) {
-        to.copy_from_slice(&from.to_le_bytes());
-    }
+fn write(at: usize, bones: &[Bone]) -> bool {
+    let raw: Vec<u8> = bones.as_flattened().iter().flat_map(|v| v.to_le_bytes()).collect();
     title_read::write(at, &raw)
 }
 
@@ -473,7 +506,14 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
     };
     let first = buffer + 0x30 + model * 48;
     let parents = shorts(pointer(data + 0x40)?, bones)?;
-    let poses = floats::<12>(first, model)?;
+    let as_given = floats::<12>(first, model)?;
+    let under = into(&camera_basis(&rows(&hands.body))?, state(|s| s.under));
+    let mut poses = as_given.clone();
+    for bone in poses.iter_mut() {
+        for (at, by) in bone[4..7].iter_mut().zip(under) {
+            *at += by;
+        }
+    }
     let map = shorts(first + model * 48, bones)?;
     let changes = state(|s| {
         let known = s.found.as_ref().is_some_and(|f| {
@@ -482,13 +522,17 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         if !known {
             let rig = arm_rig::discover(&parents, &poses, &map);
             tracing::info!(bones, model, joints = ?rig.as_ref().map(|r| r.each_ref().map(|arm| arm.joints)), "vr.arms: the player's arms");
-            s.worn = Votes::default();
+            (s.worn, s.sleeves) = Default::default();
+            if let Some(rig) = &rig {
+                let beside = arm_rig::beside_the_upper_arms(rig, &parents, &poses, &map);
+                tracing::info!(?beside, "vr.arms: bones by the upper arms that are none of them");
+            }
             s.found = Some(Found { data, parents: parents.clone(), rig: rig.ok_or_else(Instant::now) });
         }
         let targets = s.on_the_gun(&hands, &poses, &map).unwrap_or(hands.targets);
         let rig = s.found.as_ref()?.rig.as_ref().ok()?;
         let mut wrists = [None, None];
-        let calm = s.shoulders.map(|shoulders| Calm { shoulders, votes: &mut s.worn });
+        let calm = s.shoulders.map(|shoulders| Calm { shoulders, votes: &mut s.worn, sleeves: &mut s.sleeves });
         let changes = arm_rig::plan_with(rig, &parents, &poses, &map, targets, &mut wrists, calm)?;
         if main {
             sized(rig, &poses, &map);
@@ -500,12 +544,23 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         Some(changes)
     })?;
     let mut moved = Moved { before: Vec::with_capacity(changes.len()), _alone: alone };
-    for (i, bone) in &changes {
-        let at = first + i * 48;
-        if !write(at, bone) {
+    if under == [0.0; 3] {
+        for (i, bone) in &changes {
+            let at = first + i * 48;
+            if !write(at, &[*bone]) {
+                return None;
+            }
+            moved.before.push((at, vec![as_given[*i]]));
+        }
+    } else {
+        for (i, bone) in &changes {
+            poses[*i] = *bone;
+        }
+        // All of the body goes with it, in one piece.
+        moved.before.push((first, as_given));
+        if !write(first, &poses) {
             return None;
         }
-        moved.before.push((at, poses[*i]));
     }
     PALETTES.fetch_add(1, Ordering::Relaxed);
     if main && let Some(body) = matrix(hands.player + BODY_AT) {
@@ -543,7 +598,10 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
     let key = (parent, handle, bone, own);
     let bone = usize::try_from(bone).ok()?;
     let axes = camera_basis(&rows(&body))?;
-    let as_given = Held { axes: rows(given).map(|v| into(&axes, v)), at: into(&axes, reach) };
+    // Where the animated hand of the moved body has it; what hangs on the rest of the body goes with that.
+    let under = into(&axes, state(|s| s.under));
+    let at = into(&axes, reach);
+    let as_given = Held { axes: rows(given).map(|v| into(&axes, v)), at: std::array::from_fn(|i| at[i] + under[i]) };
     // The title's own function: not under our lock.
     let through = || {
         let link = record_of(parent);
@@ -585,17 +643,20 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
             return posed.wrist.moved(&as_given);
         }
         let mut slot = known.map(|i| hold.bound[i].binding);
-        let learn = known.is_none_or(|i| hold.bound[i].learnt != posed.when);
+        let learn = known.is_none_or(|i| hold.bound[i].learnt != posed.when).then(vixr_play::stands_aiming);
         let placed = Binding::place(&mut slot, &posed.wrist, bone, &as_given, learn)?;
         let now = Bound { key, seen: Instant::now(), learnt: posed.when, binding: slot? };
         if let Some(i) = known {
             hold.bound[i] = now;
         } else {
-            hold.bound.push(now);
+            // The hand is turned for the newest; a gun put away keeps its place for when it is drawn again.
+            hold.bound.insert(0, now);
+            hold.bound.truncate(8);
             tracing::info!(side, bone, own, things = hold.bound.len(), direct = parent == owner, ours, "vr.arms: a held thing goes with the hand");
         }
         Some(placed)
     });
+    let placed = placed.or_else(|| (ours && under != [0.0; 3]).then_some(as_given));
     let Some(placed) = placed else {
         HELD_LEFT.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -605,7 +666,7 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
     for (row, axis) in to.iter_mut().zip(placed.axes) {
         row[..3].copy_from_slice(&out_of(&axes, axis));
     }
-    let by = out_of(&axes, std::array::from_fn(|i| placed.at[i] - as_given.at[i]));
+    let by = out_of(&axes, std::array::from_fn(|i| placed.at[i] - at[i]));
     for (at, by) in to[3].iter_mut().zip(by) {
         *at += by;
     }
@@ -780,6 +841,16 @@ mod tests {
         assert!(move_arms(at, instance + 0x268).is_none(), "one at a time");
         drop(moved);
         assert_eq!(bits(std::hint::black_box(&buffer)), untouched);
+        // The whole body under the view, the hands still where they are asked for, and back.
+        state(|s| s.under = [0.0, -0.3, 0.0]);
+        let moved = move_arms(at, instance + 0x268).expect("the player's body");
+        // SAFETY: as above.
+        let read = |bone: usize| -> [f32; 3] { std::array::from_fn(|i| unsafe { buffer.as_ptr().add(12 + N * 12 + bone * 12 + 4 + i).read_volatile() }) };
+        assert_eq!(read(0), [0.0, -0.3, 0.0]);
+        assert!(read(33).iter().zip([0.1, 0.37, 1.25]).all(|(a, b)| (a - b).abs() < 1e-3), "{:?}", read(33));
+        drop(moved);
+        assert_eq!(bits(std::hint::black_box(&buffer)), untouched);
+        state(|s| s.under = [0.0; 3]);
         // Someone else's skeleton.
         let mut other = skeleton;
         other[1] = 0;

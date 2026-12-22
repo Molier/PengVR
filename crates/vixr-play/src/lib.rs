@@ -131,6 +131,7 @@ struct Pad {
     sights_at: f32,
     /// When the title's reload button was sent last.
     reload_at: Option<Instant>,
+    aims_since: Option<Instant>,
     /// The eye before them, in eye distances from the middle, how far the view has gone there, and when.
     eye_side: f32,
     eye_share: f32,
@@ -325,6 +326,18 @@ pub fn crouched(height: f32) -> f32 {
 /// Whether the title is made to aim: a trigger half pulled, or the gun at an eye.
 pub fn aiming() -> bool {
     state(|s| s.pad.sights.active || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD))
+}
+
+/// Whether it has been made to for long enough to stand so.
+pub fn stands_aiming() -> bool {
+    let aims = aiming();
+    state(|s| {
+        let since = if aims { s.pad.aims_since.get_or_insert_with(Instant::now).elapsed() } else { Default::default() };
+        if !aims {
+            s.pad.aims_since = None;
+        }
+        since.as_secs_f32() > 0.5
+    })
 }
 
 /// Whether the player is in a vehicle.
