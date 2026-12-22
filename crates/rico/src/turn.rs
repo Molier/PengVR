@@ -60,6 +60,27 @@ pub fn active() -> bool {
     crate::enabled()
 }
 
+/// Leads the player's look from outside the mouse (VI-XR: a hand). Called once an update, on the title's thread, with
+/// the look as it is (yaw, pitch, radians, left and up positive) and whether the title has locked it; gives the whole
+/// turn of this update, or `None` to leave the title's and the mouse's.
+pub type Lead = fn([f32; 2], bool) -> Option<[f32; 2]>;
+static LEAD: std::sync::OnceLock<Lead> = std::sync::OnceLock::new();
+
+/// Before [`install`].
+pub fn set_lead(lead: Lead) {
+    let _ = LEAD.set(lead);
+}
+
+/// Whether the actions of empty hands are on (greeting, the emote wheel): no weapon is out.
+pub fn unarmed() -> bool {
+    let (greet, emote_wheel) = crate::keyboard_events::unarmed_parts();
+    greet && emote_wheel
+}
+
+pub fn in_vehicle() -> bool {
+    crate::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed)
+}
+
 pub fn owns_mouse() -> bool {
     active() && BASE.load(Ordering::Relaxed) != 0
         && !crate::keyboard_events::LURING.load(Ordering::Relaxed)
@@ -163,6 +184,7 @@ extern "win64" fn after_aggregate(agg: usize) {
     let k = f64::from(t.turn_deg_per_count).to_radians() * if aim { f64::from(t.turn_aim_mult) } else { 1.0 };
     let yaw = (-dx * k) as f32;
     let pitch = (-dy * k * f64::from(t.turn_y_ratio) * if t.turn_invert_y { -1.0 } else { 1.0 }) as f32;
+    let (mut yaw, mut pitch, mut led) = (yaw, pitch, false);
     let delta = agg as *mut f32;
     // The aggregator's factors (agg+0x20, +0x30: it multiplies the delta by them in place).
     // SAFETY: the game's aggregator object, on the game's thread, inside the update using it.
@@ -195,6 +217,13 @@ extern "win64" fn after_aggregate(agg: usize) {
         if alt_feeding() && agg == PLAYER_AGG.load(Ordering::Relaxed) {
             cur = [0.0, 0.0];
         }
+        if let Some(lead) = LEAD.get().filter(|_| agg == player_agg) {
+            let look = (agg - AGG_IN_S + 0x10) as *const f32;
+            let have = [std::ptr::read_volatile(look), std::ptr::read_volatile(look.add(1))];
+            if let Some(turn) = lead(have, f[0] == 0.0 || f[1] == 0.0) {
+                (yaw, pitch, led) = (turn[0] - cur[0], turn[1] - cur[1], true);
+            }
+        }
         let out = [cur[0] + yaw, cur[1] + pitch];
         if out[0].is_finite() && out[1].is_finite() {
             std::ptr::write_volatile(delta, out[0]);
@@ -207,8 +236,12 @@ extern "win64" fn after_aggregate(agg: usize) {
         }
     }
     static LAST_MOVE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let moved = dx != 0.0 || dy != 0.0;
+    let moved = dx != 0.0 || dy != 0.0 || led;
     let now = std::time::Instant::now();
+    if led {
+        // As for the mouse: the title's aim help keeps off.
+        *MOVED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    }
     let mut last_move = LAST_MOVE.lock().unwrap_or_else(|e| e.into_inner());
     if moved {
         *last_move = Some(now);
@@ -420,7 +453,7 @@ unsafe extern "win64" fn base_eval(block: usize, flag: u8) {
 /// `base` is the title's image; nothing of the title runs yet.
 pub unsafe fn install(base: usize) {
     use crate::hooks::{patch, rel32, seal_stubs, stub_pages};
-    if !active() {
+    if !active() && LEAD.get().is_none() {
         return;
     }
     let page = stub_pages(base) as usize;
