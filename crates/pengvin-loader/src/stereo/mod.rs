@@ -97,11 +97,14 @@ pub enum CameraFov {
     Title,
     /// Both eyes' width, with the height the output's shape gives.
     Eyes,
+    /// All of both eyes. With the head on the camera it is also pitched to the middle of their height.
+    Whole,
 }
 
 pengvin_core::choices!(CameraFov {
     CameraFov::Title => "Title default",
-    CameraFov::Eyes => "Both eyes",
+    CameraFov::Eyes => "Both eyes' width",
+    CameraFov::Whole => "All of both eyes",
 });
 
 /// `[vr] head_pose`: what of the head goes on the title's camera.

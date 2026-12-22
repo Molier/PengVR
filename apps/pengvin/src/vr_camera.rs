@@ -27,7 +27,8 @@ use pengvin_loader::settings::settings;
 use pengvin_loader::stereo::{CameraBase, CameraFov, LateSplit};
 use pengvin_xr::head;
 use vixr_core::comfort::recenter::quat_to_ypr;
-use vixr_core::stereo::camera::{self, Base, Basis};
+use vixr_core::stereo::camera::{self, Base, Basis, Cover};
+use vixr_core::stereo::late_split::DEFAULT_IPD_MM;
 
 const PROPAGATE: usize = 0x04A2_47E0;
 /// `push r14; push rsi; push rdi; push rbx; sub rsp, 48h`.
@@ -47,15 +48,26 @@ struct Frame {
     near: f32,
 }
 
-/// The vertical field of view (degrees) the title's cameras get for the headset; `None` leaves them the title's.
-pub fn vfov() -> Option<f32> {
+/// The view the title's cameras get for the headset; `None` leaves them the title's.
+fn cover() -> Option<Cover> {
     let s = settings();
-    if !s.openxr || s.camera_fov != CameraFov::Eyes {
+    if !s.openxr || s.camera_fov == CameraFov::Title {
         return None;
     }
     let (eyes, aspect) = head::screen()?;
-    let ipd_m = s.late_split_ipd_mm.max(0.0) / 1000.0;
-    camera::cover_width_vfov_deg(&eyes, aspect, ipd_m, s.camera_margin_deg)
+    // 0 is the headset's own, which the warp has; here it only widens the edges a little.
+    let ipd_mm = if s.late_split_ipd_mm > 0.0 { s.late_split_ipd_mm } else { DEFAULT_IPD_MM };
+    let (ipd_m, margin) = (ipd_mm / 1000.0, s.camera_margin_deg);
+    if s.camera_fov == CameraFov::Whole {
+        // Only a frame with a head pose tells the warp which way it was drawn.
+        return camera::cover_eyes(&eyes, aspect, ipd_m, margin, head_on(s));
+    }
+    camera::cover_width_vfov_deg(&eyes, aspect, ipd_m, margin).map(|vfov_deg| Cover { vfov_deg, pitch_deg: 0.0 })
+}
+
+/// The vertical field of view (degrees) of [`cover`].
+pub fn vfov() -> Option<f32> {
+    cover().map(|cover| cover.vfov_deg)
 }
 
 /// Whether the head goes on the camera. Only with the eyes that take it back out: else it would shake the window.
@@ -84,9 +96,9 @@ static STATS: Mutex<Stats> = Mutex::new(Stats { since: None, frames: 0, posed: 0
 fn apply(frame: &mut Frame) {
     let s = settings();
     let title = *frame;
-    let wide = vfov();
+    let wide = cover();
     if let Some(wide) = wide {
-        frame.vfov = wide;
+        frame.vfov = wide.vfov_deg;
     }
     let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
     stats.frames += 1;
@@ -98,10 +110,13 @@ fn apply(frame: &mut Frame) {
             CameraBase::Pitch => Base::Pitch,
             CameraBase::Full => Base::Full,
         };
-        if let Some(seen) = turned(frame, keep, &sample.recentred, moves) {
+        let pitch_deg = wide.map_or(0.0, |wide| wide.pitch_deg);
+        let looks = |head| camera::pitched(head, pitch_deg);
+        let seen = head::Pose { orientation: looks(sample.recentred.orientation), ..sample.recentred };
+        if let Some(seen) = turned(frame, keep, &seen, moves) {
             *frame = seen;
             if frame.near.is_finite() && frame.near > 0.0 {
-                frame.near = head::stamp(frame.near, sample.rendered);
+                frame.near = head::stamp(frame.near, head::Rendered { drawn: looks(sample.rendered.head.orientation), ..sample.rendered });
             }
             stats.posed += 1;
         } else {
@@ -124,6 +139,7 @@ fn apply(frame: &mut Frame) {
     });
     let held = wide.and_then(|w| Some(camera::held_height(&head::screen()?.0, w)));
     tracing::info!(frames, posed, no_head, no_camera, title_vfov_deg = title.vfov, vfov_deg = frame.vfov,
+        camera_pitch_deg = wide.map_or(0.0, |wide| wide.pitch_deg),
         held_up_down = ?held, head_yaw = yaw, head_pitch = pitch, head_roll = roll,
         head_at = ?at.map(|at| at.position), title_forward = ?title.rows[1], forward = ?frame.rows[1],
         near = frame.near, "vr.camera: per second");

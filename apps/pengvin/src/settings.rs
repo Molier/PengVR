@@ -1148,16 +1148,16 @@ pengvin_core::section! {
         #[help = "Fill takes the background beside a hole; mark paints holes magenta for counting."]
         pub late_split_holes: pengvin_loader::stereo::LateSplitHoles = pengvin_loader::stereo::LateSplitHoles::Fill,
         #[title = "Late split eye distance (mm)"]
-        #[help = "Distance between the eyes in millimetres; each eye moves half of it from the centre view."]
+        #[help = "Distance between the eyes in millimetres; each eye moves half of it from the centre view. 0 takes the headset's own with openxr."]
         pub late_split_ipd_mm: f32 = 63.0,
         #[title = "Late split search (pixels)"]
         #[help = "Largest per-eye shift searched, in output pixels (at most 256)."]
         pub late_split_max_px: u32 = 96,
         #[title = "Camera field of view"]
-        #[help = "With openxr on, eyes makes the title draw as wide as both eyes see; without it the picture is a small window. The output's shape decides how much height is drawn."]
+        #[help = "With openxr on, eyes makes the title draw as wide as both eyes see, and the output's shape decides the height; whole draws all they see, best with head_pose on and a 3:2 output. With title the picture is a small window."]
         pub camera_fov: pengvin_loader::stereo::CameraFov = pengvin_loader::stereo::CameraFov::Title,
         #[title = "Camera margin (degrees)"]
-        #[help = "Drawn beyond the eyes' width on each side, for the head turning while a frame is made. Used with camera_fov eyes."]
+        #[help = "Drawn beyond what the eyes see on each side, for the head turning while a frame is made. Used with camera_fov eyes and whole."]
         pub camera_margin_deg: f32 = 3.0,
         #[title = "Head on the camera"]
         #[help = "With openxr on and late_split sbs, turns (rotation) or turns and moves (full) the title's camera with the head. Aiming stays with the title's own camera."]
@@ -2871,6 +2871,12 @@ mod tests {
         }
         let child: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(read(&child), (CameraFov::Eyes, 6.0, HeadPose::Full, CameraBase::Pitch, true));
+        for text in ["vr.camera_fov=whole", "vr.late_split_ipd_mm=0"] {
+            let flag = Flag::set(text).expect("vr camera flag parses");
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+        }
+        let loader = loader_settings(&settings).0;
+        assert_eq!((loader.camera_fov, loader.late_split_ipd_mm), (CameraFov::Whole, 0.0));
     }
 
     #[test]

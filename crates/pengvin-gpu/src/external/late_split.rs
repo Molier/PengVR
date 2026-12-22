@@ -316,7 +316,7 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         Some(eye) => {
             if FIRST[usize::from(eye.sign > 0.0)].set(()).is_ok() {
                 tracing::info!(sigma = eye.sign, ?source, depth = ?push.depth_size, out = ?push.out_size,
-                    to_source = ?push.to_source, transfer = push.transfer, fov_y_deg = eye.values.fov.to_degrees(),
+                    to_source = ?push.to_source, transfer = push.transfer, ipd_mm = warp.target.ipd_mm, fov_y_deg = eye.values.fov.to_degrees(),
                     near = eye.values.near, far = eye.values.far, k = push.k, "vr.openxr: first eye warp");
             }
         }
@@ -332,9 +332,10 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
 fn eye_push(eye: &xr::Eye, source: [u32; 2], target: &xr::Target) -> Result<Push, &'static str> {
     let cfg = pengvin_loader::settings::settings();
     let v = eye.values;
+    let ipd_mm = if cfg.late_split_ipd_mm > 0.0 { cfg.late_split_ipd_mm } else { target.ipd_mm };
     let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
     let (mut push, w) = plan(
-        LateSplit::Eye2, cfg.late_split_holes, cfg.late_split_ipd_mm,
+        LateSplit::Eye2, cfg.late_split_holes, ipd_mm,
         cfg.late_split_max_px, &p, source, v.render, 0,
     )?;
     push.sigma = eye.sign;
