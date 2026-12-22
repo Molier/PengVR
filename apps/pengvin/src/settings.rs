@@ -1210,7 +1210,71 @@ pengvin_core::section! {
         #[title = "Start in first person"]
         #[help = "Steps the camera to first person once, when play begins. Needs title.first_person."]
         pub first_person_start: bool = false,
+        #[title = "Finger on the trigger aims"]
+        #[help = "With aim = hand, the gun follows the hand only while a finger rests on its trigger, and the view otherwise: doors and people are then picked by looking. Needs controllers that feel fingers; without them the hand aims all the time."]
+        pub trigger_ready: bool = false,
+        #[title = "Trigger breaks like the gun's"]
+        #[help = "The gun hand's trigger fires where the title puts the weapon's own resistance, and must come back before the next shot."]
+        pub trigger_break: bool = false,
+        #[title = "Fine vibration"]
+        #[help = "Gives the controllers the title's haptic track and trigger effects with their strength and pitch, by hand; off, only its two motors."]
+        pub fine_haptics: bool = false,
+        #[title = "Controller batteries"]
+        #[help = "Shows both batteries under the interface's panel, in menus and wheels and whenever one is low. Needs interface_deg."]
+        pub battery: bool = false,
     }
+    maps {
+        pub bindings: BTreeMap<VrControl, VrSends>,
+    }
+}
+
+/// `[vr.bindings]`: a control of the headset's controllers, for all modes or, as `vehicle.left_grip`, for one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct VrControl(String);
+
+impl<'de> Deserialize<'de> for VrControl {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use vixr_play::bindings::{CONTROLS, MODES, control};
+        let name = String::deserialize(deserializer)?;
+        if control(&name).is_some() {
+            return Ok(Self(name));
+        }
+        let modes = MODES.map(|m| m.0).join(", ");
+        Err(serde::de::Error::custom(format!(
+            "`{name}` is no control: one of {}, or with a mode ({modes}) and a dot before it",
+            CONTROLS.join(", ")
+        )))
+    }
+}
+
+/// `[vr.bindings]`: what a control sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct VrSends(String);
+
+impl<'de> Deserialize<'de> for VrSends {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use vixr_play::bindings::{CONTROLS, PAD, sends};
+        let name = String::deserialize(deserializer)?;
+        if sends(&name).is_some() {
+            return Ok(Self(name));
+        }
+        let known = CONTROLS[..PAD].join(", ");
+        Err(serde::de::Error::custom(format!(
+            "nothing is sent as `{name}`: one of {known}, recentre or none"
+        )))
+    }
+}
+
+pengvin_core::text!(VrSends);
+
+fn vr_bindings(changes: &BTreeMap<VrControl, VrSends>) -> vixr_play::Bindings {
+    vixr_play::Bindings::changed(
+        changes
+            .iter()
+            .map(|(control, sends)| (control.0.as_str(), sends.0.as_str())),
+    )
 }
 
 pengvin_core::section! {
@@ -2110,6 +2174,10 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             turn_shade: s.vr.turn_shade,
             first_person_start: s.vr.first_person_start,
             interface_deg: s.vr.interface_deg,
+            trigger_ready: s.vr.trigger_ready,
+            trigger_break: s.vr.trigger_break,
+            fine_haptics: s.vr.fine_haptics,
+            battery: s.vr.battery,
         },
     };
     (loader, fly)
@@ -2261,7 +2329,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     });
     let (loader, fly) = loader_settings(&s);
     pengvin_loader::settings::install(loader);
-    vixr_play::install();
+    vixr_play::install(vr_bindings(&s.vr.bindings));
     pengvin_gpu::settings::install(gpu_settings(&s, decided));
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
@@ -2927,6 +2995,49 @@ mod tests {
         let child: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         let on = read(&child);
         assert_eq!((on.controllers, on.aim, on.turn_snap_deg, on.left_handed), (true, Aim::Hand, 30.0, true));
+    }
+
+    #[test]
+    fn vr_bindings_are_read_from_flags_and_the_file_and_refuse_unknown_names() {
+        use vixr_play::bindings::{LEFT_GRIP, Mode, Sends};
+        let mut settings = Settings::default();
+        assert_eq!(
+            vr_bindings(&settings.vr.bindings),
+            vixr_play::Bindings::default()
+        );
+        for text in [
+            "vr.bindings.left_grip=right_bumper",
+            "vr.bindings.vehicle.left_grip=a",
+        ] {
+            let flag = Flag::set(text).expect("a binding parses");
+            settings.apply(
+                &flag.layer,
+                "",
+                &Source::Flag(flag.name),
+                &mut Origins::default(),
+            );
+        }
+        let child: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let all = vr_bindings(&child.vr.bindings);
+        assert_eq!(
+            (
+                all.of(Mode::Foot, LEFT_GRIP),
+                all.of(Mode::Vehicle, LEFT_GRIP)
+            ),
+            (Sends::Pad(11), Sends::Pad(2))
+        );
+        let file: SettingsLayer =
+            toml::from_str("[vr.bindings]\nleft_grip = \"none\"\n\"wheel.a\" = \"recentre\"\n")
+                .unwrap();
+        assert_eq!(file.vr.bindings.len(), 2);
+        for text in [
+            "vr.bindings.boat.a=a",
+            "vr.bindings.nose=a",
+            "vr.bindings.a=left_grip",
+        ] {
+            assert!(Flag::set(text).is_err(), "{text}");
+        }
     }
 
     #[test]

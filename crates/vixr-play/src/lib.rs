@@ -8,21 +8,28 @@
 //! title's thread       body(): each camera frame: is the title's camera the look's? then draw from the body's heading
 //! ```
 //!
+//! What a control sends is a table by mode ([`Bindings`], `[vr.bindings]`); what the hands feel is in [`feel`].
+//!
 //! The title's look is led only in first person on foot. Everywhere else the right stick and the title's own camera
 //! work as with any pad, and the head looks round on top of it.
+
+mod feel;
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use pengvin_linux::input::ControllerState;
+use pengvin_linux::input::report::Trigger;
 use pengvin_loader::settings::{VrPlay, settings};
 use pengvin_loader::stereo::{Aim, HeadPose, LateSplit};
-use pengvin_loader::{first_person, keyboard_events, turn};
-use pengvin_xr::input::{self, Hand, LEFT, RIGHT, Raw};
+use pengvin_loader::{first_person, haptics, keyboard_events, pad_effects, turn};
+use pengvin_xr::input::{self, Hand, LEFT, RIGHT, Raw, button};
 use pengvin_xr::{head, overlay};
 use vixr_core::comfort::idle_keepalive::{IdleKeepalive, KeepaliveConfig, Sample as Moved};
 use vixr_core::comfort::turn::vignette_amount;
+pub use vixr_core::interact::bindings::{self, Bindings};
+use vixr_core::interact::bindings::{Binder, CONTROLS, LEFT_GRIP, LEFT_TRIGGER, Latch, Mode};
 use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_S};
 use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
 use vixr_core::motion::holster::{BodyFrame, DEFAULT_ZONES, Event, Holsters};
@@ -39,7 +46,10 @@ const LIVE: Duration = Duration::from_millis(250);
 /// Head to belt and to breastbone, metres, for the holsters.
 const HIPS_BELOW: f32 = 0.64;
 const CHEST_BELOW: f32 = 0.28;
-const GRIPPED: f32 = 0.5;
+/// The gun stays with the hand this long after the finger left the trigger.
+const READY: Duration = Duration::from_millis(700);
+/// A battery below this is always shown.
+const LOW: f32 = 0.2;
 /// The right stick's value and time that keep the title's idle camera away: 0.4 ended one, 0.2 did not. While the look
 /// is led the title's own turn is taken back out, so nobody sees it.
 const NUDGE: f32 = 0.5;
@@ -60,7 +70,11 @@ struct State {
     /// The title's camera was the look's at its last frame.
     ours: bool,
     triggers: [f32; 2],
-    squeezes: [f32; 2],
+    /// The grips that are held.
+    grips: [bool; 2],
+    /// A finger was on the gun hand's trigger; `None` while the controllers do not feel fingers.
+    ready: Option<Instant>,
+    feels: bool,
     armed: bool,
     motors: [f32; 2],
     pad: Pad,
@@ -71,6 +85,13 @@ struct State {
 #[derive(Default)]
 struct Pad {
     shaper: Shaper,
+    binder: Binder,
+    grips: [Latch; 2],
+    mode: Mode,
+    sent: u32,
+    track: feel::Track,
+    pulls: [feel::Pull; 2],
+    effects: Option<[Trigger; 2]>,
     flick: Flick,
     holsters: Holsters,
     polled: Option<Instant>,
@@ -106,6 +127,7 @@ struct Stats {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static BINDINGS: OnceLock<Bindings> = OnceLock::new();
 
 fn state<R>(run: impl FnOnce(&mut State) -> R) -> R {
     let mut state: MutexGuard<'_, Option<State>> = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -129,9 +151,13 @@ fn clock() -> f32 {
 
 /// Asks for the controllers and takes the title's look, when `[vr]` wants them. Before the headset's session is made
 /// and before PengVIn hooks the look.
-pub fn install() {
+pub fn install(bound: Bindings) {
     let Some(play) = asked() else { return };
+    let _ = BINDINGS.set(bound);
     input::want();
+    if play.fine_haptics {
+        haptics::tap();
+    }
     let s = settings();
     if play.aim != Aim::Title {
         if s.head_pose.any() && s.late_split == LateSplit::Sbs {
@@ -185,9 +211,14 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
             head_p: head.position,
             hand_p: hands[gun].map(|hand| hand.grip.position),
         });
-        let aims = armed || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
+        let ready = if play.trigger_ready && s.feels {
+            s.ready.is_some_and(|at| at.elapsed() < READY)
+        } else {
+            armed
+        };
+        let aims = ready || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
         let by_hand = hands[gun].filter(|_| aims).and_then(|hand| {
-            let support = hands[other].filter(|_| play.two_handed && s.squeezes[other] > GRIPPED);
+            let support = hands[other].filter(|_| play.two_handed && s.grips[other]);
             let ray = Ray {
                 from: hand.aim.position,
                 orientation: hand.aim.orientation,
@@ -252,19 +283,56 @@ pub fn pad() -> Option<ControllerState> {
     let play = asked()?;
     let raw = input::sync();
     let Some(raw) = raw else {
-        state(|s| (s.triggers, s.squeezes, s.motors) = Default::default());
+        state(|s| (s.triggers, s.grips, s.ready, s.motors) = Default::default());
         return None;
     };
     let wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed);
     let menu = in_menu();
     let hands = if play.wheel_by_hand && wheel || play.holsters { input::hands() } else { [None; 2] };
     let now = clock();
+    let mode = match (menu, wheel) {
+        (true, _) => Mode::Menu,
+        (_, true) => Mode::Wheel,
+        _ if turn::in_vehicle() => Mode::Vehicle,
+        _ => Mode::Foot,
+    };
+    let batteries = if play.battery {
+        input::batteries()
+    } else {
+        [None; 2]
+    };
+    let shown = |level: &f32| mode == Mode::Menu || mode == Mode::Wheel || *level < LOW;
+    overlay::batteries(batteries.map(|b| b.map(|b| b.level).filter(shown)));
     let (shaped, motors) = state(|s| {
         let (gun, _) = sides(&play);
-        (s.triggers, s.squeezes) = (raw.triggers, raw.squeezes);
+        s.triggers = raw.triggers;
+        s.grips = std::array::from_fn(|i| s.pad.grips[i].step(raw.squeezes[i]));
+        s.feels = raw.feels;
+        if raw.touches & (button::LEFT_TRIGGER << gun) != 0 || raw.triggers[gun] > 0.05 {
+            s.ready = Some(Instant::now());
+        }
+        let pulled = s.pulls(&play, &raw, gun);
+        let mut levels = levels(&raw);
+        if play.trigger_break && pulled[gun].wall {
+            levels[LEFT_TRIGGER + gun] = f32::from(u8::from(pulled[gun].broken));
+        }
+        if std::mem::replace(&mut s.pad.mode, mode) != mode {
+            tracing::info!(?mode, "vr.play: the controls' mode");
+        }
+        let bound = s
+            .pad
+            .binder
+            .step(BINDINGS.get_or_init(Bindings::default), mode, &levels);
         let live = s.looked.is_some_and(|at| at.elapsed() < LIVE);
-        let steering = s.steer.base().filter(|_| live && s.ours && !menu);
-        let hand = hands[gun].filter(|_| play.wheel_by_hand && wheel).map(|hand| beside(&hand, s.head_yaw));
+        let steering = s
+            .steer
+            .base()
+            .filter(|_| live && s.ours && !menu)
+            // A minigame's right stick is its own.
+            .filter(|_| !keyboard_events::IN_MINIGAME.load(Relaxed));
+        let hand = hands[gun]
+            .filter(|_| play.wheel_by_hand && wheel)
+            .map(|hand| beside(&hand, s.head_yaw));
         let context = Context {
             steering: steering.is_some(),
             wheel,
@@ -272,9 +340,14 @@ pub fn pad() -> Option<ControllerState> {
             walk: steering.filter(|_| play.walk_by_head).map(|body| wrap(body + s.head_yaw - s.look[0])),
             hand,
         };
-        let controls =
-            Controls { buttons: raw.buttons, triggers: raw.triggers, sticks: raw.sticks, dpad: raw.dpad };
+        let controls = Controls {
+            buttons: bound.buttons,
+            triggers: bound.triggers,
+            sticks: raw.sticks,
+            dpad: raw.dpad,
+        };
         let mut shaped = s.pad.shaper.step(&controls, &context, now);
+        shaped.recentre |= bound.recentre;
         if play.holsters && raw.dpad && context.steering {
             shaped.buttons |= s.holster(&raw, hands[gun], gun, now);
         }
@@ -282,15 +355,22 @@ pub fn pad() -> Option<ControllerState> {
         if context.steering && shaped.sticks[1] == [0.0; 2] {
             shaped.sticks[1][0] = s.keep_awake(&raw, now);
         }
-        (shaped, s.motors(&play, &raw))
+        if std::mem::replace(&mut s.pad.sent, shaped.buttons) != shaped.buttons {
+            tracing::info!(
+                buttons = format_args!("{:#x}", shaped.buttons),
+                ?mode,
+                "vr.play: sent to the title"
+            );
+        }
+        (shaped, s.motors(&play, &raw, &pulled))
     });
     if shaped.recentre {
         head::recentre();
-        input::pulse(LEFT, 0.6, Duration::from_millis(40));
-        input::pulse(RIGHT, 0.6, Duration::from_millis(40));
+        input::pulse(LEFT, 0.6, 0.0, Duration::from_millis(40));
+        input::pulse(RIGHT, 0.6, 0.0, Duration::from_millis(40));
     }
-    for (side, level) in motors.into_iter().enumerate() {
-        input::vibrate(side, level);
+    for (side, (level, hz)) in motors.into_iter().enumerate() {
+        input::vibrate(side, level, hz);
     }
     start_in_first_person(&play, menu);
     let [[left_x, left_y], [right_x, right_y]] = shaped.sticks;
@@ -302,6 +382,18 @@ pub fn pad() -> Option<ControllerState> {
         left_y,
         right_x,
         right_y,
+    })
+}
+
+/// How far each control of [`CONTROLS`] is pressed. An end stop is the whole way, wherever the axis then stands.
+fn levels(raw: &Raw) -> [f32; CONTROLS.len()] {
+    std::array::from_fn(|n| {
+        let axis = match n {
+            LEFT_GRIP.. => raw.squeezes[n - LEFT_GRIP],
+            LEFT_TRIGGER.. => raw.triggers[n - LEFT_TRIGGER],
+            _ => 0.0,
+        };
+        if raw.buttons >> n & 1 != 0 { 1.0 } else { axis }
     })
 }
 
@@ -376,21 +468,62 @@ impl State {
                 }
             }
         }
-        pad.weapon_held &= raw.squeezes[gun] > GRIPPED;
-        if pad.weapon_held || now < pad.weapon_until { LEFT_SHOULDER } else { 0 }
+        pad.weapon_held &= self.grips[gun];
+        if pad.weapon_held || now < pad.weapon_until {
+            LEFT_SHOULDER
+        } else {
+            0
+        }
+    }
+
+    /// Both triggers under the title's effects; the gun hand's is the title's right one. Clicks go out at once.
+    fn pulls(&mut self, play: &VrPlay, raw: &Raw, gun: usize) -> [feel::Pulled; 2] {
+        if !play.fine_haptics && !play.trigger_break {
+            return Default::default();
+        }
+        let effects = pad_effects::title_triggers();
+        if self.pad.effects.replace(effects) != Some(effects) {
+            tracing::info!(left = ?effects[0], right = ?effects[1], "vr.play: the title's trigger effects");
+        }
+        std::array::from_fn(|side| {
+            let pulled =
+                self.pad.pulls[side].poll(effects[usize::from(side == gun)], raw.triggers[side]);
+            if let Some(((level, hz), length)) = pulled.click.filter(|_| play.fine_haptics) {
+                input::pulse(side, level, hz, length);
+            }
+            pulled
+        })
     }
 
     /// Each hand's motor: the title's on the gun hand and, softer, the other; a kick of our own when a shot brings none.
-    fn motors(&mut self, play: &VrPlay, raw: &Raw) -> [f32; 2] {
+    /// With `fine_haptics` also the title's haptic track, by hand, and its shaking triggers.
+    fn motors(&mut self, play: &VrPlay, raw: &Raw, pulled: &[feel::Pulled; 2]) -> [feel::Buzz; 2] {
         let (gun, other) = sides(play);
-        let level = self.motors[0].max(self.motors[1]);
+        let (level, hz) = feel::rumble(self.motors);
+        let hz = if play.fine_haptics { hz } else { 0.0 };
         let fired = raw.triggers[gun] > 0.6;
         let shot = fired && !std::mem::replace(&mut self.pad.fired, fired);
         self.pad.fired = fired;
         let by_hand = matches!(self.steer.lead(), Some(Lead::Hand | Lead::BothHands));
-        let mut motors = [0.0; 2];
-        motors[gun] = if shot && self.armed && by_hand { level.max(0.5) } else { level };
-        motors[other] = if self.steer.lead() == Some(Lead::Hand) { 0.0 } else { level * 0.7 };
+        let one_hand = self.steer.lead() == Some(Lead::Hand);
+        let mut motors = [(0.0, hz); 2];
+        motors[gun].0 = if shot && self.armed && by_hand {
+            level.max(0.5)
+        } else {
+            level
+        };
+        motors[other].0 = if one_hand { 0.0 } else { level * 0.7 };
+        if play.fine_haptics {
+            let mut track = self.pad.track.poll();
+            if one_hand {
+                // The track was made for two hands on one pad: a hand off the gun hardly feels its shots.
+                track[gun] = feel::stronger(track[gun], track[other]);
+                track[other].0 *= 0.3;
+            }
+            for (side, motor) in motors.iter_mut().enumerate() {
+                *motor = feel::stronger(feel::stronger(*motor, track[side]), pulled[side].buzz);
+            }
+        }
         motors
     }
 }
@@ -431,14 +564,15 @@ fn report() {
         (since.elapsed().as_secs_f32() >= 1.0).then(|| {
             let stats = std::mem::replace(&mut s.stats, Stats { since: Some(Instant::now()), ..Stats::default() });
             s.stats.asked = stats.asked;
-            (stats, s.steer, s.look, s.head_yaw, s.armed)
+            let ready = s.ready.is_some_and(|at| at.elapsed() < READY);
+            (stats, s.steer, s.look, s.head_yaw, s.armed, ready, s.grips)
         })
     }) else {
         return;
     };
-    let (stats, steer, look, head_yaw, armed) = line;
+    let (stats, steer, look, head_yaw, armed, ready, grips) = line;
     let deg = |a: [f32; 2]| a.map(f32::to_degrees);
-    tracing::info!(looks = stats.looks, nudges = stats.nudges, led = stats.led, locked = stats.locked, lead = ?steer.lead(), armed,
+    tracing::info!(looks = stats.looks, nudges = stats.nudges, led = stats.led, locked = stats.locked, lead = ?steer.lead(), armed, ready, ?grips,
         first_person = ?first_person::shown(), vehicle = turn::in_vehicle(), body_deg = ?steer.base().map(f32::to_degrees),
         head_yaw_deg = head_yaw.to_degrees(), hand_deg = ?stats.hand.map(deg), look_deg = ?deg(look),
         camera_deg = ?deg(stats.camera), miss_deg = stats.miss / stats.led.max(1) as f32, miss_max_deg = stats.miss_max,
@@ -457,6 +591,44 @@ mod tests {
         assert_eq!(pad(), None);
         assert_eq!(body([0.0, 1.0, 0.0]), None);
         assert_eq!(lead([0.0; 2], false), None);
+    }
+
+    #[test]
+    fn every_control_arrives_at_its_own_number() {
+        let raw = Raw {
+            triggers: [0.4, 0.0],
+            squeezes: [0.0, 0.7],
+            buttons: button::A | button::RIGHT_TRIGGER,
+            ..Raw::default()
+        };
+        let mut want = [0.0; CONTROLS.len()];
+        (want[2], want[14], want[15], want[17]) = (1.0, 0.4, 1.0, 0.7);
+        assert_eq!(levels(&raw), want);
+    }
+
+    #[test]
+    fn a_shot_shakes_the_gun_hand_and_hardly_the_other() {
+        let mut s = State {
+            motors: [0.8, 0.2],
+            ..State::default()
+        };
+        let play = VrPlay::default();
+        let motors = s.motors(&play, &Raw::default(), &Default::default());
+        assert_eq!(
+            motors.map(|m| m.1),
+            [0.0; 2],
+            "without fine haptics the pitch is the controller's own"
+        );
+        assert!(motors[RIGHT].0 == 0.8 && (motors[LEFT].0 - 0.56).abs() < 1e-6);
+        s.steer.step([0.0; 2], [0.0; 2], Lead::Hand, 0.0, 0.01);
+        let play = VrPlay {
+            fine_haptics: true,
+            ..play
+        };
+        assert_eq!(
+            s.motors(&play, &Raw::default(), &Default::default()),
+            [(0.0, 60.0), (0.8, 60.0)]
+        );
     }
 
     #[test]
