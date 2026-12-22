@@ -94,6 +94,12 @@ pub fn base(camera: &Basis, keep: Base) -> Option<Basis> {
     Some([right, forward, cross(right, forward)])
 }
 
+/// A level camera looking along `heading`: radians, left positive, 0 along +Y.
+pub fn level(heading: f32) -> Basis {
+    let (s, c) = heading.sin_cos();
+    [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]
+}
+
 /// A pose relative to the recentred origin: level `heading` and `origin`, all in one OpenXR space.
 pub fn recentred(heading: [f32; 4], origin: [f32; 3], orientation: [f32; 4], position: [f32; 3]) -> ([f32; 4], [f32; 3]) {
     let back = qconj(qnorm(heading));

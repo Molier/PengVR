@@ -42,6 +42,25 @@ pub struct Settings {
     pub head_pose: crate::stereo::HeadPose,
     pub camera_base: crate::stereo::CameraBase,
     pub flat_quad: bool,
+    pub vr_play: VrPlay,
+}
+
+/// `[vr] controllers`, `aim` and what goes with them: playing with the headset's controllers.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VrPlay {
+    pub controllers: bool,
+    pub aim: crate::stereo::Aim,
+    pub left_handed: bool,
+    pub turn_snap_deg: f32,
+    pub turn_speed_deg: f32,
+    pub walk_by_head: bool,
+    pub aim_pitch_deg: f32,
+    pub aim_dot: bool,
+    pub two_handed: bool,
+    pub holsters: bool,
+    pub wheel_by_hand: bool,
+    pub turn_shade: f32,
+    pub first_person_start: bool,
 }
 
 /// Host session identity and completed export states.

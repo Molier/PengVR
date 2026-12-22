@@ -132,6 +132,25 @@ pengvin_core::choices!(HeadPose {
     HeadPose::Full => "Rotation and position",
 });
 
+/// `[vr] aim`: what leads the title's look, and with it the character and the gun, in first person.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Aim {
+    /// The right stick, as with any pad.
+    #[default]
+    Title,
+    /// Where the head looks.
+    Head,
+    /// The gun hand while a weapon is out, else the head.
+    Hand,
+}
+
+pengvin_core::choices!(Aim {
+    Aim::Title => "Right stick",
+    Aim::Head => "Head",
+    Aim::Hand => "Gun hand",
+});
+
 /// `[vr] camera_base`: what of the title's camera the head is added to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -426,6 +426,12 @@ static UNASKED: Mutex<Vec<(u32, Seen)>> = Mutex::new(Vec::new());
 /// The view state the toggle's query saw last (`i64::MIN`: none yet), and how many of its
 /// changes were seen.
 static LAST_STATE: AtomicI64 = AtomicI64::new(i64::MIN);
+/// Whether the view was in first person at the toggle's last query; `None` before the first.
+pub fn shown() -> Option<bool> {
+    let state = LAST_STATE.load(Relaxed);
+    (state != i64::MIN).then_some(state == i64::from(FIRST_PERSON))
+}
+
 static STATE_CHANGES: AtomicUsize = AtomicUsize::new(0);
 
 /// The context's flags a View press that asks nothing is logged with: the title's phone request
