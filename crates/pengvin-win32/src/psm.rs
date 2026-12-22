@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -223,14 +223,27 @@ fn finish(how: &str, done: bool, exit_by: Instant) {
 }
 
 static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-static SIGNALLED: AtomicBool = AtomicBool::new(false);
+/// When the first end signal came, milliseconds of the monotonic clock; 0 for none.
+static SIGNALLED: AtomicU64 = AtomicU64::new(0);
+/// Whoever ends a run may signal its launcher and the title both, and the launcher passes it on; so may a terminal.
+/// Signals this close together are one request.
+const SAME_REQUEST_MS: u64 = 500;
 
 const END_SIGNALS: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGINT];
 
-/// `SIGTERM` or `SIGINT`: the first one wakes the thread; a second one is fatal at once, so a
+/// `SIGTERM` or `SIGINT`: the first one wakes the thread; a later one is fatal at once, so a
 /// title that does not end can still be stopped. Only async-signal-safe calls.
 extern "C" fn on_end_signal(sig: libc::c_int) {
-    if SIGNALLED.swap(true, Ordering::SeqCst) {
+    // SAFETY: plain data, which the async-signal-safe call fills.
+    let now = unsafe {
+        let mut now: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+        (now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000).max(1)
+    };
+    if let Err(first) = SIGNALLED.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst) {
+        if now.saturating_sub(first) < SAME_REQUEST_MS {
+            return;
+        }
         // SAFETY: async-signal-safe; the signal is blocked in this handler, so the raised one
         // arrives with the default action once it returns.
         unsafe {
@@ -489,7 +502,7 @@ mod tests {
     fn in_own_process(name: &str) -> std::process::Output {
         let _forking = crate::forks::starting();
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args([&format!("psm::tests::{name}"), "--exact", "--test-threads=1"])
+            .args([&format!("psm::tests::{name}"), "--exact", "--test-threads=1", "--nocapture"])
             .env(SIGNAL_CHILD, "1")
             .output()
             .unwrap()
@@ -512,18 +525,22 @@ mod tests {
     }
 
     #[test]
-    fn a_second_end_signal_is_fatal() {
+    fn a_later_end_signal_is_fatal() {
         if std::env::var_os(SIGNAL_CHILD).is_some() {
             watch_end_signals(|_| {}).unwrap();
-            // SAFETY: the first is the handler's; the second takes the default action.
+            // SAFETY: the first two are the handler's, one request passed on; the last takes the default action.
             unsafe {
                 libc::raise(libc::SIGTERM);
+                libc::raise(libc::SIGTERM);
+                println!("still here");
+                std::thread::sleep(Duration::from_millis(SAME_REQUEST_MS + 50));
                 libc::raise(libc::SIGTERM);
             }
             std::process::exit(0);
         }
         use std::os::unix::process::ExitStatusExt;
-        let status = in_own_process("a_second_end_signal_is_fatal").status;
-        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+        let out = in_own_process("a_later_end_signal_is_fatal");
+        assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("still here"), "{out:?}");
     }
 }
