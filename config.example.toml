@@ -52,6 +52,9 @@
 # head_pose = "rotation"         # with late_split = "sbs": "off" (picture fixed to the head), "rotation" or "full" (position too); default: "off"
 # camera_base = "pitch"          # the head is added to the title camera's heading ("level"), heading and pitch ("pitch") or all ("full"); default: "level"
 # flat_quad = true               # shows menus and loading screens in the headset as a flat screen; default: false
+# height_m = 0.1                # raises the eyes this many metres above where the title puts them, -0.8 to 0.8; default: 0
+# world_scale = 1.1             # above 1 the world seems larger, 0.5 to 2; default: 1
+# fade_ms = 250                 # the view comes back from black this slowly after a cut or a recentring; default: 0, never black
 # lens_mask = true               # leaves the corners the lenses hide out of the eyes' pictures; default: false
 # eye_scale = 0.85               # the eyes' pictures' width and height against what the headset asks for, 0.5 to 1; default: 1
 # pacing = "refresh"             # "refresh": the headset runs at its own rate and shows the newest pair; default: "title"

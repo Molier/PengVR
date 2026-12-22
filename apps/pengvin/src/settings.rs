@@ -1168,6 +1168,15 @@ pengvin_core::section! {
         #[title = "Menus as a flat screen"]
         #[help = "With openxr on and late_split sbs, shows frames without a 3D picture as a screen two metres ahead."]
         pub flat_quad: bool = false,
+        #[title = "Height (metres)"]
+        #[help = "Raises the eyes above where the title puts them, or lowers them, -0.8 to 0.8. Needs head_pose."]
+        pub height_m: f32 = 0.0,
+        #[title = "World scale"]
+        #[help = "How large the world seems, 0.5 to 2: above 1 larger. Eye distance and the head's and hands' movements follow. Needs head_pose."]
+        pub world_scale: f32 = 1.0,
+        #[title = "Fade from black (milliseconds)"]
+        #[help = "The view comes back from black this slowly after a cut to another camera and after recentring; 0 never goes black. 250 reads well. Needs controllers and head_pose."]
+        pub fade_ms: f32 = 0.0,
         #[title = "Interface width in the headset (degrees)"]
         #[help = "With openxr on, shows the title's menus and HUD on a see-through panel two metres ahead, this wide; 0 leaves them out. 60 to 70 reads well."]
         pub interface_deg: f32 = 0.0,
@@ -2171,6 +2180,9 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         head_pose: s.vr.head_pose,
         camera_base: s.vr.camera_base,
         flat_quad: s.vr.flat_quad,
+        height_m: s.vr.height_m,
+        world_scale: s.vr.world_scale,
+        fade_ms: s.vr.fade_ms,
         vr_play: pengvin_loader::settings::VrPlay {
             controllers: s.vr.controllers,
             aim: s.vr.aim,
@@ -3073,7 +3085,9 @@ mod tests {
         }
         let child: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(read(&child), (CameraFov::Eyes, 6.0, HeadPose::Full, CameraBase::Pitch, true));
-        for text in ["vr.camera_fov=whole", "vr.late_split_ipd_mm=0"] {
+        let l = loader_settings(&settings).0;
+        assert_eq!((l.height_m, l.world_scale, l.fade_ms), (0.0, 1.0, 0.0));
+        for text in ["vr.height_m=-0.1", "vr.world_scale=1.1", "vr.fade_ms=250", "vr.camera_fov=whole", "vr.late_split_ipd_mm=0"] {
             let flag = Flag::set(text).expect("vr camera flag parses");
             settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
         }

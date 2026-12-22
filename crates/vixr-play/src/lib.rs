@@ -27,6 +27,7 @@ use pengvin_loader::{first_person, haptics, keyboard_events, pad_effects, turn};
 use pengvin_xr::input::{self, Hand, LEFT, RIGHT, Raw, button};
 use pengvin_xr::{head, overlay};
 use vixr_core::comfort::idle_keepalive::{IdleKeepalive, KeepaliveConfig, Sample as Moved};
+use vixr_core::comfort::scale::Fit;
 use vixr_core::comfort::turn::vignette_amount;
 pub use vixr_core::interact::bindings::{self, Bindings};
 use vixr_core::interact::bindings::{Binder, CONTROLS, LEFT_GRIP, LEFT_TRIGGER, Latch, Mode};
@@ -207,7 +208,8 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
         let head = sample.recentred;
         let seen = steer::angles(qrot(head.orientation, [0.0, 0.0, -1.0]))?;
         s.head_yaw = seen[0];
-        s.eye = if settings().head_pose == HeadPose::Full { [0.0; 3] } else { head.position };
+        let fit = fit();
+        s.eye = if settings().head_pose == HeadPose::Full { [0.0; 3] } else { fit.into_title(head.position) };
         let (gun, other) = sides(&play);
         s.moved = Some(Moved {
             head_q: head.orientation,
@@ -223,9 +225,9 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
         let by_hand = hands[gun].filter(|_| aims).and_then(|hand| {
             let support = hands[other].filter(|_| play.two_handed && s.grips[other]);
             let ray = Ray {
-                from: hand.aim.position,
+                from: fit.into_title(hand.aim.position),
                 orientation: hand.aim.orientation,
-                support: support.map(|hand| hand.grip.position),
+                support: support.map(|hand| fit.into_title(hand.grip.position)),
             };
             steer::hand_look(&ray, s.eye, AIM_DIST_M, play.aim_pitch_deg.to_radians())
         });
@@ -247,6 +249,17 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
     }
     report();
     turned
+}
+
+/// How the player's own metres fit the title's.
+fn fit() -> Fit {
+    let s = settings();
+    Fit::new(s.world_scale, s.height_m)
+}
+
+/// Whether the title's look is turned by us now, not by the title.
+pub fn leads() -> bool {
+    asked().is_some() && state(|s| s.steer.base().is_some())
 }
 
 /// The heading to draw a camera of the title from, when it is the one the look leads: `forward` is the way it looks,
@@ -273,7 +286,9 @@ pub fn body(forward: [f32; 3]) -> Option<f32> {
         let live = s.looked.is_some_and(|at| at.elapsed() < LIVE);
         // A wheel or a menu fills the panel's middle: it stays whole.
         if by_hand && live && !keyboard_events::WHEEL_SHOWN.load(Relaxed) && !in_menu() {
-            overlay::aim([wrap(camera[0] - body), camera[1]], s.eye, AIM_DIST_M, play.aim_dot);
+            // The same direction and place, in the room's metres.
+            let fit = fit();
+            overlay::aim([wrap(camera[0] - body), camera[1]], fit.into_room(s.eye), AIM_DIST_M * fit.world_scale, play.aim_dot);
         } else {
             overlay::no_aim();
         }
@@ -370,6 +385,10 @@ pub fn pad() -> Option<ControllerState> {
     });
     if shaped.recentre {
         head::recentre();
+        let fade = settings().fade_ms;
+        if fade > 0.0 {
+            overlay::from_black(Duration::from_secs_f32(fade.min(2000.0) / 1000.0));
+        }
         input::pulse(LEFT, 0.6, 0.0, Duration::from_millis(40));
         input::pulse(RIGHT, 0.6, 0.0, Duration::from_millis(40));
     }

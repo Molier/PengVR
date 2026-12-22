@@ -20,7 +20,10 @@ const HOLES: [f32; 3] = [0.62, 0.48, 0.34];
 /// Then an empty battery, and what fills it.
 const BATTERY: usize = 1 + HOLES.len();
 const CHARGE: usize = BATTERY + 1;
-const CELLS: u32 = CHARGE as u32 + 1;
+/// Then black, from nearly clear on the left to whole on the right, in steps.
+const BLACK: usize = CHARGE + 1;
+const STEPS: u32 = 16;
+const CELLS: u32 = BLACK as u32 + 1;
 /// A battery on the panel: metres wide, how high by its width, and the share of its width and height the charge fills.
 const BATTERY_WIDE: f32 = 0.10;
 const BATTERY_HIGH: f32 = 0.45;
@@ -47,12 +50,15 @@ struct Marks {
     dot: Option<Dot>,
     edge: f32,
     batteries: [Option<f32>; 2],
+    /// When the view went black, and how long it takes to come back.
+    black: Option<(Instant, Duration)>,
 }
 
 static MARKS: Mutex<Marks> = Mutex::new(Marks {
     dot: None,
     edge: 0.0,
     batteries: [None; 2],
+    black: None,
 });
 
 fn marks() -> std::sync::MutexGuard<'static, Marks> {
@@ -79,6 +85,19 @@ pub(crate) fn aimed() -> Option<(([f32; 4], [f32; 3]), f32)> {
 /// How far the edge of the view is darkened, `0..=1`.
 pub fn dark_edge(amount: f32) {
     marks().edge = amount;
+}
+
+/// The view is black now and comes back over `back`.
+pub fn from_black(back: Duration) {
+    marks().black = Some((Instant::now(), back));
+}
+
+/// Which step of [`BLACK`] covers the view this long after it went black; `None` when it is back.
+fn black_step(since: Duration, back: Duration) -> Option<u32> {
+    let left = 1.0 - since.as_secs_f32() / back.as_secs_f32().max(1e-3);
+    // Slow at the end, where a step is seen most.
+    let step = (left.max(0.0).powf(1.5) * STEPS as f32).ceil() as u32;
+    step.min(STEPS).checked_sub(1)
 }
 
 /// The controllers' batteries (left, right), `0..=1`, below the panel on their sides; `None` shows none.
@@ -108,6 +127,10 @@ fn texel(cell: usize, x: f32, y: f32) -> (f32, f32) {
     }
     if cell == CHARGE {
         return (0.8, 1.0);
+    }
+    if cell == BLACK {
+        let step = ((x + 1.0) * 0.5 * STEPS as f32).floor();
+        return (0.0, (step + 1.0) / STEPS as f32);
     }
     (0.0, 1.0 - inside(HOLES[cell - 1], 0.16))
 }
@@ -165,10 +188,21 @@ impl Overlay {
         [width, height]: [f32; 2],
     ) -> xr::CompositionLayerQuad<'a, G> {
         let side = CELL as i32;
+        self.part([cell as i32 * side, 0, side, side], space, (orientation, position), [width, height])
+    }
+
+    /// `rect` of the image: x, y, width, height.
+    fn part<'a>(
+        &'a self,
+        [left, top, wide, high]: [i32; 4],
+        space: &'a xr::Space,
+        (orientation, position): ([f32; 4], [f32; 3]),
+        [width, height]: [f32; 2],
+    ) -> xr::CompositionLayerQuad<'a, G> {
         let [x, y, z, w] = orientation;
         let image = xr::SwapchainSubImage::new().swapchain(&self.chain).image_array_index(0).image_rect(xr::Rect2Di {
-            offset: xr::Offset2Di { x: cell as i32 * side, y: 0 },
-            extent: xr::Extent2Di { width: side, height: side },
+            offset: xr::Offset2Di { x: left, y: top },
+            extent: xr::Extent2Di { width: wide, height: high },
         });
         xr::CompositionLayerQuad::new()
             .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
@@ -188,9 +222,10 @@ impl Overlay {
 
     /// The layers to go over the title's picture now.
     pub fn layers<'a>(&'a self, local: &'a xr::Space, view: &'a xr::Space) -> Vec<xr::CompositionLayerQuad<'a, G>> {
-        let (dot, edge) = {
+        let (dot, edge, black) = {
             let marks = marks();
-            (marks.dot.filter(|dot| dot.drawn && dot.at.elapsed() < STALE), marks.edge)
+            let black = marks.black.and_then(|(at, back)| black_step(at.elapsed(), back));
+            (marks.dot.filter(|dot| dot.drawn && dot.at.elapsed() < STALE), marks.edge, black)
         };
         let mut layers = Vec::new();
         if edge > 0.05 {
@@ -204,6 +239,17 @@ impl Overlay {
         }
         if let (Some(dot), Some(center)) = (dot, head::center()) {
             layers.push(self.quad(0, local, dot_pose(&dot, &center), [dot.away * DOT_WIDE; 2]));
+        }
+        if let Some(step) = black {
+            // The middle of the step's column: filtering reaches no neighbour.
+            let column = (CELL / STEPS) as i32;
+            let left = BLACK as i32 * CELL as i32 + step as i32 * column + column / 4;
+            layers.push(self.part(
+                [left, CELL as i32 / 2, column / 2, column / 2],
+                view,
+                ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, -EDGE_AWAY]),
+                [EDGE_WIDE; 2],
+            ));
         }
         layers
     }
@@ -366,6 +412,17 @@ mod tests {
             );
         }
         assert_eq!(picture().len(), (CELL * CELLS * CELL * 4) as usize);
+    }
+
+    #[test]
+    fn black_comes_back_step_by_step_and_ends() {
+        let back = Duration::from_millis(240);
+        let at = |ms: u64| black_step(Duration::from_millis(ms), back);
+        assert_eq!((at(0), at(240), at(9000)), (Some(STEPS - 1), None, None));
+        assert!((1..24).all(|n| at(10 * n) <= at(10 * (n - 1))));
+        // Each step's cover is its place in the row, the last one whole.
+        let cover = |step: u32| texel(BLACK, (step as f32 + 0.5) / STEPS as f32 * 2.0 - 1.0, 0.0).1;
+        assert!((0..STEPS).all(|n| (cover(n) - (n + 1) as f32 / STEPS as f32).abs() < 1e-6) && cover(STEPS - 1) == 1.0);
     }
 
     #[test]

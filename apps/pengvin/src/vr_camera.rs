@@ -27,6 +27,8 @@ use pengvin_loader::settings::settings;
 use pengvin_loader::stereo::{CameraBase, CameraFov, LateSplit};
 use pengvin_xr::head;
 use vixr_core::comfort::recenter::quat_to_ypr;
+use vixr_core::comfort::scale::{Fit, scale_ipd};
+use vixr_core::comfort::scenecut::{SceneCutConfig, SceneCutDetector, SceneCutSample};
 use vixr_core::stereo::camera::{self, Base, Basis, Cover};
 use vixr_core::stereo::late_split::DEFAULT_IPD_MM;
 
@@ -57,7 +59,7 @@ fn cover() -> Option<Cover> {
     let (eyes, aspect) = head::screen()?;
     // 0 is the headset's own, which the warp has; here it only widens the edges a little.
     let ipd_mm = if s.late_split_ipd_mm > 0.0 { s.late_split_ipd_mm } else { DEFAULT_IPD_MM };
-    let (ipd_m, margin) = (ipd_mm / 1000.0, s.camera_margin_deg);
+    let (ipd_m, margin) = (scale_ipd(ipd_mm / 1000.0, s.world_scale), s.camera_margin_deg);
     // Only a frame with a head pose tells the warp which way it was drawn.
     if s.camera_fov == CameraFov::Lens
         && let Some(seen) = head::with_outlines(|outlines| camera::cover_seen(outlines, aspect, ipd_m, margin, head_on(s))).flatten()
@@ -80,14 +82,14 @@ fn head_on(s: &pengvin_loader::settings::Settings) -> bool {
     s.openxr && s.late_split == LateSplit::Sbs && s.head_pose.any()
 }
 
-/// `frame` seen from the recentred `head`; `None` when its rows are no camera.
-fn turned(frame: &Frame, keep: Base, head: &head::Pose, moves: bool) -> Option<Frame> {
+/// `frame` seen from the recentred `head`, whose place is the title's metres; `None` when its rows are no camera.
+fn turned(frame: &Frame, keep: Base, head: &head::Pose) -> Option<Frame> {
     let base = match vixr_play::body(frame.rows[1]) {
         // The title's look is led by a hand or the head: the picture is drawn from the body's heading.
         Some(heading) => camera::level(heading),
         None => camera::base(&frame.rows, keep)?,
     };
-    let (rows, by) = camera::compose(&base, head.orientation, if moves { head.position } else { [0.0; 3] });
+    let (rows, by) = camera::compose(&base, head.orientation, head.position);
     Some(Frame { rows, position: std::array::from_fn(|i| frame.position[i] + by[i]), ..*frame })
 }
 
@@ -101,6 +103,47 @@ struct Stats {
 }
 
 static STATS: Mutex<Stats> = Mutex::new(Stats { since: None, frames: 0, posed: 0, no_head: 0, no_camera: 0 });
+
+/// Black at once when the title cuts to another camera, and back over `[vr] fade_ms`: the eyes do not see the jump.
+fn cut(title: &Frame) {
+    if settings().fade_ms <= 0.0 {
+        return;
+    }
+    // As soon as the camera jumps, and not again while a cut is still settling. The field of view is no sign of one:
+    // aiming changes it too.
+    const AT_ONCE: SceneCutConfig = SceneCutConfig {
+        pos_jump_m: 3.0,
+        angle_jump_deg: 35.0,
+        large_angle_jump_deg: 70.0,
+        fov_jump_deg: 8.0,
+        stable_frames: 0,
+        max_pending_s: 0.25,
+        cooldown_s: 0.75,
+        min_dt_s: 1e-4,
+        max_dt_s: 0.5,
+    };
+    static CUTS: Mutex<Option<(SceneCutDetector, Instant)>> = Mutex::new(None);
+    let mut cuts = CUTS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let (detector, before) = cuts.get_or_insert_with(|| (SceneCutDetector::new(AT_ONCE), now));
+    let seen = SceneCutSample {
+        pos: title.position,
+        forward: title.rows[1],
+        fov_deg: None,
+        director_id: 0,
+        in_vehicle: false,
+        in_play: true,
+        theatre: false,
+        aiming: false,
+        // Our own turns of the title's look are no cuts, however large a step.
+        snapping: vixr_play::leads(),
+        dt_s: now.duration_since(std::mem::replace(before, now)).as_secs_f32(),
+    };
+    if let Some(why) = detector.observe(true, seen) {
+        tracing::info!(?why, at = ?title.position, "vr.camera: a cut, the view fades in");
+        pengvin_xr::overlay::from_black(std::time::Duration::from_secs_f32(settings().fade_ms.min(2000.0) / 1000.0));
+    }
+}
 
 fn apply(frame: &mut Frame) {
     let s = settings();
@@ -121,8 +164,11 @@ fn apply(frame: &mut Frame) {
         };
         let pitch_deg = wide.map_or(0.0, |wide| wide.pitch_deg);
         let looks = |head| camera::pitched(head, pitch_deg);
-        let seen = head::Pose { orientation: looks(sample.recentred.orientation), ..sample.recentred };
-        if let Some(seen) = turned(frame, keep, &seen, moves) {
+        let fit = Fit::new(s.world_scale, s.height_m);
+        let place = fit.into_title(if moves { sample.recentred.position } else { [0.0; 3] });
+        let seen = head::Pose { orientation: looks(sample.recentred.orientation), position: place };
+        cut(&title);
+        if let Some(seen) = turned(frame, keep, &seen) {
             *frame = seen;
             if frame.near.is_finite() && frame.near > 0.0 {
                 frame.near = head::stamp(frame.near, head::Rendered { drawn: looks(sample.rendered.head.orientation), ..sample.rendered });
@@ -234,14 +280,15 @@ mod tests {
     fn a_head_turned_left_and_leaning_ahead_does_so_on_the_titles_camera() {
         let (s, c) = 45f32.to_radians().sin_cos();
         let head = head::Pose { orientation: [0.0, s, 0.0, c], position: [0.0, 0.0, -0.2] };
-        let seen = turned(&TITLE, Base::Level, &head, true).unwrap();
+        let seen = turned(&TITLE, Base::Level, &head).unwrap();
         // Facing east, a quarter turn left is north; ahead stays east.
         for (got, want) in [(seen.rows[1], [0.0, 1.0, 0.0]), (seen.position, [100.2, -200.0, 30.0])] {
             assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{got:?}");
         }
         assert_eq!((seen.vfov, seen.near), (TITLE.vfov, TITLE.near));
-        assert_eq!(turned(&TITLE, Base::Level, &head, false).unwrap().position, TITLE.position);
-        assert_eq!(turned(&Frame { rows: [[0.0; 3]; 3], ..TITLE }, Base::Level, &head, true), None);
+        let still = head::Pose { position: Fit::new(1.0, 0.1).into_title([0.0; 3]), ..head };
+        assert_eq!(turned(&TITLE, Base::Level, &still).unwrap().position, [100.0, -200.0, 30.1]);
+        assert_eq!(turned(&Frame { rows: [[0.0; 3]; 3], ..TITLE }, Base::Level, &head), None);
     }
 
     #[test]

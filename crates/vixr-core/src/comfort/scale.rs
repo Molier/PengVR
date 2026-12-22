@@ -100,9 +100,53 @@ pub fn scale_quad_to_world_view(quad: [[f32; 3]; 3], world_scale: f32) -> [[f32;
     quad.map(|point| scale_offset(point, world_scale))
 }
 
+/// The player in the title's world: how much the world is scaled, and how far the eyes are above where the title puts
+/// them. Places are metres from the recentred origin, `y` up; the title's camera is that origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    /// As everywhere here: above 1 the world seems larger. 0 and nonsense are 1.
+    pub world_scale: f32,
+    /// Metres of the title's world.
+    pub up_m: f32,
+}
+
+impl Fit {
+    /// As the settings have it; the height is held to what a person differs by.
+    pub fn new(world_scale: f32, up_m: f32) -> Self {
+        use super::height::{EYE_OFFSET_MAX_M, EYE_OFFSET_MIN_M};
+        let up_m = if up_m.is_finite() { up_m.clamp(EYE_OFFSET_MIN_M, EYE_OFFSET_MAX_M) } else { 0.0 };
+        Self { world_scale: clamp_world_scale(world_scale), up_m }
+    }
+
+    /// Where a tracked place is in the title's world.
+    pub fn into_title(&self, tracked: [f32; 3]) -> [f32; 3] {
+        let [x, y, z] = scale_offset(tracked, self.world_scale);
+        [x, y + self.up_m, z]
+    }
+
+    /// Where a place of the title's world is in the room.
+    pub fn into_room(&self, title: [f32; 3]) -> [f32; 3] {
+        unscale_offset([title[0], title[1] - self.up_m, title[2]], self.world_scale)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_goes_into_the_titles_world_and_back() {
+        let fit = Fit::new(2.0, 0.1);
+        assert_eq!(fit.into_title([0.4, 1.0, -2.0]), [0.2, 0.6, -1.0]);
+        let back = fit.into_room(fit.into_title([0.4, 1.0, -2.0]));
+        assert!(back.iter().zip([0.4, 1.0, -2.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{back:?}");
+        // Settings nobody made change nothing.
+        for unset in [Fit::new(0.0, 0.0), Fit::new(f32::NAN, f32::NAN)] {
+            assert_eq!(unset.into_title([0.4, 1.0, -2.0]), [0.4, 1.0, -2.0]);
+        }
+        assert_eq!(Fit::new(1.0, 9.0).up_m, 0.8);
+    }
+
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1.0)

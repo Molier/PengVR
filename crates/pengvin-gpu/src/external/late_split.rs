@@ -359,6 +359,7 @@ fn eye_push(eye: &xr::Eye, source: [u32; 2], target: &xr::Target) -> Result<Push
     let cfg = pengvin_loader::settings::settings();
     let v = eye.values;
     let ipd_mm = if cfg.late_split_ipd_mm > 0.0 { cfg.late_split_ipd_mm } else { target.ipd_mm };
+    let ipd_mm = vixr_core::comfort::scale::scale_ipd(ipd_mm, cfg.world_scale);
     let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
     let (mut push, w) = plan(
         LateSplit::Eye2, cfg.late_split_holes, ipd_mm,

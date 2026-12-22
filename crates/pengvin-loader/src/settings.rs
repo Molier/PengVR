@@ -42,6 +42,12 @@ pub struct Settings {
     pub head_pose: crate::stereo::HeadPose,
     pub camera_base: crate::stereo::CameraBase,
     pub flat_quad: bool,
+    /// Metres the eyes are above where the title puts them.
+    pub height_m: f32,
+    /// Above 1 the world seems larger; 0 is 1.
+    pub world_scale: f32,
+    /// How long the view comes back from black after a cut or a recentring; 0 never goes black.
+    pub fade_ms: f32,
     /// The eyes' pictures only where the lenses show them, and their size against what the runtime asks for.
     pub lens_mask: bool,
     pub eye_scale: f32,
