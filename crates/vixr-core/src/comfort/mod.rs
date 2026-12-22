@@ -43,3 +43,5 @@ pub mod step_smooth;
 pub mod supersample;
 /// Snap/smooth turn speed + comfort vignette parity.
 pub mod turn;
+/// A share of a vehicle's pitch and roll taken out of the eyes, by kind.
+pub mod vehicle_horizon;

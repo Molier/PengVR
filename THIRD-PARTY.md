@@ -765,3 +765,6 @@ wrist panel). `comfort/step_smooth.rs` takes only a behaviour and numbers noted 
 text or asset of that game is here.
 
 From vivr (GTA6 VR, commit `6abf540`, GPL-3.0-or-later), `vivr/src/body.rs`: `comfort/body_follow.rs`.
+
+From reqlay's fp-drivecam (commit `648513e`, MIT License, Copyright (c) 2026 reqlay), `src/physics.rs`, `src/config.rs`,
+`src/game.rs`: `comfort/vehicle_horizon.rs`.
