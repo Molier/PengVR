@@ -60,7 +60,7 @@ pub fn active() -> bool {
     crate::enabled()
 }
 
-/// Leads the player's look from outside the mouse (VI-XR: a hand). Called once an update, on the title's thread, with
+/// Leads the view's look from outside the mouse (VI-XR: a hand): the player's, or first person's own. Called once an update, on the title's thread, with
 /// the look as it is (yaw, pitch, radians, left and up positive) and whether the title has locked it; gives the whole
 /// turn of this update, or `None` to leave the title's and the mouse's.
 pub type Lead = fn([f32; 2], bool) -> Option<[f32; 2]>;
@@ -217,7 +217,7 @@ extern "win64" fn after_aggregate(agg: usize) {
         if alt_feeding() && agg == PLAYER_AGG.load(Ordering::Relaxed) {
             cur = [0.0, 0.0];
         }
-        if let Some(lead) = LEAD.get().filter(|_| agg == player_agg) {
+        if let Some(lead) = LEAD.get() {
             let look = (agg - AGG_IN_S + 0x10) as *const f32;
             let have = [std::ptr::read_volatile(look), std::ptr::read_volatile(look.add(1))];
             if let Some(turn) = lead(have, f[0] == 0.0 || f[1] == 0.0) {
