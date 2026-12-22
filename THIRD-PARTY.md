@@ -702,6 +702,9 @@ Nothing is copied; methods and facts are from:
 - Valve's OpenXR utilities (`SteamFrameControllerProfile.cs`, BSD-3-Clause): the profile's component names, read to
   check the ones above.
 
+- jokinclown1's `gta6-vr-mod` at `7f11c8d` (MIT License, Copyright (c) 2026 jokinclown1), `src/vrprobe.c`: the rules and
+  numbers for kneeling and for a swing that hits (`crates/vixr-core/src/interact/gesture.rs`), written anew.
+
 The hook on the title's look is PengVIn's own (`crates/rico/src/turn.rs`).
 
 ## VI-XR arms at the hands (`apps/pengvin/src/vr_arms.rs`, `crates/vixr-core/src/motion/arm_rig.rs`)

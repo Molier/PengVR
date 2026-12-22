@@ -58,6 +58,8 @@ All need `controllers = true`. Without them the controllers work as [XR-INPUT.md
 | Setting | Default | What |
 |---|---|---|
 | `arms` | false | the player's own arms and the gun are drawn at the controllers: `XR-ARMS.md` |
+| `kneel` | false | going down 30 cm presses crouch, coming up to 20 cm presses it again; the title's own drop is taken out of the view, so it goes down as far as the head |
+| `punch` | false | without a weapon, a swing of a hand ahead at 2.2 m/s or more presses melee, at most every 0.65 s |
 | `gaze_log` | false | writes once a second how far the eyes looked each way, where the runtime tracks them |
 | `trigger_ready` | false | with `aim = "hand"`: the gun follows the hand while a finger rests on its trigger or the title aims, and for 0.7 s after; otherwise the look follows the head |
 | `trigger_break` | false | the gun's trigger fires where the title puts that weapon's resistance, and has to come back before the next shot |

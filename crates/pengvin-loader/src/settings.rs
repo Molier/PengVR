@@ -79,6 +79,10 @@ pub struct VrPlay {
     pub trigger_ready: bool,
     /// The player's own arms are drawn at the controllers, in first person on foot.
     pub arms: bool,
+    /// Kneeling presses the title's crouch.
+    pub kneel: bool,
+    /// Swinging an empty hand presses the title's melee.
+    pub punch: bool,
     /// Logs where the eyes look (`XR_EXT_eye_gaze_interaction`).
     pub gaze_log: bool,
     /// The gun hand's trigger fires at the weapon's own break.

@@ -24,6 +24,7 @@
 //! * [`handedness`]: left-handed mode mirroring (dominant/off-hand role
 //!   remapping and sagittal-plane pose mirroring) and single-controller
 //!   role switching.
+//! * [`gesture`]: kneeling that crouches, a swing that hits.
 //! * [`bindings`]: which control of the controllers sends which of the title's
 //!   pad, per mode of play.
 //!
@@ -36,6 +37,7 @@ pub mod arbiter;
 pub mod bindings;
 pub mod bridge;
 pub mod door;
+pub mod gesture;
 pub mod handedness;
 pub mod handoff;
 pub mod impulse;

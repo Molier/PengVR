@@ -44,20 +44,27 @@ const NEAR_AT: usize = 0x54;
 /// The player's actor (`vr_arms`): its matrix, whose second row is the way the body faces.
 const PLAYER_SLOT: usize = 0x0AB5_6E38;
 const FACES_AT: usize = 0x50;
+const BODY_Z_AT: usize = 0x78;
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// The heading (degrees, left positive) the player's body faces, in a car the car's. For the log: aiming from a vehicle
-/// will need it.
-fn body_deg() -> Option<f32> {
+/// Two numbers of the player's actor.
+fn player(at: usize) -> Option<[f32; 2]> {
     let read = |at: usize| {
         let mut raw = [0; 8];
         (at >= 0x1_0000 && pengvin_loader::title_read::read(at as u64, &mut raw)).then_some(raw)
     };
-    let player = usize::from_le_bytes(read(BASE.load(Ordering::Acquire).checked_add(PLAYER_SLOT)?)?);
-    let row = read(player.checked_add(FACES_AT)?)?;
-    let [x, y] = [0, 4].map(|i| f32::from_le_bytes([row[i], row[i + 1], row[i + 2], row[i + 3]]));
+    let base = BASE.load(Ordering::Acquire);
+    let actor = usize::from_le_bytes(read(base.checked_add(PLAYER_SLOT).filter(|_| base != 0)?)?);
+    let raw = read(actor.checked_add(at)?)?;
+    Some([0, 4].map(|i| f32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]])))
+}
+
+/// The heading (degrees, left positive) the player's body faces, in a car the car's. For the log: aiming from a vehicle
+/// will need it.
+fn body_deg() -> Option<f32> {
+    let [x, y] = player(FACES_AT)?;
     (x.hypot(y) > 0.1).then(|| (-x).atan2(y).to_degrees())
 }
 
@@ -193,6 +200,11 @@ fn apply(frame: &mut Frame) {
         cut(&title);
         if let Some((seen, body)) = turned(frame, keep, &seen) {
             *frame = seen;
+            if body.is_some() && s.vr_play.kneel
+                && let Some([z, _]) = player(BODY_Z_AT)
+            {
+                frame.position[2] += vixr_play::crouched(title.position[2] - z);
+            }
             let [x, y, z] = frame.position;
             crate::vr_arms::camera(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
             if frame.near.is_finite() && frame.near > 0.0 {

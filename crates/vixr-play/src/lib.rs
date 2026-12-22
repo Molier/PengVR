@@ -31,6 +31,7 @@ use vixr_core::comfort::scale::Fit;
 use vixr_core::comfort::turn::vignette_amount;
 pub use vixr_core::interact::bindings::{self, Bindings};
 use vixr_core::interact::bindings::{Binder, CONTROLS, LEFT_GRIP, LEFT_TRIGGER, Latch, Mode};
+use vixr_core::interact::gesture::{Crouch, Swing};
 use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_S};
 use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
 use vixr_core::motion::holster::{BodyFrame, DEFAULT_ZONES, Event, Holsters};
@@ -108,6 +109,10 @@ struct Pad {
     idle: Option<IdleKeepalive>,
     nudge: f32,
     nudge_until: f32,
+    crouch: Crouch,
+    swings: [Swing; 2],
+    /// The title's crouch and melee are pressed until then.
+    gesture_until: [f32; 2],
 }
 
 #[derive(Default)]
@@ -265,6 +270,15 @@ pub fn leads() -> bool {
     asked().is_some() && state(|s| s.steer.base().is_some())
 }
 
+/// The title's camera, which the look leads, is `height` metres over the body's place: how much to raise it while the
+/// player's own knees have already lowered the view.
+pub fn crouched(height: f32) -> f32 {
+    if !asked().is_some_and(|play| play.kneel) || settings().head_pose != HeadPose::Full {
+        return 0.0;
+    }
+    state(|s| s.pad.crouch.camera(height, clock()))
+}
+
 /// Whether the player is in a vehicle.
 pub fn in_vehicle() -> bool {
     turn::in_vehicle()
@@ -319,7 +333,7 @@ pub fn pad() -> Option<ControllerState> {
     };
     let wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed);
     let menu = in_menu();
-    let hands = if play.wheel_by_hand && wheel || play.holsters { input::hands() } else { [None; 2] };
+    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch { input::hands() } else { [None; 2] };
     let now = clock();
     let mode = match (menu, wheel) {
         (true, _) => Mode::Menu,
@@ -383,6 +397,7 @@ pub fn pad() -> Option<ControllerState> {
         if play.holsters && raw.dpad && context.steering {
             shaped.buttons |= s.holster(&raw, hands[gun], gun, now);
         }
+        shaped.buttons |= s.gestures(&play, &hands, mode == Mode::Foot && context.steering, shaped.recentre, now);
         s.turn_body(&play, shaped.turn);
         if context.steering && shaped.sticks[1] == [0.0; 2] {
             shaped.sticks[1][0] = s.keep_awake(&raw, now);
@@ -510,6 +525,42 @@ impl State {
         } else {
             0
         }
+    }
+
+    /// The title's buttons for kneeling and for a swing of an empty hand.
+    fn gestures(&mut self, play: &VrPlay, hands: &[Option<Hand>; 2], free: bool, recentred: bool, now: f32) -> u32 {
+        const PRESS: f32 = 0.10;
+        if !play.kneel && !play.punch {
+            return 0;
+        }
+        let head = head::sample(true).map(|sample| sample.recentred.position);
+        if recentred {
+            self.pad.crouch.forget();
+        }
+        // Aiming stands the title up.
+        let aims = self.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
+        if play.kneel
+            && settings().head_pose == HeadPose::Full
+            && let Some(head) = head
+            && self.pad.crouch.step(head[1], free && !aims, now)
+        {
+            tracing::info!(kneels = self.pad.crouch.kneels(), low = self.pad.crouch.low(), "vr.play: crouch by kneeling");
+            self.pad.gesture_until[0] = now + PRESS;
+        }
+        let (s, c) = self.head_yaw.sin_cos();
+        for side in [LEFT, RIGHT] {
+            let hand = hands[side].zip(head).filter(|_| play.punch && free && !self.armed && !aims);
+            let beside = hand.map(|(hand, head)| {
+                let [x, y, z] = std::array::from_fn(|i| hand.grip.position[i] - head[i]);
+                [x * c - z * s, y, -x * s - z * c]
+            });
+            if let Some(speed) = self.pad.swings[side].step(beside, now) {
+                tracing::info!(side, speed, "vr.play: a swing hits");
+                self.pad.gesture_until[1] = now + PRESS;
+            }
+        }
+        let [crouch, melee] = self.pad.gesture_until.map(|until| now < until);
+        (if crouch { button::B } else { 0 }) | (if melee { button::X } else { 0 })
     }
 
     /// Both triggers under the title's effects; the gun hand's is the title's right one. Clicks go out at once.
