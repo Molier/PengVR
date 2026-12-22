@@ -103,6 +103,22 @@ pengvin_core::choices!(LateSplitHoles {
     LateSplitHoles::Depth => "Show depth",
 });
 
+/// `[vr] late_split_fill`: what is made up for a hole that nothing is known of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LateSplitFill {
+    /// The background beside it, smeared along the rows.
+    #[default]
+    Smear,
+    /// The background beside it, mirrored: its own detail.
+    Mirror,
+}
+
+pengvin_core::choices!(LateSplitFill {
+    LateSplitFill::Smear => "Smear",
+    LateSplitFill::Mirror => "Mirror",
+});
+
 /// `[vr] camera_fov`: how wide the title's cameras see while a headset is shown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -12,6 +12,7 @@
 //!
 //! One runtime session a process, so the state is static. [`crate::present::Display`] puts it up and takes it down.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,8 @@ pub struct Rendered {
     pub sampled: Instant,
     /// The title's camera as drawn, head included: right, forward and up, and the place, in the title's world.
     pub camera: Option<([[f32; 3]; 3], [f32; 3])>,
+    /// How far to the right of the head's middle that place is, the title's metres ([`beside`]).
+    pub aside_m: f32,
 }
 
 /// A head pose for the frame the title is about to draw.
@@ -236,7 +239,7 @@ pub fn sample(moves: bool) -> Option<Sample> {
     let (head, heading) = (t.last?, t.center.heading?);
     let (orientation, position) = recentred(heading, t.origin, head.orientation, head.position);
     Some(Sample {
-        rendered: Rendered { head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, wanted_ns, sampled: now, camera: None },
+        rendered: Rendered { head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, wanted_ns, sampled: now, camera: None, aside_m: 0.0 },
         recentred: Pose { orientation, position },
     })
 }
@@ -326,8 +329,32 @@ pub fn stamp(near: f32, rendered: Rendered) -> f32 {
 /// What the frame with these camera planes (in either order) was drawn with, and whether its tag said so. When the
 /// tag did not come through, the newest pose stands in while the camera is still being written.
 pub fn rendered(near: f32, far: f32) -> Option<(Rendered, bool)> {
-    let found = lock(&RING).find([near, far]);
-    found.filter(|(r, _)| r.sampled.elapsed() < CLOCK_STALE)
+    let found = lock(&RING).find([near, far]).filter(|(r, _)| r.sampled.elapsed() < CLOCK_STALE);
+    let exact = matches!(found, Some((_, true)));
+    // One caller at a time: the title's upscaling.
+    TAGGED.store(if exact { TAGGED.load(Ordering::Relaxed).saturating_add(1) } else { 0 }, Ordering::Relaxed);
+    found
+}
+
+/// Frames in a row whose tag came through.
+static TAGGED: AtomicU32 = AtomicU32::new(0);
+/// So many of them before a camera is put beside the head.
+const TAGGED_LEAST: u32 = 45;
+
+/// How far to the right of the head the title's next camera goes, for a step of `m` metres: to one side and the other in
+/// turn, so that what a near thing hides from one frame the next one sees. The warp takes the step out again by the
+/// frame's own tag; were it to guess, the picture would jump, so without tags the camera stays where the head is.
+pub fn beside(m: f32) -> f32 {
+    static SIDE: AtomicBool = AtomicBool::new(false);
+    let right = SIDE.fetch_xor(true, Ordering::Relaxed);
+    step_beside(m, right, TAGGED.load(Ordering::Relaxed))
+}
+
+fn step_beside(m: f32, right: bool, tagged: u32) -> f32 {
+    if !(m > 0.0) || tagged < TAGGED_LEAST {
+        return 0.0;
+    }
+    if right { m } else { -m }
 }
 
 #[cfg(test)]
@@ -348,7 +375,7 @@ mod tests {
 
     fn drawn(target_ns: i64) -> Rendered {
         let head = Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] };
-        Rendered { head, drawn: head.orientation, moved: true, epoch: 0, target_ns, wanted_ns: target_ns, sampled: Instant::now(), camera: None }
+        Rendered { head, drawn: head.orientation, moved: true, epoch: 0, target_ns, wanted_ns: target_ns, sampled: Instant::now(), camera: None, aside_m: 0.0 }
     }
 
     #[test]
@@ -365,6 +392,13 @@ mod tests {
                 assert_eq!(found.target_ns, n as i64);
             }
         }
+    }
+
+    #[test]
+    fn the_camera_steps_aside_only_while_every_frame_tells_its_own() {
+        assert_eq!([true, false].map(|right| step_beside(0.04, right, TAGGED_LEAST)), [0.04, -0.04]);
+        assert_eq!(step_beside(0.04, true, TAGGED_LEAST - 1), 0.0);
+        assert_eq!([0.0, -1.0, f32::NAN].map(|m| step_beside(m, true, 1000)), [0.0; 3]);
     }
 
     #[test]

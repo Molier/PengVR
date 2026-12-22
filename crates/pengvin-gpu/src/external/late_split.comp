@@ -18,7 +18,8 @@ layout(push_constant) uniform Push {
     uint max_px;
     float sigma;
     uint sbs;
-    uint mark; // MARK: holes are magenta. KNOWN: there is a plate. DEPTH: shown over the picture
+    uint mark; // MARK: holes are magenta. KNOWN: there is a plate. DEPTH: shown over the picture. MIRROR: holes
+                // show the background beside them mirrored
     uvec2 source_size;
     ivec2 origin;
     uint transfer;
@@ -36,10 +37,14 @@ layout(push_constant) uniform Push {
 const uint MARK = 1u;
 const uint KNOWN = 2u;
 const uint DEPTH = 4u;
+const uint MIRROR = 8u;
 const float STEP = 1.0;
 const int SLIVER = 3;
 const float SPREAD = 0.75;
 const float SPREAD_MOST = 10.0;
+const float RIM = 4.0;
+const float RIM_STEP = 4.0;
+const int LOOKS = 8;
 
 float to_depth; // depth texels a source pixel
 // How far any pixel of the group has to walk, depth texels.
@@ -310,6 +315,54 @@ vec4 spread(Part part, float y, vec2 scale) {
     return sum / weights;
 }
 
+// Whether all of a place is a surface of this shift, a sloping one too, inside the picture (vixr_core's Shifts::lies).
+bool lies(vec2 at, float shift) {
+    vec4 apart = abs(corner_shifts(ivec2(floor(at - 0.5)) + 1) - shift);
+    return at.x >= 0.5 && at.x <= float(pc.depth_size.x) - 0.5 && all(lessThanEqual(apart, vec4(max(STEP, 0.25 * shift))));
+}
+
+// The background as far from the hole's edge as the pixel is into the hole, back and forth over what there is of it;
+// and how far to trust it (Shifts::mirror).
+vec2 mirrored(Part part, float y) {
+    vec2 from = vec2(part.place + part.away * (2.0 * RIM - 4.0), y);
+    // The background's own: further out may be another near thing.
+    float shift = corner_shifts(ivec2(floor(vec2(part.place, y))) + 1).w;
+    float clear = 0.0;
+    bool whole = true;
+    for (int n = 0; n <= LOOKS && whole; ++n) {
+        float d = part.spread * float(n) / float(LOOKS);
+        whole = lies(from + vec2(part.away * d, 0.0), shift);
+        clear = whole ? d : clear;
+    }
+    float t = part.spread;
+    if (!whole) {
+        t = clear > 0.0 ? mod(t, 2.0 * clear) : 0.0;
+        t = min(t, 2.0 * clear - t);
+    }
+    float place = from.x + part.away * max(t, 0.0);
+    float trust = whole ? 1.0 : clamp((clear - 1.0) / 3.0, 0.0, 1.0);
+    return vec2(place, trust > 0.0 && !whole && !lies(vec2(place, y), shift) ? 0.0 : trust);
+}
+
+// A seen place just past a near thing's edge: the colour there is mixed with the near thing's, so the mirror stands a
+// little further out (Shifts::rim).
+float rim(vec2 at, float ahead) {
+    ivec2 p = ivec2(floor(at));
+    // Four texels back, two gathers.
+    int corner = ahead > 0.0 ? p.x - 1 : p.x + 2;
+    vec4 two = corner_shifts(ivec2(corner, p.y + 1)), more = corner_shifts(ivec2(corner - 2 * int(ahead), p.y + 1));
+    float own = corner_shifts(p + 1).w;
+    vec4 back = ahead > 0.0 ? vec4(two.zw, more.zw) : vec4(two.wz, more.wz);
+    for (int n = 0; n < 4; ++n) {
+        if (back[n] - own > RIM_STEP) {
+            float past = ahead * (at.x - float(p.x) - 0.5) + float(n) + 0.5;
+            float to = at.x + ahead * 2.0 * max(RIM - past, 0.0);
+            return lies(vec2(to, at.y), own) ? to : at.x;
+        }
+    }
+    return at.x;
+}
+
 // What earlier frames showed where the pixel looks past the near surface: the way there is that surface's own shift.
 // Only what lies about as deep as the background beside the hole, or a room behind a door since closed would show.
 bool remembered(vec2 from, float ahead, out vec4 c) {
@@ -394,7 +447,9 @@ void find_reach(vec2 scale, bool again) {
     uint found = 0u;
     vec2 size = vec2(pc.depth_size);
     if (!whole) {
+        // Not known to be even.
         found = most;
+        atomicMin(least_shift, 0u);
         atomicMax(most_shift, 0xffffffffu);
     } else if (all(lessThan(low, size + 1.0)) && all(greaterThan(high, vec2(-1.0)))) {
         low = max(low, vec2(-1.0));
@@ -485,6 +540,9 @@ void main() {
     } else {
         hole = gather(from, sigma > 0.0 ? 1 : -1, parts);
     }
+    if ((pc.mark & MIRROR) != 0u && !even && !hole && parts[0].weight >= 1.0) {
+        parts[0].place = rim(vec2(parts[0].place, from.y), sigma > 0.0 ? 1.0 : -1.0);
+    }
     vec4 memory = vec4(0.0);
     bool known = (pc.mark & KNOWN) != 0u && (parts[1].spread > 0.0 || parts[2].spread > 0.0)
         && remembered(from - pc.jitter, sigma > 0.0 ? 1.0 : -1.0, memory);
@@ -499,7 +557,14 @@ void main() {
             vec2 at = vec2((parts[n].place - pc.jitter.x) * scale.x, ray.y);
             vec4 seen;
             if (parts[n].spread > 0.0) {
-                seen = known ? memory : spread(parts[n], from.y, scale);
+                seen = known ? memory : vec4(0.0);
+                vec2 beside = !known && (pc.mark & MIRROR) != 0u ? mirrored(parts[n], from.y) : vec2(0.0);
+                if (beside.y > 0.0) {
+                    seen = beside.y * resample(vec2((beside.x - pc.jitter.x) * scale.x, ray.y));
+                }
+                if (!known && beside.y < 1.0) {
+                    seen += (1.0 - beside.y) * spread(parts[n], from.y, scale);
+                }
             } else if (max(span.x, span.y) > 1.0) {
                 // Shrinking: four samples over the pixel, good to a factor of two.
                 vec2 q = 0.25 * max(span, vec2(1.0));

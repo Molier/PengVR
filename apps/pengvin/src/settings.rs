@@ -1147,6 +1147,12 @@ pengvin_core::section! {
         #[title = "Late split holes"]
         #[help = "Fill takes the background beside a hole. Remember takes what earlier frames showed there, where they did; it needs openxr and head_pose. Mark paints holes magenta, mark_unknown those that remember has nothing for."]
         pub late_split_holes: pengvin_loader::stereo::LateSplitHoles = pengvin_loader::stereo::LateSplitHoles::Fill,
+        #[title = "Late split fill"]
+        #[help = "What is made up beside near things, where neither the picture nor remember has anything: smear draws the background out along the rows, mirror continues it with its own detail."]
+        pub late_split_fill: pengvin_loader::stereo::LateSplitFill = pengvin_loader::stereo::LateSplitFill::Smear,
+        #[title = "Look beside near things (mm)"]
+        #[help = "With late_split_holes remember and head_pose, moves the title's camera this far to the right and to the left in turn, so that remember knows what is behind near things while standing still too; the eyes' pictures do not move. A little more than half the eye distance (42) reaches behind everything. 0 is off."]
+        pub look_beside_mm: f32 = 0.0,
         #[title = "Late split eye distance (mm)"]
         #[help = "Distance between the eyes in millimetres; each eye moves half of it from the centre view. 0 takes the headset's own with openxr."]
         pub late_split_ipd_mm: f32 = 63.0,
@@ -2214,6 +2220,8 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         openxr: s.vr.openxr == OpenXr::On,
         late_split: s.vr.late_split,
         late_split_holes: s.vr.late_split_holes,
+        late_split_fill: s.vr.late_split_fill,
+        look_beside_mm: s.vr.look_beside_mm,
         late_split_ipd_mm: s.vr.late_split_ipd_mm,
         late_split_max_px: s.vr.late_split_max_px,
         camera_fov: s.vr.camera_fov,
@@ -3034,10 +3042,12 @@ mod tests {
 
     #[test]
     fn vr_late_split_defaults_off_and_parses_via_set_flag() {
-        use pengvin_loader::stereo::{LateSplit, LateSplitHoles};
+        use pengvin_loader::stereo::{LateSplit, LateSplitFill, LateSplitHoles};
         let loader = loader_settings(&Settings::default()).0;
         assert_eq!(loader.late_split, LateSplit::Off);
         assert_eq!(loader.late_split_holes, LateSplitHoles::Fill);
+        assert_eq!(loader.late_split_fill, LateSplitFill::Smear);
+        assert_eq!(loader.look_beside_mm, 0.0);
         assert_eq!(loader.late_split_ipd_mm, 63.0);
         assert_eq!(loader.late_split_max_px, 96);
         for (text, want) in [
@@ -3053,12 +3063,14 @@ mod tests {
             assert_eq!(loader_settings(&child).0.late_split, want, "{text}");
         }
         let mut settings = Settings::default();
-        for text in ["vr.late_split_holes=mark", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128"] {
+        for text in ["vr.late_split_holes=mark", "vr.late_split_fill=mirror", "vr.look_beside_mm=42", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128"] {
             let flag = Flag::set(text).expect("vr.late_split_* flag parses");
             settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
         }
         let loader = loader_settings(&settings).0;
         assert_eq!(loader.late_split_holes, LateSplitHoles::Mark);
+        assert_eq!(loader.late_split_fill, LateSplitFill::Mirror);
+        assert_eq!(loader.look_beside_mm, 42.0);
         assert_eq!(loader.late_split_ipd_mm, 70.0);
         assert_eq!(loader.late_split_max_px, 128);
     }

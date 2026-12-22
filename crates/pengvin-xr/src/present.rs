@@ -921,7 +921,7 @@ mod tests {
         };
         let head = Pose { orientation: AHEAD, position: [0.0, 1.6, 0.0] };
         let mut rendered =
-            Rendered { head, drawn: AHEAD, moved: true, epoch: 0, target_ns: 0, wanted_ns: 0, sampled: Instant::now(), camera: None };
+            Rendered { head, drawn: AHEAD, moved: true, epoch: 0, target_ns: 0, wanted_ns: 0, sampled: Instant::now(), camera: None, aside_m: 0.0 };
         let at = |r: &Rendered| submitted([view(0.07), view(0.13)], r).map(|v| Pose::from(v.pose).position);
         assert!((ipd_mm(&[view(0.07), view(0.13)]) - 60.0).abs() < 1e-3);
         for (got, want) in at(&rendered).iter().zip([[-0.03, 1.6, 0.0], [0.03, 1.6, 0.0]]) {

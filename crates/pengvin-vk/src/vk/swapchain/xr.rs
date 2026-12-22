@@ -31,6 +31,8 @@ pub struct Eye {
     pub values: Prepare,
     /// -1 the left eye, 1 the right.
     pub sign: f32,
+    /// How far to the right of the middle between the eyes the picture's camera was, the title's metres.
+    pub aside_m: f32,
     /// What is known behind near things: [`Plate::output`] of this frame.
     pub plate: Option<VkImageView>,
 }
@@ -231,7 +233,8 @@ impl Resources {
                 };
                 let known = plate.as_ref().map(|[made, _]| made.view);
                 self.held[slot].extend(plate.into_iter().flatten());
-                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, plate: known });
+                let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
+                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known });
                 self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
                     record(Warp { cmd, scene, eye, output, target })
                 })

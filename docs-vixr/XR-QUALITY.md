@@ -179,7 +179,7 @@ The start and end of the runs move by more than a pixel from one row to the next
 - Beside a thin object (a pole, a branch) the background on both sides is blended by distance.
 - The depth's jitter is taken out. It has the sign the upscaler uses: a texel's centre samples at centre - jitter.
 
-Tried and dropped: mirroring the background into the hole, and copying the stretch beside it. Both have texture but the
+Tried and dropped then, on mean error alone (section 8 takes mirroring up again): mirroring the background into the hole, and copying the stretch beside it. Both have texture but the
 wrong one, repeated shapes and a seam; mean error in the hole 23 to 29 and 21 to 23 of 255 against 18 to 21.
 
 In a scene with known eye images (a body with a noisy outline, a brim, a pole, leaves, over a real background):
@@ -247,3 +247,53 @@ the upscaler's sharpening, not from the warp.
 `tools/late-split-rims.py` on the eye with the hole: from 29 and 50 % to about 10 % or less, near the other eye's figure;
 no dots above a hat's brim. If outlines get worse than in the earlier images, on one side only and by about a pixel, the
 jitter has the other sign: the log's `first eye warp` line has it.
+
+## 8. Holes without streaks: `late_split_fill = "mirror"` and `look_beside_mm`
+
+Both are off by default. Neither has run with the title or a headset. Measured offline with the shaders of the tree.
+
+**The yardstick was wrong.** A smear is nearer to the truth on average than detail in the wrong place, and it is what a
+wearer sees and complains about. The measure here is an earlier alternate-eye capture of the title: its own renders from
+both eyes' places, 62 mm and one frame apart, and the depth of one. The right picture is warped to the left eye and compared
+with the title's own left picture, in holes at least 8 pixels wide (hands and knees at 0.3 to 0.5 m):
+
+| | Streak pixels (the title's own picture: 3.4 %) | Its fine detail kept | Mean error of 255 |
+|---|---|---|---|
+| `smear` | 30.6 % | 22 % | 8.6 |
+| `mirror` | 9.9 % | 61 % | 12.3 |
+| FSR 3's inpainting pyramid, not built | 3.3 % | 5 % | 10.9 |
+
+**`mirror`** reads the background as far from the hole's edge as the pixel is into the hole, back and forth where the
+background is narrow, and leaves slivers to the smear. The mirror stands four depth texels past the edge: up to there the
+picture has the near thing's colour mixed in, which showed as a thin outline where the hand had been. Lines that run
+at an angle into a hole get a bend, and the detail is made up: with a head that sways it moves the wrong way.
+
+**`look_beside_mm`** completes `late_split_holes = "remember"`, which knows nothing while the wearer stands still. The title's
+camera steps this far to the right and to the left of the head in turn, and the warp takes the step out again by the frame's
+own tag, so the eyes' pictures stay. What a near thing hides from one frame the next one sees. In scenes with known
+pictures, error in hidden pixels (mean over both eyes and the last four frames):
+
+| | strafe | turn | sway | walk | still |
+|---|---|---|---|---|---|
+| `smear` | 32.2 | 31.6 | 29.3 | 24.3 | 36.3 |
+| `remember` | 6.0 | 5.3 | 16.7 | 24.0 | 36.3 |
+| `remember`, 31 mm | 2.5 | 2.8 | 3.0 | 2.9 | 8.6 |
+| `remember`, 42 mm | | | | 2.3 | 3.5 |
+
+- With a step one eye is nearly the picture as drawn, the other is warped 2.3 times as far as from the middle (at 42 mm). The search limit follows.
+- It needs `head_pose` and every frame's tag: after one lost tag it waits for 45 good ones. `vr.camera: per second` must
+  show about as many `frames` as pairs a second. With an even number of cameras a picture all of them would go to one side.
+- The mirror window on the desktop shakes by twice the step. That is the camera.
+- Not known until it runs: what the title's temporal passes and the upscaler make of a camera that jumps 84 mm
+  every frame, and whether its motion blur sees it. Beside near things their history is thrown away every time.
+
+**Cost** on an RTX 4070 SUPER, 3036x3036 an eye: `mirror` 1.90 ms against 1.89. With a step of 42 mm the two eyes take
+3.1 and 1.4 ms together, against 3.8. Not timed on the card of the test machine.
+
+**Not taken: AMDNR's Native Frame Warp** (0.3.5.8.32, GPL-3.0), which keeps a cube of the world from frame to frame. Its cache in place of our
+plate, same warp and scenes, error in hidden pixels: strafe 32.2 (as the smear; `remember` 6.0), turn 4.8 (5.3), still 36.3 (36.3), a door post
+at 1 m 27.7 (11.8), still with a 42 mm step 5.3 (3.5). It looks up a hidden direction in the same direction of the last cube first and gives up
+when that is empty, which behind an arm that moves with the camera it always is; and only things nearer than 0.75 m stay out of it.
+
+**A defect found on the way:** in the flat modes (`eye2`, `sbs`, `wiggle` without `openxr`) no hole was filled or marked since the
+faster warp: a group of unknown reach counted as even. Fixed. The headset path was not affected.

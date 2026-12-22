@@ -32,6 +32,9 @@ pub struct Settings {
     pub openxr: bool,
     pub late_split: crate::stereo::LateSplit,
     pub late_split_holes: crate::stereo::LateSplitHoles,
+    pub late_split_fill: crate::stereo::LateSplitFill,
+    /// How far to either side of the head the title's camera goes in turn, millimetres; 0 keeps it in the middle.
+    pub look_beside_mm: f32,
     /// Eye distance, millimetres; 0 means the default.
     pub late_split_ipd_mm: f32,
     /// Search clamp, output pixels; 0 means the default.
