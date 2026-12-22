@@ -70,14 +70,18 @@ impl Resources {
             scene.source.unwrap_or([0, 0, image.desc.width as i32, image.desc.height as i32]);
         let source = [end_x - x, end_y - y].map(|n| n.max(0) as u32);
         let record = RECORD.get().filter(|_| settings.late_split == LateSplit::Sbs);
-        let taken = record.and_then(|_| xr_depth::take(title_frame));
+        let (taken, lost) = match record.map(|_| xr_depth::take(title_frame)) {
+            Some(Ok(taken)) => (Some(taken), false),
+            Some(Err(lost)) => (None, lost),
+            None => (None, false),
+        };
         let content = match (&taken, settings.late_split) {
             (Some(taken), _) => {
                 pengvin_xr::head::set_source(source);
                 Content::Scene { fov_y: taken.values.fov, head: taken.head }
             }
-            (None, LateSplit::Sbs) if settings.flat_quad && record.is_some() => Content::Flat(source),
-            (None, LateSplit::Sbs) => Content::Flat([0; 2]),
+            (None, LateSplit::Sbs) if settings.flat_quad && record.is_some() => Content::Flat { size: source, lost },
+            (None, LateSplit::Sbs) => Content::Flat { size: [0; 2], lost },
             (None, _) => Content::Nothing,
         };
         let pair = match display.start(content, || ctx.graphics_queue().lock()) {

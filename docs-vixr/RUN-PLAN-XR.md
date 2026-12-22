@@ -99,7 +99,7 @@ grep -hE 'vr\.(openxr|late_split)|FidelityFX|DEVICE_LOST|getifaddrs' \
 | Baseline | Normal flat window, no XR activity | Fix flat startup or upscaler first |
 | Launcher | Unix-only filter line, title starts | `getifaddrs` denied before startup means wrong binary, settings or filter. Verify both workers and the K3 probe |
 | X1 | Centre mirror, Focused, waits and empty ends increasing, no title layer | `continuing flat` names the call. Check loader, manifest, client symlinks, writable Steam logs and GPU selection. A blank headset is expected here |
-| X2 | Two swapchains, signs -1/+1, steady pairs, one centred mirror, near objects separate more than distant objects | Empty ends with `missing` in gameplay mean check FSR4 and depth pairing. `invalid` means check tracking. Pairs with black eyes mean inspect source rectangle, transfer and image layouts |
+| X2 | Two swapchains, signs -1/+1, steady pairs, one centred mirror, near objects separate more than distant objects | Empty ends with `lost` in gameplay mean check FSR4 and depth pairing. `invalid` means check tracking. Pairs with black eyes mean inspect source rectangle, transfer and image layouts |
 | Stereo quality | Distant detail fuses, correct depth order, stable edges except uncovering | Black borders follow missing FOV. Use `--set vr.late_split_holes=mark` to distinguish magenta disocclusions. Inverted depth or double vision fails |
 | Throughput | Compare pairs/s against 60 and period against 11.11 ms | Large wait time suggests runtime pacing. Low wait with falling pairs suggests GPU or mirror pressure. Check VRAM before increasing resolution |
 

@@ -23,14 +23,16 @@ for magenta misses or `"fill"` for the far-side estimate. Keep frame generation 
 - `session created on host Vulkan device` includes queue family and index. Watch
   `vr.openxr: state` through Ready, Synchronized, Visible and Focused.
 - `vr.openxr: per second` counts window presents reaching the hook, successful waits,
-  empty ends, missing inputs, invalid views and accepted pairs over the reporting interval.
+  empty ends, presents without a 3D picture (`flat`, `lost`), invalid views and accepted pairs over the reporting interval.
   `wait_ms` is mean CPU time in xrWaitFrame. `period_ms` is the runtime's predicted period
   (about 11.11 at 90 Hz). Compare `pairs_per_s` with the 60-pair goal, independently of refresh.
   Reporting requires ongoing presents. X1 should have empty ends and zero pairs.
 - X2 logs two `eye swapchain` lines and two `first eye warp` lines (sigma -1 then +1,
   source, active depth, eye size, source rectangle, transfer, vertical FOV and shift factor).
-  `missing` includes frames before upscaling. Persistent misses in play mean no matching
-  submitted depth or warp callback. `invalid` means the runtime didn't supply two valid poses.
+  `flat` counts presents for which the title drew no 3D: menus, loading, the moment a place is loaded (about 1000 at the
+  start of a run and 100 at the first loading screen, then none). `lost` counts 3D frames whose depth copy did not reach
+  their present, which is a defect. Both were one number, `missing`, before. `refreshes` counts the pairs shown 1, 2, 3 and
+  4 or more refreshes after the one before. `invalid` means the runtime didn't supply two valid poses.
 - `vr.openxr: continuing flat` gives the first binding/session failure, exit or timeout
   (15 s of presents without Ready). No retry loop. A failed depth allocation logs
   `depth copy unavailable` and leaves empty submissions. The mirror stays centred.

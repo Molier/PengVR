@@ -116,6 +116,11 @@ fn ipd_mm(views: &[xr::View; 2]) -> f32 {
     apart.iter().map(|d| d * d).sum::<f32>().sqrt() * 1000.0
 }
 
+/// Which of [`Counts::steps`] a pair shown this long after the last one is.
+fn step(after_ns: i64, refresh_ns: i64) -> usize {
+    ((after_ns + refresh_ns / 2) / refresh_ns.max(1)).clamp(1, 4) as usize - 1
+}
+
 fn tangents(fov: xr::Fovf) -> [f32; 4] {
     [fov.angle_left, fov.angle_right, fov.angle_up, fov.angle_down].map(f32::tan)
 }
@@ -128,8 +133,9 @@ pub enum Content {
     /// A 3D picture with its depth, drawn with this vertical field of view (radians) and, when the camera hook
     /// wrote its camera, head pose; the flag says that the frame's own tag named it.
     Scene { fov_y: f32, head: Option<(Rendered, bool)> },
-    /// A picture of this size without depth: a menu or a loading screen. An empty size shows nothing for it.
-    Flat([u32; 2]),
+    /// A picture of this size without depth. An empty size shows nothing for it. `lost` tells a 3D frame whose depth did
+    /// not reach its present from a menu or a loading screen, where the title draws no 3D.
+    Flat { size: [u32; 2], lost: bool },
 }
 
 /// What to draw for a frame, into images that are ours until [`Display::finish`].
@@ -150,12 +156,17 @@ struct Counts {
     waits: u32,
     wait_us: u64,
     empty: u32,
-    missing: u32,
+    flat: u32,
+    lost: u32,
     invalid: u32,
     pairs: u32,
     quads: u32,
     held: u32,
     period_ns: i64,
+    /// Pairs by how many refreshes after the one before they are to be shown: 1, 2, 3, more.
+    steps: [u32; 4],
+    /// From the wait's return to the pair's end.
+    work_us: u64,
     heads: Heads,
 }
 
@@ -191,12 +202,16 @@ pub struct Display {
     counts: Counts,
     disabled: bool,
     idle_since: Option<Instant>,
+    /// The display time of the last pair, and the shortest period the runtime has named: the refresh.
+    shown_ns: i64,
+    refresh_ns: i64,
 }
 
 pub struct Pair {
     pub work: Work,
     layer: Layer,
     state: xr::FrameState,
+    begun: Instant,
 }
 
 impl Binding {
@@ -251,6 +266,8 @@ impl Binding {
             counts: Counts::default(),
             disabled: false,
             idle_since: None,
+            shown_ns: 0,
+            refresh_ns: i64::MAX,
         })
     }
 }
@@ -443,6 +460,10 @@ impl Display {
         self.counts.waits += 1;
         self.counts.wait_us += start.elapsed().as_micros() as u64;
         self.counts.period_ns = state.predicted_display_period.as_nanos();
+        if self.counts.period_ns > 0 {
+            self.refresh_ns = self.refresh_ns.min(self.counts.period_ns);
+        }
+        let begun = Instant::now();
         {
             let _queue = lock();
             frame::begin(&mut self.stream)?;
@@ -450,7 +471,7 @@ impl Display {
         head::waited(state.predicted_display_time.as_nanos());
         if state.should_render {
             match self.prepare(&state, content) {
-                Ok(Some((work, layer))) => return Ok(Some(Pair { work, layer, state })),
+                Ok(Some((work, layer))) => return Ok(Some(Pair { work, layer, state, begun })),
                 Ok(None) => {}
                 Err(error) => {
                     let _queue = lock();
@@ -462,7 +483,7 @@ impl Display {
         }
         let _queue = lock();
         // Only a frame that brought nothing may show the last picture again.
-        let held = matches!(content, Content::Flat([width, _]) if width > 0) && self.misses <= HELD_PRESENTS && state.should_render;
+        let held = matches!(content, Content::Flat { size: [width, _], .. } if width > 0) && self.misses <= HELD_PRESENTS && state.should_render;
         if let Some((views, local)) = self.last.take_if(|_| held) {
             self.counts.held += 1;
             return self.project(&state, views, local).map(|()| None);
@@ -477,7 +498,7 @@ impl Display {
         let source = match content {
             Content::Nothing => return Ok(None),
             Content::Scene { .. } => None,
-            Content::Flat(source) => Some(source),
+            Content::Flat { size, .. } => Some(size),
         };
         let Some(fixed) = self.locate(state, &self.space)? else {
             self.counts.invalid += 1;
@@ -488,7 +509,8 @@ impl Display {
             self.misses = 0;
             return self.acquire(state, fixed, fov_y, head).map(Some);
         }
-        self.counts.missing += 1;
+        let lost = matches!(content, Content::Flat { lost: true, .. });
+        *(if lost { &mut self.counts.lost } else { &mut self.counts.flat }) += 1;
         self.misses = self.misses.saturating_add(1);
         match source {
             Some(size) if size[0] > 0 && (self.last.is_none() || self.misses > HELD_PRESENTS) => {
@@ -527,6 +549,12 @@ impl Display {
             Layer::Views { views, local } => {
                 self.project(&pair.state, views, local)?;
                 self.counts.pairs += 1;
+                self.counts.work_us += pair.begun.elapsed().as_micros() as u64;
+                let shown = pair.state.predicted_display_time.as_nanos();
+                if self.shown_ns > 0 {
+                    self.counts.steps[step(shown - self.shown_ns, self.refresh_ns)] += 1;
+                }
+                self.shown_ns = shown;
             }
             Layer::Quad { height } => {
                 let quad = self.quad.as_ref().unwrap();
@@ -556,9 +584,10 @@ impl Display {
         let c = std::mem::take(&mut self.counts);
         tracing::info!(state = ?self.machine.state(), presents = c.presents, waits = c.waits,
             wait_ms = c.wait_us as f64 / 1000.0 / f64::from(c.waits.max(1)),
-            period_ms = c.period_ns as f64 / 1e6, empty = c.empty, missing = c.missing,
+            period_ms = c.period_ns as f64 / 1e6, empty = c.empty, flat = c.flat, lost = c.lost,
             invalid = c.invalid, quads = c.quads, held = c.held,
-            pairs = c.pairs, pairs_per_s = f64::from(c.pairs) / seconds,
+            pairs = c.pairs, pairs_per_s = f64::from(c.pairs) / seconds, refreshes = ?c.steps,
+            work_ms = c.work_us as f64 / 1000.0 / f64::from(c.pairs.max(1)),
             "vr.openxr: per second");
         let h = c.heads;
         if h.tagged + h.guessed + h.without > 0 {
@@ -605,6 +634,14 @@ mod tests {
         assert_eq!(size(1500, 1200), [1500, 1200]);
         assert_eq!(size(4800, 6000), [2457, 3072]);
         assert_eq!(size(3840, 2560), [3072, 2048]);
+    }
+
+    #[test]
+    fn pairs_are_sorted_by_the_refreshes_between_them() {
+        let ms = |n: f64| (n * 1e6) as i64;
+        for (after, want) in [(11.0, 0), (22.3, 1), (30.0, 2), (44.4, 3), (900.0, 3), (0.0, 0)] {
+            assert_eq!(step(ms(after), ms(11.111)), want, "{after}");
+        }
     }
 
     #[test]
