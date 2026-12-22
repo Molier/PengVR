@@ -1220,7 +1220,7 @@ pengvin_core::section! {
         #[help = "0 to 1: how much of the view's edge goes dark while the stick turns smoothly."]
         pub turn_shade: f32 = 0.0,
         #[title = "Start in first person"]
-        #[help = "Steps the camera to first person once, when play begins. Needs title.first_person."]
+        #[help = "Steps the camera to first person when play begins and after a load, unless View was pressed to leave it. Needs title.first_person."]
         pub first_person_start: bool = false,
         #[title = "Arms at the hands"]
         #[help = "In first person on foot, the player's own arms and the gun are drawn where the controllers are. Reloads and other hand animations are then not seen. Needs controllers, and aim = hand or head; not with left_handed."]
