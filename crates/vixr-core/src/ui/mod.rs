@@ -11,3 +11,5 @@ pub mod quad;
 pub mod wheel;
 /// Wrist/watch panel placement plus grid/radial item layout and hit testing.
 pub mod wrist;
+/// When the wrist card shows, and where.
+pub mod wrist_gaze;

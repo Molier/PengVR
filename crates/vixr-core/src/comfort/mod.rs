@@ -6,7 +6,13 @@
 
 /// The player's body against the character's: world scale and reach.
 pub mod body;
+/// The view closed while the title's camera moves by itself.
+pub mod blink;
 pub mod body_yaw;
+/// The eyes against the shoulders while the character crouches.
+pub mod crouch_eyes;
+/// A scripted camera shown on a screen in the room.
+pub mod cutscene;
 /// A panel that glides after the head.
 pub mod follow;
 /// Height / crouch offset, smoothed.
@@ -29,6 +35,8 @@ pub mod seated;
 /// The view's place held while the character moves its head.
 pub mod own_body;
 pub mod steady_view;
+/// Stairs and kerbs lift the camera's base at a limited rate.
+pub mod step_smooth;
 /// Per-eye supersampling sizing + CAS sharpen reference math.
 pub mod supersample;
 /// Snap/smooth turn speed + comfort vignette parity.

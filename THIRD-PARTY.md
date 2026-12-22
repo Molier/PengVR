@@ -755,3 +755,11 @@ Half-Life: Alyx (`vr_shots.rs`); nothing else of that game, no code, text or ass
 Filling what an eye sees past a near thing from the program's own earlier frame, reprojected and checked by depth, is the
 method of egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, GPL-3.0),
 `crates/larp-gpu/src/vr/hybrid.hlsl`. Nothing is copied; the kept background layer is ours.
+
+## VI-XR comfort ports
+
+From Amusingdock25's larp-roomscale-vr (<https://github.com/Amusingdock25/larp-roomscale-vr>, commit `e5931b8`,
+GPL-3.0), `crates/larp-gpu/src/vr/`; in `crates/vixr-core/src/`: `comfort/blink.rs` (`blink.rs`),
+`comfort/crouch_eyes.rs` (`crouch.rs`), `comfort/cutscene.rs` (`play.rs`, the theatre), `ui/wrist_gaze.rs` (`play.rs`, the
+wrist panel). `comfort/step_smooth.rs` takes only a behaviour and numbers noted from Valve's Half-Life: Alyx; no code,
+text or asset of that game is here.
