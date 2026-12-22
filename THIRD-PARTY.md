@@ -730,7 +730,10 @@ written anew.
 Translated from jokinclown1's `gta6-vr-mod` (commit `7f11c8d`, MIT License, Copyright (c) 2026 jokinclown1),
 `src/vrprobe.c`; each file names the functions in its header:
 `crates/vixr-core/src/comfort/steady_view.rs` (`va_step`), `crates/vixr-core/src/comfort/roomscale.rs` (`rs_step`,
-`rs_learn`).
+`rs_learn`), `crates/vixr-core/src/motion/arm_calm.rs` (`tq_step`, the elbow rule and the shoulders of `aw_apply`).
+
+From bvrmods/larp-vr (commit `69cf12bb`, GPL-3.0), `crates/larp-hle/src/arms.rs`: `Votes` in
+`crates/vixr-core/src/motion/arm_calm.rs`.
 
 ## VI-XR background plate (`crates/pengvin-gpu/src/external/plate.comp`, `crates/vixr-core/src/stereo/plate.rs`)
 

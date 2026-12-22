@@ -36,6 +36,7 @@
 // The ported modules keep upstream's spelling of their arithmetic; lints on style alone are allowed there.
 pub mod aim;
 pub mod aim_check;
+pub mod arm_calm;
 pub mod arm_rig;
 #[allow(
     clippy::excessive_precision,

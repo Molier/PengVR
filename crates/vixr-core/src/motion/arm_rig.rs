@@ -10,8 +10,9 @@
 //!
 //! Model space is the player's: +x right, +y ahead, +z up, metres. The left arm is index 0.
 
+use super::arm_calm::{self, Calm};
 use super::grip_target::{WristTarget, qfrom_columns};
-use super::model_ik::{share_roll, solve};
+use super::model_ik::{share_roll, solve, solve_with};
 use super::qmath::{cross3, dot3, quat_conj, quat_mul, quat_norm, quat_rotate_vec};
 
 type V = [f32; 3];
@@ -312,6 +313,19 @@ pub fn plan(
     targets: [Option<WristTarget>; 2],
     wrists: &mut [Option<Wrist>; 2],
 ) -> Option<Vec<(usize, Bone)>> {
+    plan_with(rig, parents, poses, map, targets, wrists, None)
+}
+
+/// [`plan`], with the shoulders, the elbows and what is worn on a wrist by [`arm_calm`] when `calm` is given.
+pub fn plan_with(
+    rig: &Rig,
+    parents: &[i16],
+    poses: &[Bone],
+    map: &[i16],
+    targets: [Option<WristTarget>; 2],
+    wrists: &mut [Option<Wrist>; 2],
+    mut calm: Option<Calm<'_>>,
+) -> Option<Vec<(usize, Bone)>> {
     let index = |i: usize| {
         usize::try_from(*map.get(i)?)
             .ok()
@@ -320,6 +334,7 @@ pub fn plan(
     let mut changes = Vec::new();
     let mut seen = vec![false; poses.len()];
     let mut sides = [false; 2];
+    let mut animated = [[f32::NAN; 3]; 2];
     for arm in rig {
         let [s, e, w] = arm.joints;
         let joints = [poses[index(s)?], poses[index(e)?], poses[index(w)?]];
@@ -332,8 +347,15 @@ pub fn plan(
             return None;
         }
         sides[side] = true;
+        animated[side] = old[2];
         let Some(goal) = targets[side] else { continue };
-        let new = solve(old, goal.wrist)?;
+        let new = match &calm {
+            Some(calm) => {
+                let by = calm.shift(side, old[0]);
+                solve_with(old.map(|joint| add(joint, by)), goal.wrist, |along| arm_calm::pole(side == 1, along))?
+            }
+            None => solve(old, goal.wrist)?,
+        };
         let mut turns = [
             qbetween(sub(old[1], old[0]), sub(new[1], new[0]))?,
             qbetween(sub(old[2], old[1]), sub(new[2], new[1]))?,
@@ -394,6 +416,13 @@ pub fn plan(
             }
         }
         let mut worn_side: Vec<Option<usize>> = vec![None; parents.len()];
+        if let Some(calm) = &mut calm {
+            for i in (0..parents.len()).filter(|&i| !arm_ancestor[i]) {
+                let Some(idx) = index(i).filter(|&idx| !seen[idx] && valid(poses[idx])) else { continue };
+                let near = if parents[i] <= 0 { arm_calm::WORN_M } else { arm_calm::WORN_DEEP_M };
+                calm.votes.count(i, animated.map(|at| length(sub(position(poses[idx]), at)) < near));
+            }
+        }
         // Two passes handle child bones whose index precedes or follows their parent.
         for _ in 0..2 {
             for i in 0..parents.len() {
@@ -413,6 +442,9 @@ pub fn plan(
                     .and_then(|pi| worn_side.get(pi).copied().flatten());
                 let chosen = inherited.or_else(|| {
                     let p = position(bone);
+                    if let Some(calm) = &mut calm {
+                        return calm.votes.side(i);
+                    }
                     let mut best: Option<(usize, f32)> = None;
                     for (side, w) in wrists.iter().enumerate() {
                         if let Some(w) = w {
@@ -641,6 +673,42 @@ mod tests {
         let changes = plan(&rig, &parents, &poses, &map, [None, Some(ahead([0.2, 0.4, 1.2]))], &mut [None, None]).unwrap();
         let moved = changes.iter().find(|&&(i, _)| i == N).unwrap().1;
         assert!((length(sub(position(moved), [0.2, 0.4, 1.2])) - 0.03).abs() < 1e-3);
+    }
+
+    #[test]
+    fn calm_arms_do_not_swing_with_the_clip_and_leave_a_bone_the_hand_passes() {
+        let (mut parents, mut poses, mut map) = fixture();
+        for (i, up) in [(N, 0.03), (N + 1, 0.0)] {
+            parents.push(0);
+            map.push(i as i16);
+            let mut bone = poses[33];
+            bone[6] += up;
+            poses.push(bone);
+        }
+        let rig = discover(&parents, &poses, &map).unwrap();
+        let goal = ahead([0.2, 0.4, 1.2]);
+        let mut votes = arm_calm::Votes::default();
+        let shoulders = [[-0.18, -0.05, 1.32], [0.18, -0.05, 1.32]];
+        let mut elbows = Vec::new();
+        for frame in 0..60 {
+            // The clip sways the whole arm 8 cm; the hem (the last bone) is by the hand now and then.
+            let sway = 0.04 * (frame as f32 * 0.5).sin();
+            let mut now = poses.clone();
+            for (i, bone) in now.iter_mut().enumerate() {
+                if (31..=N).contains(&i) {
+                    bone[4] += sway;
+                }
+            }
+            now[N + 1][5] += if frame % 4 == 0 { 0.0 } else { 0.4 };
+            let calm = Calm { shoulders, votes: &mut votes };
+            let changes = plan_with(&rig, &parents, &now, &map, [None, Some(goal)], &mut [None, None], Some(calm)).unwrap();
+            let at = |bone: usize| changes.iter().find(|&&(i, _)| i == bone).map(|&(_, b)| position(b));
+            close(at(33).unwrap(), goal.wrist);
+            assert_eq!(at(N).is_some(), frame >= 29, "the watch, once it is known: {frame}");
+            assert!(at(N + 1).is_none(), "the hem stays: {frame}");
+            elbows.push(at(32).unwrap());
+        }
+        assert!(elbows.iter().all(|&e| length(sub(e, elbows[0])) < 2e-3), "{elbows:?}");
     }
 
     #[test]

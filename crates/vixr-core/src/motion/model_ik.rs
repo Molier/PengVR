@@ -44,7 +44,12 @@ const LOWER_ROLL_WEIGHT: f32 = 1.0;
 /// `arm_ik.rs:596-625` (`solve`): given the animated joints `[shoulder, elbow, wrist]` and the tracked wrist goal,
 /// all in model space, the solved `[shoulder, elbow, wrist]`. None when a segment length is implausible (outside
 /// 0.05..0.65 m), the segment lengths are degenerate, or the goal sits on the shoulder.
-pub fn solve([s, e, w]: [V3; 3], goal: V3) -> Option<[V3; 3]> {
+pub fn solve(joints: [V3; 3], goal: V3) -> Option<[V3; 3]> {
+    solve_with(joints, goal, |_| None)
+}
+
+/// [`solve`] with the elbow on the side `side_of` gives for the arm's direction, where it gives one (VI-XR).
+pub fn solve_with([s, e, w]: [V3; 3], goal: V3, side_of: impl Fn(V3) -> Option<V3>) -> Option<[V3; 3]> {
     let a = length(&sub(&e, &s));
     let b = length(&sub(&w, &e));
     if ![a, b]
@@ -66,7 +71,7 @@ pub fn solve([s, e, w]: [V3; 3], goal: V3) -> Option<[V3; 3]> {
     // A straight or folded animation has an unstable elbow plane.
     // Bias toward the actor's outside and down, independently of that clip.
     let side = if s[0] > 0.0 { 1.0 } else { -1.0 };
-    let bend = pole(&[side * 0.62, -0.24, -1.0]).or_else(|| pole(&[side, 0.0, 0.0]))?;
+    let bend = side_of(dir).or_else(|| pole(&[side * 0.62, -0.24, -1.0])).or_else(|| pole(&[side, 0.0, 0.0]))?;
     let along = (a * a + d * d - b * b) / (2.0 * d);
     let height = (a * a - along * along).max(0.0).sqrt();
     Some([
