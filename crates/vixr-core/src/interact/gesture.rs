@@ -182,8 +182,8 @@ impl Swing {
 
 /// How far below the gun hand, along the gun's own down, the other hand takes a magazine from the belt.
 const FETCH: f32 = 0.30;
-/// How near the well it must come to put it in, and within what time. Half-Life: Alyx takes it within 0.20 m (a number
-/// of its settings); here no more than keeps a hand still at the belt out of it.
+/// How near the well it must come to put it in, and within what time. Wider than Half-Life: Alyx
+/// (0.13 to 0.15 m), as the well's place is not known for each gun; a hand still at the belt stays out of it.
 const INSERT: f32 = 0.18;
 /// A hand closed this long before it was at the belt has taken one too: Alyx's window.
 const EARLY: f32 = 0.25;

@@ -310,7 +310,8 @@ fn apply(frame: &mut Frame) {
         // Its zoom and its mask are the title's own: without a head on the camera the picture goes on the flat panel.
         *frame = title;
         let own = f32::from_bits(OWN_VFOV.load(Ordering::Relaxed));
-        if through && (1.0..120.0).contains(&own) {
+        // Ours is the wider one; a lens the title gives no play camera leaves an old `own`.
+        if through && (1.0..frame.vfov).contains(&own) {
             frame.vfov = own;
         }
         head::set_lens(frame.vfov);

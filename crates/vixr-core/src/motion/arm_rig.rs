@@ -385,7 +385,8 @@ pub fn plan_with(
     };
     let mut changes = Vec::new();
     let mut seen = vec![false; poses.len()];
-    let mut sides = [false; 2];
+    // By each other and not by the model's middle: a body drawn under a wearer who leans aside has both on one side of it.
+    let across = [poses[index(rig[0].joints[0])?][4], poses[index(rig[1].joints[0])?][4]];
     let mut animated = [[f32::NAN; 3]; 2];
     // Places no bone names: clothes.
     let loose: Vec<(usize, V)> = if calm.is_some() {
@@ -395,18 +396,17 @@ pub fn plan_with(
     } else {
         Vec::new()
     };
-    for arm in rig {
+    for (arm, [x, others]) in rig.iter().zip([across, [across[1], across[0]]]) {
         let [s, e, w] = arm.joints;
         let joints = [poses[index(s)?], poses[index(e)?], poses[index(w)?]];
         if !joints.iter().copied().all(valid) {
             return None;
         }
         let old = joints.map(position);
-        let side = usize::from(old[0][0] > 0.);
-        if sides[side] {
+        if x == others {
             return None;
         }
-        sides[side] = true;
+        let side = usize::from(x > others);
         animated[side] = old[2];
         let Some(goal) = targets[side] else { continue };
         let new = match &calm {
@@ -685,8 +685,9 @@ impl Binding {
             self.off = 0;
             return;
         }
+        // In a few frames: averaged in slowly it would be seen to slide through the hand.
         if aims && !self.aimed {
-            (self.aimed, self.learnt, self.off) = (true, 3, 0);
+            (self.aimed, self.learnt, self.off) = (true, 1, 0);
         }
         let same = dot4(&self.grip.turn, &now.turn);
         let (far, tipped, frames) = ELSEWHERE;
@@ -813,6 +814,22 @@ mod tests {
             assert!((length(sub(position(after[finger]), w)) - was).abs() < 1e-3);
         }
         assert!(wrists[1].as_ref().is_some_and(|w| w.carries(40) && !w.carries(10)));
+    }
+
+    #[test]
+    fn a_body_drawn_far_aside_keeps_its_arms() {
+        let (parents, poses, map) = fixture();
+        let rig = discover(&parents, &poses, &map).unwrap();
+        for by in [-0.6, -0.25, 0.25, 0.6] {
+            let mut aside = poses.clone();
+            aside.iter_mut().for_each(|b| b[4] += by);
+            let goals = [ahead([-0.1 + by, 0.37, 1.25]), ahead([0.1 + by, 0.37, 1.25])];
+            let mut wrists = [None, None];
+            let changes = plan(&rig, &parents, &aside, &map, goals.map(Some), &mut wrists).unwrap();
+            for (wrist, goal) in [(3, goals[0]), (33, goals[1])] {
+                close(position(changes.iter().find(|&&(i, _)| i == wrist).unwrap().1), goal.wrist);
+            }
+        }
     }
 
     #[test]
@@ -947,8 +964,9 @@ mod tests {
         }
         assert!(length(sub(b.grip.at, moved.at)) < 0.01);
         // The aiming pose's own place wins at the first aim, and carrying does not take it back.
-        for _ in 0..200 {
+        for frame in 0..200 {
             b.learn(&there, true);
+            assert!(frame < 10 || length(sub(b.grip.at, there.at)) < 0.005);
         }
         let aimed = b.grip;
         assert!(length(sub(aimed.at, there.at)) < 0.003);

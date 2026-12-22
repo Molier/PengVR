@@ -166,6 +166,8 @@ struct State {
     /// Things near a hand that stayed where the title has them, told once each.
     left: Vec<(u32, i16, i16)>,
     two_handed: TwoHandGrip,
+    /// What [`LONG_GUN`] was learnt of.
+    long: Option<HeldKey>,
     support: Support,
     /// For hands that lose tracking and find it again, and when they were last asked for.
     back: [Reacquire; 2],
@@ -182,6 +184,10 @@ impl State {
     /// the animation has it on the gun: all from the pose about to be drawn, or the gun would tip with the animation.
     fn on_the_gun(&mut self, hands: &Hands, poses: &[Bone], map: &[i16]) -> Option<[Option<WristTarget>; 2]> {
         let gun = self.gun()?;
+        let key = self.holds[input::RIGHT].bound.iter().find(|b| b.seen.elapsed() < HELD_LIVE).map(|b| b.key);
+        if std::mem::replace(&mut self.long, key) != key {
+            LONG_GUN.store(false, Ordering::Relaxed);
+        }
         let [left, right] = self.found.as_ref()?.rig.as_ref().ok()?.each_ref().map(|arm| arm.joints[2]);
         let [mut other, aim] = hands.targets;
         let palm = arm_rig::between(poses, map, gun.bone(), right)?;
@@ -530,7 +536,7 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
             f.data == data && f.parents == parents && f.rig.as_ref().err().is_none_or(|at| at.elapsed() < Duration::from_secs(1))
         });
         if !known {
-            let rig = arm_rig::discover(&parents, &poses, &map);
+            let rig = arm_rig::discover(&parents, &as_given, &map);
             tracing::info!(bones, model, joints = ?rig.as_ref().map(|r| r.each_ref().map(|arm| arm.joints)), "vr.arms: the player's arms");
             (s.worn, s.sleeves) = Default::default();
             if let Some(rig) = &rig {
@@ -542,6 +548,10 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         let targets = s.on_the_gun(&hands, &poses, &map).unwrap_or(hands.targets);
         let rig = s.found.as_ref()?.rig.as_ref().ok()?;
         let mut wrists = [None, None];
+        if skeleton == s.skeleton {
+            // Until the plan holds: without one the body is drawn where the title has it.
+            s.drawn_under = [0.0; 3];
+        }
         let calm = s.shoulders.map(|shoulders| Calm { shoulders, votes: &mut s.worn, sleeves: &mut s.sleeves });
         let changes = arm_rig::plan_with(rig, &parents, &poses, &map, targets, &mut wrists, calm)?;
         if main {
