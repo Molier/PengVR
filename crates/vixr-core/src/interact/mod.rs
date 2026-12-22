@@ -42,6 +42,7 @@ pub mod reload;
 pub mod scanner;
 pub mod sector;
 pub mod throw;
+pub mod vr_pad;
 
 /// Small vector helpers shared by the modules (plain `[f32; 3]` arrays keep
 /// the crate dependency-free and the layout explicit).

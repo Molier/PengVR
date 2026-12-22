@@ -106,6 +106,7 @@ pub mod model_ik;
 pub mod pointer;
 pub mod qmath;
 pub mod recoil;
+pub mod steer;
 pub mod swipe;
 pub mod throw_velocity;
 #[allow(
