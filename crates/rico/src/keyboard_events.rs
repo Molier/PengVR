@@ -489,12 +489,6 @@ pub(crate) fn reveal_hud_held() -> bool {
     base != 0 && key_down_in_title(base, u32::from(b'Z'))
 }
 
-/// Whether these actions of the title are on, by name ("INPUT_RELOAD").
-pub fn actions_on<const N: usize>(names: [&str; N]) -> [bool; N] {
-    let base = IMAGE.load(Ordering::Relaxed);
-    names.map(|name| base != 0 && cond_active(base, joaat(name)))
-}
-
 pub(crate) fn unarmed_parts() -> (bool, bool) {
     let base = IMAGE.load(Ordering::Relaxed);
     if base == 0 {

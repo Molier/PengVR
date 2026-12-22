@@ -366,10 +366,10 @@ impl State {
                 fwd: [-s, 0.0, -c],
             };
             let zones = if gun == RIGHT { DEFAULT_ZONES } else { DEFAULT_ZONES.map(|zone| zone.mirrored()) };
-            let event =
-                pad.holsters.update(&zones, &body, gun, hand.grip.position, raw.squeezes[gun], self.armed, now);
+            // Not told whether a gun is out: `armed` is not sure, and one button does both, a tap or a hold.
+            let event = pad.holsters.update(&zones, &body, gun, hand.grip.position, raw.squeezes[gun], false, now);
             if let Some(event) = event {
-                tracing::info!(?event, armed = self.armed, "vr.play: holster");
+                tracing::info!(?event, "vr.play: holster");
                 match event {
                     Event::Wheel { .. } => pad.weapon_held = true,
                     Event::Draw { .. } | Event::Stow { .. } => pad.weapon_until = now + TAP_S,
@@ -445,7 +445,6 @@ fn report() {
         cameras = stats.cameras, other_cameras = stats.other_cameras,
         lag_deg = stats.lag / stats.cameras.max(1) as f32, lag_max_deg = stats.lag_max,
         wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed),
-        actions = ?keyboard_events::actions_on(["INPUT_RELOAD", "INPUT_SWITCH_FIRING_MODE", "INPUT_ATTACK", "INPUT_AIM", "INPUT_EMOTE_GREET", "INPUT_OPEN_EMOTE_WHEEL"]),
         "vr.play: per second");
 }
 
