@@ -124,6 +124,9 @@ static BONES: AtomicU32 = AtomicU32::new(0);
 static HELD_MOVED: AtomicU32 = AtomicU32::new(0);
 static HELD_LEFT: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicU32 = AtomicU32::new(0);
+/// Between a frame's camera and the main picture's palettes: the longest wait (ms), and how far (m) and by how much
+/// (degrees) the body went meanwhile. The arms are off by that.
+static BEHIND: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
 /// The player's lowest bone below the body's place, metres: how far down the feet are.
 static FEET: AtomicU32 = AtomicU32::new(0);
 
@@ -278,6 +281,7 @@ fn report(led: bool, targets: Option<[Option<WristTarget>; 2]>) {
     let count = |n: &AtomicU32| n.swap(0, Ordering::Relaxed);
     let wrists = targets.map(|t| t.map(|t| t.map(|t| t.wrist)));
     tracing::info!(led, ?wrists, palettes = count(&PALETTES), bones = count(&BONES), busy = count(&BUSY),
+        behind_ms_m_deg = ?std::mem::take(&mut *BEHIND.lock().unwrap_or_else(|e| e.into_inner())),
         held_moved = count(&HELD_MOVED), held_left = count(&HELD_LEFT), "vr.arms: per second");
 }
 
@@ -374,6 +378,13 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         moved.before.push((at, poses[*i]));
     }
     PALETTES.fetch_add(1, Ordering::Relaxed);
+    if main && let Some(body) = matrix(hands.player + BODY_AT) {
+        let went = between(hands.body[3], body[3]);
+        let turned = dot3(&rows(&hands.body)[1], &rows(&body)[1]).clamp(-1.0, 1.0).acos().to_degrees();
+        let now = [hands.when.elapsed().as_secs_f32() * 1000.0, dot3(&went, &went).sqrt(), turned];
+        let mut most = BEHIND.lock().unwrap_or_else(|e| e.into_inner());
+        *most = std::array::from_fn(|i| most[i].max(now[i]));
+    }
     BONES.store(changes.len() as u32, Ordering::Relaxed);
     Some(moved)
 }
