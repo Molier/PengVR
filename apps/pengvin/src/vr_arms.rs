@@ -109,8 +109,8 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// One palette at a time moves the bones of a buffer; two at once would each restore the other's.
-static MOVING: Mutex<()> = Mutex::new(());
+/// One palette at a time moves the bones of a buffer (by its address); two at once would each restore the other's.
+static MOVING: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
 
 static PALETTES: AtomicU32 = AtomicU32::new(0);
 static BONES: AtomicU32 = AtomicU32::new(0);
@@ -299,7 +299,7 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
     if !(32..4096).contains(&bones) || !(bones..4096).contains(&model) || !buffer.is_multiple_of(4) {
         return None;
     }
-    let Ok(alone) = MOVING.try_lock() else {
+    let Ok(alone) = MOVING[(buffer >> 6) % MOVING.len()].try_lock() else {
         BUSY.fetch_add(1, Ordering::Relaxed);
         return None;
     };
