@@ -3748,6 +3748,11 @@ fn live_note(hash: u32) -> Option<String> {
     }
 }
 
+/// Whether a row's help can have a note that changes.
+fn has_notes(hash: u32) -> bool {
+    matches!(hash, H_DESC_ASPECT | H_DESC_HUD | H_DESC_VR_CALIBRATE) || shared_key(hash).is_some()
+}
+
 fn dynamic_desc(hash: u32) -> Option<*const u8> {
     let notes: Vec<String> = boot_note(hash).into_iter().chain(live_note(hash)).chain(pinned_note(hash).map(str::to_owned)).collect();
     let help = own_text(hash).and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok()).unwrap_or("");
@@ -3774,7 +3779,7 @@ unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *cons
             H_DESC_ABOUT_BUILD => return about_strings().build_desc.as_ptr(),
             H_DESC_ABOUT_TITLE => return about_strings().title_desc.as_ptr(),
             H_DESC_ABOUT_GPU => return about_strings().gpu_desc.as_ptr(),
-            _ if matches!(hash, H_DESC_ASPECT | H_DESC_HUD) || shared_key(hash).is_some() => {
+            _ if has_notes(hash) => {
                 if let Some(p) = dynamic_desc(hash) {
                     return p;
                 }
@@ -4686,6 +4691,16 @@ mod tests {
         for (shown, want) in cases {
             assert_eq!(percent_text(shown).as_deref(), want, "{shown:?}");
         }
+    }
+
+    #[test]
+    fn the_calibration_tells_under_its_row_what_it_wants() {
+        vixr_play::calibrate::start();
+        assert!(has_notes(H_DESC_VR_CALIBRATE));
+        let shown = dynamic_desc(H_DESC_VR_CALIBRATE).expect("a note");
+        // SAFETY: an interned text, which ends in 0.
+        let shown = unsafe { CStr::from_ptr(shown.cast()) }.to_str().unwrap();
+        assert!(shown.ends_with(&vixr_play::calibrate::said()), "{shown}");
     }
 
     #[test]
