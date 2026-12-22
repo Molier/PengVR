@@ -86,7 +86,8 @@ fn cover() -> Option<Cover> {
     let (eyes, aspect) = head::screen()?;
     // 0 is the headset's own, which the warp has; here it only widens the edges a little.
     let ipd_mm = if s.late_split_ipd_mm > 0.0 { s.late_split_ipd_mm } else { DEFAULT_IPD_MM };
-    let (ipd_m, margin) = (scale_ipd(ipd_mm / 1000.0, s.world_scale), s.camera_margin_deg);
+    // A camera beside the head is that much further from one of the eyes.
+    let (ipd_m, margin) = (scale_ipd(ipd_mm / 1000.0, s.world_scale) + 2.0 * step_m(s), s.camera_margin_deg);
     // Only a frame with a head pose tells the warp which way it was drawn.
     if s.camera_fov == CameraFov::Lens
         && let Some(seen) = head::with_outlines(|outlines| camera::cover_seen(outlines, aspect, ipd_m, margin, head_on(s))).flatten()
@@ -97,6 +98,23 @@ fn cover() -> Option<Cover> {
         return camera::cover_eyes(&eyes, aspect, ipd_m, margin, head_on(s));
     }
     camera::cover_width_vfov_deg(&eyes, aspect, ipd_m, margin).map(|vfov_deg| Cover { vfov_deg, pitch_deg: 0.0 })
+}
+
+/// How far to either side of the head the title's camera goes, the title's metres: only for a plate that remembers.
+fn step_m(s: &pengvin_loader::settings::Settings) -> f32 {
+    if head_on(s) && s.late_split_holes.remembers() { scaled_step(s.look_beside_mm, s.world_scale) } else { 0.0 }
+}
+
+fn scaled_step(mm: f32, world_scale: f32) -> f32 {
+    // `scale_ipd` takes nothing for the usual eye distance.
+    if mm > 0.0 { scale_ipd(mm.min(60.0) / 1000.0, world_scale) } else { 0.0 }
+}
+
+/// Moves the camera along its own right.
+fn beside(frame: &mut Frame, aside_m: f32) {
+    for (at, right) in frame.position.iter_mut().zip(frame.rows[0]) {
+        *at += aside_m * right;
+    }
 }
 
 /// The vertical field of view (degrees) of [`cover`].
@@ -207,10 +225,14 @@ fn apply(frame: &mut Frame) {
             }
             let [x, y, z] = frame.position;
             crate::vr_arms::camera(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
+            // After the arms, which hang on the head and not on the camera; and only with the tag that takes it out again.
+            let tag = frame.near.is_finite() && frame.near > 0.0;
+            let aside_m = if tag { head::beside(step_m(s)) } else { 0.0 };
+            beside(frame, aside_m);
             if frame.near.is_finite() && frame.near > 0.0 {
                 let drawn = looks(sample.rendered.head.orientation);
                 let camera = Some((frame.rows, frame.position));
-                frame.near = head::stamp(frame.near, head::Rendered { drawn, camera, ..sample.rendered });
+                frame.near = head::stamp(frame.near, head::Rendered { drawn, camera, aside_m, ..sample.rendered });
             }
             stats.posed += 1;
         } else {
@@ -334,6 +356,17 @@ mod tests {
         let still = head::Pose { position: Fit::new(1.0, 0.1).into_title([0.0; 3]), ..head };
         assert_eq!(turned(&TITLE, Base::Level, &still).unwrap().0.position, [100.0, -200.0, 30.1]);
         assert_eq!(turned(&Frame { rows: [[0.0; 3]; 3], ..TITLE }, Base::Level, &head), None);
+    }
+
+    #[test]
+    fn a_camera_beside_the_head_moves_along_its_right_and_turns_nowhere() {
+        let mut frame = TITLE;
+        beside(&mut frame, 0.04);
+        // Facing east, right is south.
+        assert_eq!(frame, Frame { position: [100.0, -200.04, 30.0], ..TITLE });
+        assert_eq!(step_m(settings()), 0.0);
+        assert_eq!([0.0, -5.0, f32::NAN].map(|mm| scaled_step(mm, 1.0)), [0.0; 3]);
+        assert!((scaled_step(42.0, 1.0) - 0.042).abs() < 1e-6 && (scaled_step(500.0, 1.0) - 0.06).abs() < 1e-6);
     }
 
     #[test]

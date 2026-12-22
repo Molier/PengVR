@@ -442,13 +442,29 @@ fn eye_push(eye: &xr::Eye, source: [u32; 2], target: &xr::Target) -> Result<Push
     let ipd_mm = if cfg.late_split_ipd_mm > 0.0 { cfg.late_split_ipd_mm } else { target.ipd_mm };
     let ipd_mm = vixr_core::comfort::scale::scale_ipd(ipd_mm, cfg.world_scale);
     let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
-    let (mut push, w) = plan(LateSplit::Eye2, cfg.late_split_holes, cfg.late_split_fill, ipd_mm, cfg.late_split_max_px, &p, source, v.render, 0)?;
-    push.sigma = eye.sign;
+    let (sigma, ipd_mm, max_px) = from_beside(eye.sign, ipd_mm, eye.aside_m, cfg.late_split_max_px);
+    let (mut push, w) = plan(LateSplit::Eye2, cfg.late_split_holes, cfg.late_split_fill, ipd_mm, max_px, &p, source, v.render, 0)?;
+    push.sigma = sigma;
     push.out_size = target.size;
     push.to_source = maths::eye_homography(source, w.focal_px, target.tangents, target.size, target.turn)
         .ok_or("invalid XR eye field of view")?;
     push.jitter = usable_jitter(v.jitter);
     Ok(push)
+}
+
+/// The warp to an eye from a camera `aside_m` metres right of the middle between them: which way, for which eye
+/// distance (twice the way from the camera to the eye) and the greatest shift, so that the depth goes flat as near as from
+/// the middle.
+fn from_beside(sign: f32, ipd_mm: f32, aside_m: f32, max_px: u32) -> (f32, f32, u32) {
+    let max_px = if max_px == 0 { 96 } else { max_px };
+    if aside_m == 0.0 || !(ipd_mm > 0.0) {
+        return (sign, ipd_mm, max_px);
+    }
+    let way = sign * ipd_mm - 2000.0 * aside_m;
+    // Not nothing, which is no eye distance: a hundredth of a millimetre moves no pixel.
+    let far = way.abs().max(0.01);
+    let most = (max_px as f32 * far / ipd_mm).ceil().clamp(1.0, maths::MAX_SEARCH_PX as f32);
+    (if way < 0.0 { -1.0 } else { 1.0 }, far, most as u32)
 }
 
 /// The camera's sub-pixel move, in rendered pixels, which are the depth's texels: a texel's centre samples the scene at
@@ -726,6 +742,22 @@ mod tests {
         assert_eq!(plate_push(&now, Some(&resized), [3840, 2560]).unwrap().known, 0);
         let forward = xr::Seen { values: xr::Prepare { upscaler_flags: 0, near: 0.15, far: 10000.0, ..values }, ..now };
         assert!(plate_push(&forward, None, [3840, 2560]).is_err());
+    }
+
+    #[test]
+    fn a_camera_beside_the_head_is_as_far_from_each_eye_as_it_is() {
+        for sign in [-1.0, 1.0] {
+            assert_eq!(from_beside(sign, 63.0, 0.0, 0), (sign, 63.0, 96));
+        }
+        // On the right eye, a whole eye distance from the left one.
+        let (_, near, most) = from_beside(1.0, 63.0, 0.0315, 96);
+        assert!(near <= 0.011 && most == 1, "{near} {most}");
+        let (sigma, far, most) = from_beside(-1.0, 63.0, 0.0315, 96);
+        assert!(sigma == -1.0 && (far - 126.0).abs() < 0.01 && (192..=193).contains(&most), "{far} {most}");
+        // Beyond the right eye that eye too is to the left; the search has an end.
+        let (sigma, far, most) = from_beside(1.0, 63.0, 0.042, 96);
+        assert!(sigma == -1.0 && (far - 21.0).abs() < 0.01 && (32..=33).contains(&most), "{far} {most}");
+        assert_eq!(from_beside(-1.0, 63.0, 0.042, 200).2, 256);
     }
 
     #[test]
