@@ -221,7 +221,8 @@ them, not 62. Measured on the RTX 4070 SUPER for one eye of 3036x3036, a dense s
   colour fetches. The pixels cost little; the copies are 10 MP a frame. Not built: a wrong scale or a stale frame shows
   as ghosts beside everything near, which only a run can tell.
 - The outline still follows depth texels; a pixel or so of the wrong background can show on it.
-- Hair and leaves thinner than a depth texel come and go with the jitter.
+- Hair and leaves thinner than a depth texel come and go with the jitter. `late_split_holes = "depth"` shows it: the depth
+  each pixel was moved by, over the picture, near red and far blue.
 
 ### Two checks on the rest of the pipeline
 

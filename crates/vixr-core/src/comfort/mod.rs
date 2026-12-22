@@ -4,6 +4,8 @@
 //! from `larp-gpu/src/vr/comfort.rs` with real frame timing and from host tests with synthetic
 //! timing.
 
+/// The player's body against the character's: world scale and reach.
+pub mod body;
 pub mod body_yaw;
 /// A panel that glides after the head.
 pub mod follow;

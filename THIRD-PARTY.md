@@ -678,6 +678,7 @@ dual licence) is reused unchanged at the version the workspace already locks.
 From egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
 `crates/larp-hle/src/vrcam.rs`: the address and prologue of `CViewportGame::PropagateFromCamFrame` in title build
 1.0.2.1, the layout of the camera frame it takes, and yaw from the game with the head on top.
+Also from there: that hair is drawn from the published camera frame, and that frame's address.
 `crates/pengvin-xr/src/head.rs` tags frames through the low bits of the near plane as larp-vr's
 `crates/larp-gpu/src/vr/mod.rs` does. The code is written anew.
 
@@ -704,9 +705,13 @@ Nothing is copied; methods and facts are from:
   check the ones above.
 
 - jokinclown1's `gta6-vr-mod` at `7f11c8d` (MIT License, Copyright (c) 2026 jokinclown1), `src/vrprobe.c`: the rules and
-  numbers for kneeling and for a swing that hits (`crates/vixr-core/src/interact/gesture.rs`), written anew.
+  numbers for kneeling and for a swing that hits (`crates/vixr-core/src/interact/gesture.rs`), written anew; and the idea
+  that a raised gun presses the title's aim (`crates/vixr-play/src/lib.rs`).
 
 The hook on the title's look is PengVIn's own (`crates/rico/src/turn.rs`).
+
+- vilaherba-design's gta6-vr (<https://github.com/vilaherba-design/gta6-vr>, GPL-3.0), `vivr/src/lead.rs`: the calibration
+  with the arms held out, from which the world's scale and the reach follow (`crates/vixr-core/src/comfort/body.rs`).
 
 ## VI-XR arms at the hands (`apps/pengvin/src/vr_arms.rs`, `crates/vixr-core/src/motion/arm_rig.rs`)
 
@@ -714,7 +719,10 @@ Adapted from egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-v
 `crates/larp-hle/src/arm_ik.rs`, `crates/larp-game/src/hooks.rs` and `apps/larp/src/hooks.rs`, which took them from
 kestrel-next (`021b70bb`, GPL-3.0-or-later): the title's two palette routines and the held things' matrix routine in build
 1.0.2.1 with their first bytes and signatures, the layouts of the skeleton and of an attachment's record, finding the arms
-from the bones, the change to them, and how a held thing is told and bound.
+from the bones, the change to them, and how a held thing is told and bound. The gun as the title's animation holds it, with
+the hand turned for its barrel to go along the controller, is the rule of bvrmods/larp-vr
+(<https://github.com/BVRMods/larp-vr>, commit `69cf12bb`, GPL-3.0), `crates/larp-hle/src/arms.rs` and `aimtarget.rs`,
+written anew.
 
 ## VI-XR background plate (`crates/pengvin-gpu/src/external/plate.comp`, `crates/vixr-core/src/stereo/plate.rs`)
 

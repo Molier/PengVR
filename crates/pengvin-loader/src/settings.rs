@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use pengvin_core::config::Installed;
 use pengvin_core::paths::Place;
@@ -49,12 +50,16 @@ pub struct Settings {
     pub height_m: f32,
     /// Above 1 the world seems larger; 0 is 1.
     pub world_scale: f32,
+    /// How much further than the player's hand the character's reaches; 0 is 1.
+    pub reach: f32,
     /// How long the view comes back from black after a cut or a recentring; 0 never goes black.
     pub fade_ms: f32,
     /// The eyes' pictures only where the lenses show them, and their size against what the runtime asks for.
     pub lens_mask: bool,
     pub eye_scale: f32,
     pub pacing: crate::stereo::Pacing,
+    /// `[vr] steady`: an even number of refreshes per pair where the title makes about half the rate.
+    pub steady: bool,
     /// `[vr] frame_trace`.
     pub vr_trace: bool,
     pub vr_play: VrPlay,
@@ -90,6 +95,8 @@ pub struct VrPlay {
     pub kneel: bool,
     /// Swinging an empty hand presses the title's melee.
     pub punch: bool,
+    /// The gun raised to an eye aims down the title's sights, and a scope's picture is shown flat.
+    pub sight: bool,
     /// Logs where the eyes look (`XR_EXT_eye_gaze_interaction`).
     pub gaze_log: bool,
     /// The gun hand's trigger fires at the weapon's own break.
@@ -129,8 +136,23 @@ pub fn install(settings: Settings) {
     SETTINGS.install(settings);
 }
 
+/// What [`change`] made of the installed ones; null before the first change.
+static CHANGED: AtomicPtr<Settings> = AtomicPtr::new(std::ptr::null_mut());
+
 pub fn settings() -> &'static Settings {
-    SETTINGS.get_or_install(Settings::default)
+    // SAFETY: null, or a leaked `Settings` nobody writes to again.
+    let changed = unsafe { CHANGED.load(Ordering::Acquire).as_ref() };
+    changed.unwrap_or_else(|| SETTINGS.get_or_install(Settings::default))
+}
+
+/// Changes the settings of the run from now on: what a player picks in the menu. What was read once at the start stays.
+/// Each change keeps the old ones, which others may still read: for a hand's picks, not for every frame.
+pub fn change(with: impl FnOnce(&mut Settings)) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = settings().clone();
+    with(&mut next);
+    CHANGED.store(Box::into_raw(Box::new(next)), Ordering::Release);
 }
 
 /// Whether an ASI root is configured (`title.mods`): gates the always-on

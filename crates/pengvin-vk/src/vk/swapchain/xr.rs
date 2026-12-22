@@ -154,6 +154,7 @@ impl Resources {
             None => (None, false),
         };
         display.eye_scale = settings.eye_scale;
+        display.steady = settings.steady;
         display.trace = settings.vr_trace;
         if settings.pacing == Pacing::Refresh {
             let host = || Host {

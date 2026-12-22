@@ -194,8 +194,29 @@ enum Layer {
     Quad { wide: f32, height: f32, panel: bool },
 }
 
+/// Keeps pairs two refreshes apart while the title makes a little more than half the headset's rate. Without it every
+/// few pairs one is shown for a single refresh, and what moves by hand jumps there.
+#[derive(Default)]
+struct Even {
+    /// Refreshes a pair, smoothed.
+    mean: f32,
+}
+
+impl Even {
+    fn shown(&mut self, refreshes: usize) {
+        self.mean += (refreshes as f32 - self.mean) / 16.0;
+    }
+
+    /// Whether a pair one refresh after the last should wait for the next. Not for a title that nearly keeps the full rate.
+    fn holds(&self, refreshes: usize) -> bool {
+        refreshes == 1 && self.mean > 1.5
+    }
+}
+
 #[derive(Default)]
 struct Counts {
+    /// Refreshes at which the last pair was shown again to keep the pairs even.
+    evened: u32,
     presents: u32,
     waits: u32,
     wait_us: u64,
@@ -226,6 +247,8 @@ struct Heads {
     old_space: u32,
     age_ms: f64,
     late_ms: f64,
+    /// Shown at another refresh than drawn for: a step in everything that moves by hand.
+    off_time: u32,
     turn_deg: f64,
     turn_max_deg: f32,
     fov_y: f32,
@@ -257,6 +280,9 @@ pub struct Display {
     ended: Option<Instant>,
     /// `[vr] frame_trace`: where every frame's time went, in one line a second.
     pub trace: bool,
+    /// `[vr] steady`: see [`Even`].
+    pub steady: bool,
+    even: Even,
     steps: Vec<Step>,
     came: Instant,
     /// Of the size the runtime asks for; read when the eyes' images are made.
@@ -355,6 +381,8 @@ impl Binding {
             refresh_ns: i64::MAX,
             ended: None,
             trace: false,
+            steady: false,
+            even: Even::default(),
             steps: Vec::new(),
             came: Instant::now(),
             eye_scale: 1.0,
@@ -441,6 +469,7 @@ impl Display {
                 *(if exact { &mut heads.tagged } else { &mut heads.guessed }) += 1;
                 heads.age_ms += rendered.sampled.elapsed().as_secs_f64() * 1e3;
                 heads.late_ms += (display_ns - rendered.target_ns) as f64 / 1e6;
+                heads.off_time += u32::from((display_ns - rendered.target_ns).abs() > 1_500_000);
                 let now = Pose::from(world[0].pose).orientation;
                 let turned = angle_deg(dst_to_src(rendered.head.orientation, now));
                 heads.turn_deg += f64::from(turned);
@@ -526,8 +555,19 @@ impl Display {
             return Ok(None);
         }
         let start = Instant::now();
+        let mut state = frame::wait(&mut self.frames.as_mut().expect("asked for above").waiter)?;
+        let since = state.predicted_display_time.as_nanos() - self.shown_ns;
+        if self.steady && state.should_render && matches!(content, Content::Scene { .. }) && self.even.holds(step(since, self.refresh_ns) + 1)
+            && let Some((views, local)) = self.last.take()
+        {
+            let _queue = lock();
+            frame::begin(&mut self.frames.as_mut().expect("asked for above").stream)?;
+            self.project(&state, views, local, 0)?;
+            drop(_queue);
+            self.counts.evened += 1;
+            state = frame::wait(&mut self.frames.as_mut().expect("asked for above").waiter)?;
+        }
         let frames = self.frames.as_mut().expect("asked for above");
-        let state = frame::wait(&mut frames.waiter)?;
         let mut step = Step([tenths(self.came, start), tenths(start, Instant::now()), 0, 0, 0,
             (state.predicted_display_period.as_nanos() / 100_000) as i32, 0]);
         self.counts.waits += 1;
@@ -541,7 +581,7 @@ impl Display {
             let _queue = lock();
             frame::begin(&mut frames.stream)?;
         }
-        head::waited(state.predicted_display_time.as_nanos());
+        head::waited(state.predicted_display_time.as_nanos(), state.predicted_display_period.as_nanos());
         if state.should_render {
             match self.prepare(&state, content).and_then(|made| self.with_interface(made, interface)) {
                 Ok(Some((work, layer, interface))) => {
@@ -742,7 +782,9 @@ impl Display {
                 self.counts.work_us += pair.begun.elapsed().as_micros() as u64;
                 let shown = pair.state.predicted_display_time.as_nanos();
                 if self.shown_ns > 0 {
-                    self.counts.steps[step(shown - self.shown_ns, self.refresh_ns)] += 1;
+                    let at = step(shown - self.shown_ns, self.refresh_ns);
+                    self.counts.steps[at] += 1;
+                    self.even.shown(at + 1);
                 }
                 let now = Instant::now();
                 if self.trace {
@@ -789,7 +831,7 @@ impl Display {
             wait_ms = c.wait_us as f64 / 1000.0 / f64::from(c.waits.max(1)),
             period_ms = c.period_ns as f64 / 1e6, empty = c.empty, flat = c.flat, lost = c.lost,
             invalid = c.invalid, quads = c.quads, held = c.held,
-            pairs = c.pairs, pairs_per_s = f64::from(c.pairs) / seconds, refreshes = ?c.steps,
+            pairs = c.pairs, pairs_per_s = f64::from(c.pairs) / seconds, refreshes = ?c.steps, evened = c.evened,
             gaps = ?c.gaps, gap_most_ms = c.gap_most_ns as f64 / 1e6,
             work_ms = c.work_us as f64 / 1000.0 / f64::from(c.pairs.max(1)),
             "vr.openxr: per second");
@@ -810,7 +852,7 @@ impl Display {
             let posed = f64::from((h.tagged + h.guessed).max(1));
             tracing::info!(tagged = h.tagged, guessed = h.guessed, without = h.without, old_space = h.old_space,
                 drawn_vfov_deg = h.fov_y.to_degrees(), pose_age_ms = h.age_ms / posed,
-                late_ms = h.late_ms / posed, lead_ms = head::lead_ms(),
+                late_ms = h.late_ms / posed, off_time = h.off_time, lead_ms = head::lead_ms(),
                 late_turn_deg = h.turn_deg / posed, late_turn_max_deg = h.turn_max_deg,
                 "vr.head: per second");
         }
@@ -862,6 +904,15 @@ mod tests {
     }
 
     #[test]
+    fn pairs_are_held_even_only_at_about_half_rate() {
+        let mut even = Even::default();
+        (0..60).for_each(|n| even.shown(if n % 6 == 0 { 1 } else { 2 }));
+        assert!(even.holds(1) && !even.holds(2));
+        (0..60).for_each(|_| even.shown(1));
+        assert!(!even.holds(1));
+    }
+
+    #[test]
     fn eyes_go_back_to_the_place_the_frame_was_drawn_from() {
         let view = |x: f32| {
             let mut pose = xr::Posef::IDENTITY;
@@ -870,7 +921,7 @@ mod tests {
         };
         let head = Pose { orientation: AHEAD, position: [0.0, 1.6, 0.0] };
         let mut rendered =
-            Rendered { head, drawn: AHEAD, moved: true, epoch: 0, target_ns: 0, sampled: Instant::now(), camera: None, aside_m: 0.0 };
+            Rendered { head, drawn: AHEAD, moved: true, epoch: 0, target_ns: 0, wanted_ns: 0, sampled: Instant::now(), camera: None, aside_m: 0.0 };
         let at = |r: &Rendered| submitted([view(0.07), view(0.13)], r).map(|v| Pose::from(v.pose).position);
         assert!((ipd_mm(&[view(0.07), view(0.13)]) - 60.0).abs() < 1e-3);
         for (got, want) in at(&rendered).iter().zip([[-0.03, 1.6, 0.0], [0.03, 1.6, 0.0]]) {

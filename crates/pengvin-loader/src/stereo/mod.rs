@@ -85,6 +85,8 @@ pub enum LateSplitHoles {
     Remember,
     /// As `Remember`, with magenta for the rest.
     MarkUnknown,
+    /// As `Fill`, with the depth each pixel was moved by over it: near red, far blue. Shows what has no depth of its own.
+    Depth,
 }
 
 impl LateSplitHoles {
@@ -98,6 +100,7 @@ pengvin_core::choices!(LateSplitHoles {
     LateSplitHoles::Mark => "Mark",
     LateSplitHoles::Remember => "Remember",
     LateSplitHoles::MarkUnknown => "Mark unknown",
+    LateSplitHoles::Depth => "Show depth",
 });
 
 /// `[vr] late_split_fill`: what is made up for a hole that nothing is known of.

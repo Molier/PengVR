@@ -30,8 +30,10 @@ const WIGGLE_PERIOD: u64 = 8;
 const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/late_split.raw.spv"));
 const PLATE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plate.raw.spv"));
 const MARK: u32 = 1;
+/// The shader's DEPTH; its KNOWN is 2.
+const DEPTH: u32 = 4;
 const KNOWN: u32 = 2;
-const MIRROR: u32 = 4;
+const MIRROR: u32 = 8;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -145,8 +147,11 @@ fn plan(
         max_px: w.max_px,
         sigma,
         sbs: u32::from(mode == LateSplit::Sbs),
-        mark: if matches!(holes, LateSplitHoles::Mark | LateSplitHoles::MarkUnknown) { MARK } else { 0 }
-            | if fill == LateSplitFill::Mirror { MIRROR } else { 0 },
+        mark: (match holes {
+            LateSplitHoles::Mark | LateSplitHoles::MarkUnknown => MARK,
+            LateSplitHoles::Depth => DEPTH,
+            LateSplitHoles::Fill | LateSplitHoles::Remember => 0,
+        }) | if fill == LateSplitFill::Mirror { MIRROR } else { 0 },
         source_size: out,
         origin: [0; 2],
         transfer: 0,

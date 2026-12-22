@@ -104,8 +104,9 @@ Zoom does nothing in the headset: angles are true, so a narrow view would only b
 - Aiming, the crosshair and walking follow the title's camera, not the head.
 - With `level` the stick's up and down moves the aim but not the view.
 - Position: no collision, so leaning can enter walls. No body or head hiding.
-- larp-vr found that hair is drawn from the published frame, so with `full` it may sit off heads by
-  the lean. Its fix writes that global. Not ported.
+- Hair is drawn from the camera frame the title publishes, not from the copy the hook changes. So with `full` it sat
+  off heads by the lean. The hook now writes the head's place there too, as larp-vr does. The title's aim may read that
+  place, so a shot may start up to the lean away from the title's own camera.
 - Only the scene plane goes to the quad. With frame generation on, the title's UI is separate and
   missing. Keep frame generation off.
 - The hook calls the OpenXR runtime (`xrLocateSpace`) on one of the title's own threads. Whether that

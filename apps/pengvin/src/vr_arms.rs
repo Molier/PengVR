@@ -108,6 +108,13 @@ struct State {
     two_handed: TwoHandGrip,
 }
 
+impl State {
+    /// The thing in the right hand, when one was drawn there lately.
+    fn gun(&self) -> Option<Binding> {
+        self.holds[input::RIGHT].bound.filter(|(_, at, _)| at.elapsed() < HELD_LIVE).map(|(_, _, binding)| binding)
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// One palette at a time moves the bones of a buffer (by its address); two at once would each restore the other's.
 static MOVING: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
@@ -117,6 +124,33 @@ static BONES: AtomicU32 = AtomicU32::new(0);
 static HELD_MOVED: AtomicU32 = AtomicU32::new(0);
 static HELD_LEFT: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicU32 = AtomicU32::new(0);
+/// Between a frame's camera and the main picture's palettes: the longest wait (ms), and how far (m) and by how much
+/// (degrees) the body went meanwhile. The arms are off by that.
+static BEHIND: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
+/// The player's lowest bone below the body's place, metres: how far down the feet are.
+static FEET: AtomicU32 = AtomicU32::new(0);
+
+/// How far the feet are below the body's place; `None` before the arms were found.
+pub fn feet_below() -> Option<f32> {
+    Some(f32::from_bits(FEET.load(Ordering::Relaxed))).filter(|low| (0.5..1.5).contains(low))
+}
+
+/// Tells the calibration the character's size, from the skeleton the title has just posed.
+fn sized(rig: &Rig, poses: &[Bone], map: &[i16]) {
+    let point = |i: usize| {
+        let bone = poses.get(usize::try_from(*map.get(i)?).ok()?)?;
+        Some([bone[4], bone[5], bone[6]]).filter(|at| at.iter().all(|v| v.is_finite()))
+    };
+    let low = (0..map.len()).filter_map(point).fold(0.0f32, |low, at| low.min(at[2]));
+    FEET.store((-low).to_bits(), Ordering::Relaxed);
+    let apart = |a: usize, b: usize| {
+        let (a, b) = (point(a)?, point(b)?);
+        let d: [f32; 3] = std::array::from_fn(|i| a[i] - b[i]);
+        Some(dot3(&d, &d).sqrt())
+    };
+    let [shoulder, elbow, wrist] = rig[input::RIGHT].joints;
+    vixr_play::calibrate::character(None, apart(shoulder, elbow).zip(apart(elbow, wrist)).map(|(a, b)| a + b));
+}
 
 fn state<R>(with: impl FnOnce(&mut State) -> R) -> R {
     with(STATE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(State::default))
@@ -183,7 +217,9 @@ pub fn camera(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
     if !asked() || BASE.load(Ordering::Acquire) == 0 {
         return;
     }
-    let hands = base.and_then(|base| hands_at(base, place, seen));
+    let gun = state(|s| s.gun().is_some());
+    let hands = base.and_then(|base| hands_at(base, place, seen, gun));
+    vixr_play::holds(hands.map(|_| gun));
     let instance = hands.map_or(0, |h| h.instance);
     state(|s| {
         if let (Some(now), Some(before)) = (&hands, &s.hands)
@@ -196,6 +232,9 @@ pub fn camera(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
             let mut pair = h.targets.map(|t| t.map(|t| Target { wrist: t.wrist, rotation: t.rotation }));
             s.two_handed.step(&mut pair, armed);
             h.targets = pair.map(|t| t.map(|t| WristTarget { wrist: t.wrist, rotation: t.rotation }));
+            if let (Some(gun), Some(aim)) = (s.gun(), &mut h.targets[input::RIGHT]) {
+                *aim = gun.gripping(*aim);
+            }
             h
         });
     });
@@ -203,14 +242,15 @@ pub fn camera(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
     report(base.is_some(), hands.map(|h| h.targets));
 }
 
-fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample) -> Option<Hands> {
+/// `gun`: the right hand holds one, whose own barrel is put along the controller; an empty hand has upstream's turn.
+fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample, gun: bool) -> Option<Hands> {
     let player = pointer(BASE.load(Ordering::Acquire) + PLAYER_SLOT)?;
     let instance = pointer(player + INSTANCE_AT)?;
     let body = matrix(player + BODY_AT)?;
     let s = settings();
     let fit = Fit::new(s.world_scale, s.height_m);
     let eye = fit.into_title(seen.recentred.position);
-    let hands = input::hands();
+    let hands = input::hands_at(seen);
     let targets = [input::LEFT, input::RIGHT].map(|side| {
         let hand = hands[side]?;
         let real: [f32; 3] = std::array::from_fn(|i| hand.grip.position[i] - seen.recentred.position[i]);
@@ -219,9 +259,9 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample) -> Option<Hands>
         }
         let at = fit.into_title(hand.grip.position);
         // The way the shots go, not the way the handle leans.
-        let q = quat_mul(&hand.aim.orientation, &wrist_tilt(s.vr_play.aim_pitch_deg, side == input::RIGHT));
+        let q = quat_mul(&hand.aim.orientation, &wrist_tilt(s.vr_play.aim_pitch_deg, side == input::RIGHT && !gun));
         let grip = GripPose {
-            offset: std::array::from_fn(|i| at[i] - eye[i]),
+            offset: vixr_core::comfort::body::reach(std::array::from_fn(|i| at[i] - eye[i]), s.reach),
             forward: quat_rotate_vec(&q, &[0.0, 0.0, -1.0]),
             up: quat_rotate_vec(&q, &[0.0, 1.0, 0.0]),
         };
@@ -241,6 +281,7 @@ fn report(led: bool, targets: Option<[Option<WristTarget>; 2]>) {
     let count = |n: &AtomicU32| n.swap(0, Ordering::Relaxed);
     let wrists = targets.map(|t| t.map(|t| t.map(|t| t.wrist)));
     tracing::info!(led, ?wrists, palettes = count(&PALETTES), bones = count(&BONES), busy = count(&BUSY),
+        behind_ms_m_deg = ?std::mem::take(&mut *BEHIND.lock().unwrap_or_else(|e| e.into_inner())),
         held_moved = count(&HELD_MOVED), held_left = count(&HELD_LEFT), "vr.arms: per second");
 }
 
@@ -320,6 +361,7 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         let mut wrists = [None, None];
         let changes = arm_rig::plan(rig, &parents, &poses, &map, hands.targets, &mut wrists)?;
         if main {
+            sized(rig, &poses, &map);
             (s.skeleton, s.data) = (skeleton, data);
         }
         if skeleton == s.skeleton {
@@ -336,6 +378,13 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         moved.before.push((at, poses[*i]));
     }
     PALETTES.fetch_add(1, Ordering::Relaxed);
+    if main && let Some(body) = matrix(hands.player + BODY_AT) {
+        let went = between(hands.body[3], body[3]);
+        let turned = dot3(&rows(&hands.body)[1], &rows(&body)[1]).clamp(-1.0, 1.0).acos().to_degrees();
+        let now = [hands.when.elapsed().as_secs_f32() * 1000.0, dot3(&went, &went).sqrt(), turned];
+        let mut most = BEHIND.lock().unwrap_or_else(|e| e.into_inner());
+        *most = std::array::from_fn(|i| most[i].max(now[i]));
+    }
     BONES.store(changes.len() as u32, Ordering::Relaxed);
     Some(moved)
 }
@@ -399,7 +448,7 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
         }
         let mut slot = hold.bound.map(|(_, _, binding)| binding);
         let first = slot.is_none();
-        let placed = Binding::place(&mut slot, &posed.wrist, &as_given, side == input::RIGHT)?;
+        let placed = Binding::place(&mut slot, &posed.wrist, &as_given)?;
         hold.bound = slot.map(|binding| (key, Instant::now(), binding));
         if first {
             tracing::info!(side, bone, own, direct = parent == owner, ours, "vr.arms: a held thing goes with the hand");
@@ -601,7 +650,7 @@ mod tests {
         given[3] = [0.25, 0.35, 1.15, 0.0];
         let record_at = record.as_ptr() as usize;
         let to = held(gun.as_ptr() as usize, &given, |handle| if handle == 7 { record_at } else { 0 }).expect("held");
-        for (got, want) in to[3].iter().zip([0.08, 0.47, 1.312]) {
+        for (got, want) in to[3].iter().zip([0.1, 0.37, 1.30]) {
             assert!((got - want).abs() < 2e-3, "{to:?}");
         }
         assert!((to[0][1] - 1.0).abs() < 1e-3, "the barrel is along the hand: {to:?}");

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::mem::offset_of;
+use std::time::{Duration, Instant};
 
 use pengvin_win32::sync::{
     CURRENT_PROCESS_HANDLE, CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle,
@@ -343,6 +344,11 @@ impl<T> Live<T> {
         lock(&self.0)
             .get(&(this as usize))
             .map(|(object, _)| Arc::clone(object))
+    }
+
+    /// Every live object with its count.
+    fn all(&self) -> Vec<(Arc<T>, u32)> {
+        lock(&self.0).values().map(|(object, refs)| (Arc::clone(object), *refs)).collect()
     }
 
     /// The count after one more reference; 0 for an object that is not live.
@@ -816,6 +822,38 @@ pub struct RenderStream {
     period_frames: u32,
     layout: Vec<u32>,
     state: Mutex<StreamState>,
+    number: u32,
+    heard: Heard,
+}
+
+/// What the title gave a stream since the last report: passes, and the loudest sample of them.
+#[derive(Default)]
+struct Heard {
+    passes: AtomicU32,
+    peak: AtomicU32,
+}
+
+static OPENED: AtomicU32 = AtomicU32::new(0);
+
+/// Every five seconds while more than one stream is open: which of them the title still feeds.
+fn report_streams() {
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut since = lock(&SINCE);
+        if since.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        *since = Some(Instant::now());
+    }
+    let streams = STREAMS.all();
+    if streams.len() < 2 {
+        return;
+    }
+    for (stream, refs) in streams {
+        let (passes, peak) = (stream.heard.passes.swap(0, Ordering::Relaxed), stream.heard.peak.swap(0, Ordering::Relaxed));
+        tracing::info!(stream = stream.number, refs, running = super::client_running(stream.audio()), passes,
+            peak = f32::from_bits(peak), voices = lock(&stream.state).voices.len(), "spatial: one of several open streams");
+    }
 }
 
 impl RenderStream {
@@ -945,6 +983,8 @@ fn open_stream(
             voices: Vec::new(),
             mix: Vec::new(),
         }),
+        number: OPENED.fetch_add(1, Ordering::Relaxed) + 1,
+        heard: Heard::default(),
     }))
 }
 
@@ -967,7 +1007,12 @@ extern "win64" fn stream_add_ref(this: *mut RenderStream) -> u32 {
 }
 
 extern "win64" fn stream_release(this: *mut RenderStream) -> u32 {
-    STREAMS.release(this).0
+    let number = STREAMS.get(this).map(|stream| stream.number);
+    let (left, last) = STREAMS.release(this);
+    if last.is_some() {
+        tracing::info!(stream = ?number, "spatial: the title let the stream go");
+    }
+    left
 }
 
 extern "win64" fn stream_get_available_dynamic_object_count(
@@ -1000,15 +1045,17 @@ extern "win64" fn stream_get_service(
 }
 
 extern "win64" fn stream_start(this: *mut RenderStream) -> HRESULT {
-    STREAMS
-        .get(this)
-        .map_or(E_POINTER, |stream| client_start(stream.audio()))
+    STREAMS.get(this).map_or(E_POINTER, |stream| {
+        tracing::info!(stream = stream.number, "spatial: started");
+        client_start(stream.audio())
+    })
 }
 
 extern "win64" fn stream_stop(this: *mut RenderStream) -> HRESULT {
-    STREAMS
-        .get(this)
-        .map_or(E_POINTER, |stream| client_stop(stream.audio()))
+    STREAMS.get(this).map_or(E_POINTER, |stream| {
+        tracing::info!(stream = stream.number, "spatial: stopped");
+        client_stop(stream.audio())
+    })
 }
 
 extern "win64" fn stream_reset(this: *mut RenderStream) -> HRESULT {
@@ -1086,6 +1133,10 @@ extern "win64" fn stream_end_updating_audio_objects(this: *mut RenderStream) -> 
             voice.active = false;
         }
     }
+    let peak = mix.iter().fold(0.0f32, |most, s| most.max(s.abs()));
+    stream.heard.passes.fetch_add(1, Ordering::Relaxed);
+    // Not negative, so the bits are in the numbers' order.
+    stream.heard.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
     // SAFETY: `update.out` is the render buffer `render_get_buffer` lent for `frames` frames of
     // `layout.len()` floats each, unreleased until below; `mix` is exactly that many floats.
     unsafe {
@@ -1102,6 +1153,8 @@ extern "win64" fn stream_end_updating_audio_objects(this: *mut RenderStream) -> 
             "ISpatialAudioObjectRenderStream: the mixed pass did not reach the output"
         );
     }
+    drop(state);
+    report_streams();
     S_OK
 }
 
