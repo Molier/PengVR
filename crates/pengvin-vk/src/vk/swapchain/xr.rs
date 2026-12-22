@@ -89,6 +89,8 @@ impl Resources {
             size: [p.image.desc.width, p.image.desc.height],
             format: p.image.format_info.vk_format as u32,
             wide_deg: shown,
+            placement: p.placement.unwrap_or([0.0, 0.0, 1.0, 1.0]),
+            aspect: source[0] as f32 / source[1].max(1) as f32,
         });
         let pair = match display.start(content, picture, || ctx.graphics_queue().lock()) {
             Ok(pair) => pair?,

@@ -23,14 +23,18 @@ pub struct Picture {
     pub size: [u32; 2],
     pub format: u32,
     pub wide_deg: f32,
+    /// Its place on the title's screen: left, top, right, bottom, 0 to 1.
+    pub placement: [f32; 4],
+    /// The screen's width by its height.
+    pub aspect: f32,
 }
 
 pub(crate) struct Interface {
     chain: Option<(Eye, u32)>,
     /// Of other sizes; frames in flight may still write them.
     old: Vec<Eye>,
-    /// The panel's width in metres while the last frame had an interface.
-    shown: Option<f32>,
+    /// While the last frame had an interface: its size in metres and its centre from the panel's, right and up.
+    shown: Option<([f32; 2], [f32; 2])>,
     follow: Follow,
     stepped: Option<Instant>,
     pose: xr::Posef,
@@ -49,6 +53,14 @@ fn as_srgb(format: u32) -> Option<u32> {
 
 pub(crate) fn metres(wide_deg: f32) -> f32 {
     2.0 * AWAY * (wide_deg.clamp(20.0, 110.0).to_radians() * 0.5).tan()
+}
+
+/// The picture's size on the panel in metres, and its centre from the panel's, right and up.
+fn on_panel(picture: &Picture) -> ([f32; 2], [f32; 2]) {
+    let wide = metres(picture.wide_deg);
+    let high = wide / picture.aspect.clamp(0.5, 4.0);
+    let [left, top, right, bottom] = picture.placement;
+    ([(right - left) * wide, (bottom - top) * high], [((left + right) * 0.5 - 0.5) * wide, (0.5 - (top + bottom) * 0.5) * high])
 }
 
 impl Interface {
@@ -82,7 +94,7 @@ impl Interface {
         }
         let Some((eye, _)) = &mut self.chain else { return Ok(None) };
         let target = eye.acquire([0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0)?;
-        self.shown = Some(metres(picture.wide_deg));
+        self.shown = Some(on_panel(picture));
         Ok(Some(target))
     }
 
@@ -123,8 +135,13 @@ impl Interface {
     }
 
     pub fn layer<'a>(&'a self, space: &'a xr::Space) -> Option<xr::CompositionLayerQuad<'a, G>> {
-        let (width, (eye, _)) = (self.shown?, self.chain.as_ref()?);
-        let [w, h] = eye.size();
+        let (([width, height], [right, up]), (eye, _)) = (self.shown?, self.chain.as_ref()?);
+        let mut pose = self.pose;
+        // The panel only turns about the vertical.
+        let (y, w) = (pose.orientation.y, pose.orientation.w);
+        pose.position.x += right * (1.0 - 2.0 * y * y);
+        pose.position.z -= right * 2.0 * y * w;
+        pose.position.y += up;
         // Its colours are already multiplied by its alpha.
         Some(
             xr::CompositionLayerQuad::new()
@@ -132,8 +149,8 @@ impl Interface {
                 .space(space)
                 .eye_visibility(xr::EyeVisibility::BOTH)
                 .sub_image(eye.whole())
-                .pose(self.pose)
-                .size(xr::Extent2Df { width, height: width * h as f32 / w.max(1) as f32 }),
+                .pose(pose)
+                .size(xr::Extent2Df { width, height }),
         )
     }
 }
@@ -149,6 +166,16 @@ mod tests {
         assert_eq!(as_srgb(44), Some(50));
         assert_eq!(as_srgb(97), None);
         assert!((metres(61.93) - 2.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_placed_picture_keeps_its_corner_of_the_screen() {
+        let picture = Picture { size: [10, 10], format: 37, wide_deg: 90.0, placement: [0.0, 0.0, 0.5, 0.5], aspect: 2.0 };
+        let (size, at) = on_panel(&picture);
+        for (got, want) in size.iter().chain(&at).zip([2.0, 1.0, -1.0, 0.5]) {
+            assert!((got - want).abs() < 1e-5, "{size:?} {at:?}");
+        }
+        assert_eq!(on_panel(&Picture { placement: [0.0, 0.0, 1.0, 1.0], ..picture }).1, [0.0; 2]);
     }
 
     #[test]

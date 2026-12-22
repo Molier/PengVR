@@ -251,6 +251,8 @@ pub static IN_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub static IN_MAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub static IN_WHEEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// One of the title's wheels is up, whatever opened it; [`IN_WHEEL`] is for those a key opened.
+pub static WHEEL_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -485,6 +487,12 @@ fn log_unseen_right_stick(base: usize, unseen: &[u32], look: bool) {
 pub(crate) fn reveal_hud_held() -> bool {
     let base = IMAGE.load(Ordering::Relaxed);
     base != 0 && key_down_in_title(base, u32::from(b'Z'))
+}
+
+/// Whether these actions of the title are on, by name ("INPUT_RELOAD").
+pub fn actions_on<const N: usize>(names: [&str; N]) -> [bool; N] {
+    let base = IMAGE.load(Ordering::Relaxed);
+    names.map(|name| base != 0 && cond_active(base, joaat(name)))
 }
 
 pub(crate) fn unarmed_parts() -> (bool, bool) {
@@ -1290,6 +1298,7 @@ fn watch_menus(base: usize) {
         {
             WHEEL_OPENED.store(false, Ordering::Relaxed);
         }
+        WHEEL_SHOWN.store(radial, Ordering::Relaxed);
         let radial = radial && WHEEL_OPENED.load(Ordering::Relaxed);
         let (menu, wheel) = context(action_active(play), nav, wheel_hold_active(now, radial), radial);
         let map_move = find_action(base, MAP_MOVE_ACTION, &mut map_move_ptr);

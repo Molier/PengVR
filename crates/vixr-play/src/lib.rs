@@ -229,7 +229,7 @@ pub fn pad() -> Option<ControllerState> {
         state(|s| (s.triggers, s.squeezes, s.motors) = Default::default());
         return None;
     };
-    let wheel = keyboard_events::IN_WHEEL.load(std::sync::atomic::Ordering::Relaxed);
+    let wheel = keyboard_events::WHEEL_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
     let menu = keyboard_events::IN_MENU.load(std::sync::atomic::Ordering::Relaxed)
         || keyboard_events::IN_MAP.load(std::sync::atomic::Ordering::Relaxed)
         || keyboard_events::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
@@ -398,7 +398,10 @@ fn report() {
         head_yaw_deg = head_yaw.to_degrees(), hand_deg = ?stats.hand.map(deg), look_deg = ?deg(look),
         camera_deg = ?deg(stats.camera), miss_deg = stats.miss / stats.led.max(1) as f32, miss_max_deg = stats.miss_max,
         cameras = stats.cameras, other_cameras = stats.other_cameras,
-        lag_deg = stats.lag / stats.cameras.max(1) as f32, lag_max_deg = stats.lag_max, "vr.play: per second");
+        lag_deg = stats.lag / stats.cameras.max(1) as f32, lag_max_deg = stats.lag_max,
+        wheel = keyboard_events::WHEEL_SHOWN.load(std::sync::atomic::Ordering::Relaxed),
+        actions = ?keyboard_events::actions_on(["INPUT_RELOAD", "INPUT_SWITCH_FIRING_MODE", "INPUT_ATTACK", "INPUT_AIM", "INPUT_EMOTE_GREET", "INPUT_OPEN_EMOTE_WHEEL"]),
+        "vr.play: per second");
 }
 
 #[cfg(test)]
