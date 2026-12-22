@@ -3,8 +3,9 @@
 //! for it nor falls behind the runtime's clock.
 //!
 //! The lock of the session's queue orders everything: whoever releases images and names their poses holds it, as the
-//! thread does while it ends a frame. That queue is better not the one the title draws on: the runtime's work would
-//! stand behind the title's there. So images go back only when the card has finished them.
+//! thread does while it ends a frame. That queue has to be one with graphics, also when the card has free compute
+//! queues: a runtime may record graphics commands for it, and those hang a compute queue. Images go back only when the
+//! card has finished them, so that no frame shows a pair that is still being drawn.
 
 use std::any::Any;
 use std::collections::VecDeque;

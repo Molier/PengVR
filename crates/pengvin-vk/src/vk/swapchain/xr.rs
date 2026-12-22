@@ -32,7 +32,7 @@ pub struct Eye {
 
 type Record = fn(Warp<'_>) -> Result<(), &'static str>;
 static RECORD: OnceLock<Record> = OnceLock::new();
-/// Where the submissions with the eyes' pictures end, for a session on another queue; as long as the context, for ever.
+/// Where the submissions with the eyes' pictures end, for a session with a pace of its own; as long as the context, for ever.
 static DONE: OnceLock<(VkSemaphore, AtomicU64)> = OnceLock::new();
 
 /// Installed by the GPU crate, which owns the late-split shader.
@@ -86,7 +86,7 @@ impl Resources {
         display.trace = settings.vr_trace;
         if settings.pacing == Pacing::Refresh {
             let host = || Host {
-                queue: Arc::new(move || Box::new(ctx.xr_queue.lock()) as Box<dyn std::any::Any>),
+                queue: Arc::new(move || Box::new(ctx.graphics_queue().lock()) as Box<dyn std::any::Any>),
                 reached: Arc::new(move || {
                     // A lost device reaches nothing: the presenter ends the session then.
                     DONE.get().and_then(|(clock, _)| ctx.get_timeline_value(*clock).ok()).unwrap_or(0)
@@ -113,7 +113,7 @@ impl Resources {
             (None, LateSplit::Sbs) => Content::Flat { size: [0; 2], lost },
             (None, _) => Content::Nothing,
         };
-        let pair = match display.start(content, || ctx.xr_queue.lock()) {
+        let pair = match display.start(content, || ctx.graphics_queue().lock()) {
             Ok(pair) => pair?,
             Err(error) => {
                 xr_depth::stop();
@@ -250,7 +250,7 @@ impl Frame {
 
     fn end(&mut self, submitted: bool) {
         if let Some(pair) = self.pair.take() {
-            let _queue = (!self.display.paced()).then(|| self.ctx.xr_queue.lock());
+            let _queue = (!self.display.paced()).then(|| self.ctx.graphics_queue().lock());
             if let Err(error) = self.display.finish(pair, submitted, self.point) {
                 xr_depth::stop();
                 self.display.disable(error);
