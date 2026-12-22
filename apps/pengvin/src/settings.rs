@@ -1238,6 +1238,10 @@ pengvin_core::section! {
         #[help = "In first person on foot without a weapon, a fast swing of either hand ahead presses melee. Needs aim = hand or head."]
         pub punch: bool = false,
 
+        #[title = "Reload by hand"]
+        #[help = "With a gun out, close the other hand's grip at the belt and bring it to the gun: reloads. Needs aim = hand."]
+        pub reload_hand: bool = false,
+
         #[title = "Raise the gun to aim"]
         #[help = "The gun held before an eye presses the title's aim, for its sights or its scope; a scope is shown on the flat panel."]
         pub sight: bool = false,
@@ -2233,6 +2237,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             steer_deg: s.vr.steer_deg,
             kneel: s.vr.kneel,
             punch: s.vr.punch,
+            reload_hand: s.vr.reload_hand,
             sight: s.vr.sight,
             gaze_log: s.vr.gaze_log,
             trigger_break: s.vr.trigger_break,

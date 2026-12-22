@@ -33,7 +33,7 @@ use vixr_core::comfort::turn::vignette_amount;
 pub use vixr_core::interact::bindings::{self, Bindings};
 use vixr_core::interact::ads::{self, AdsState, SightType};
 use vixr_core::interact::bindings::{Binder, CONTROLS, LEFT_GRIP, LEFT_TRIGGER, Latch, Mode};
-use vixr_core::interact::gesture::{Crouch, Swing};
+use vixr_core::interact::gesture::{Crouch, Magazine, Swing};
 use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_S};
 use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
 use vixr_core::motion::holster::{BodyFrame, DEFAULT_ZONES, Event, Holsters};
@@ -113,6 +113,8 @@ struct Pad {
     view_steps: u32,
     view_asked: Option<Instant>,
     playing_since: Option<Instant>,
+    /// First person was shown when play was last settled: a save loaded since then comes up in its own view.
+    was_first: bool,
     idle: Option<IdleKeepalive>,
     nudge: f32,
     nudge_until: f32,
@@ -122,6 +124,7 @@ struct Pad {
     wheel_sent: (f32, f32),
     crouch: Crouch,
     swings: [Swing; 2],
+    magazine: Magazine,
     /// The gun is at an eye.
     sights: AdsState,
     sights_at: f32,
@@ -256,7 +259,7 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
         };
         let aims = ready || s.pad.sights.active || !seated && s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
         let by_hand = hands[gun].filter(|_| aims).and_then(|hand| {
-            let support = hands[other].filter(|_| play.two_handed && s.grips[other]);
+            let support = hands[other].filter(|_| play.two_handed && s.grips[other] && !s.pad.magazine.in_hand());
             let ray = Ray {
                 from: fit.into_title(hand.aim.position),
                 orientation: hand.aim.orientation,
@@ -377,7 +380,7 @@ pub fn pad() -> Option<ControllerState> {
     };
     let wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed);
     let menu = in_menu();
-    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch || play.sight || play.steer_deg > 0.0 { input::hands() } else { [None; 2] };
+    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch || play.sight || play.reload_hand || play.steer_deg > 0.0 { input::hands() } else { [None; 2] };
     let now = clock();
     let mode = match (menu, wheel) {
         (true, _) => Mode::Menu,
@@ -614,7 +617,7 @@ impl State {
     /// The title's buttons for kneeling and for a swing of an empty hand.
     fn gestures(&mut self, play: &VrPlay, hands: &[Option<Hand>; 2], free: bool, recentred: bool, now: f32) -> u32 {
         const PRESS: f32 = 0.10;
-        if !play.kneel && !play.punch {
+        if !play.kneel && !play.punch && !play.reload_hand {
             return 0;
         }
         let head = head::sample(true).map(|sample| sample.recentred.position);
@@ -642,6 +645,22 @@ impl State {
                 tracing::info!(side, speed, "vr.play: a swing hits");
                 self.pad.gesture_until[1] = now + PRESS;
             }
+        }
+        let (gun, other) = sides(play);
+        let gun_out = play.reload_hand && free && self.holds.unwrap_or(self.armed);
+        let pair = hands[gun].zip(hands[other]).filter(|_| gun_out).map(|(gun, other)| {
+            let turn = |v| qrot(gun.aim.orientation, v);
+            (std::array::from_fn(|i| other.grip.position[i] - gun.grip.position[i]), turn([0.0, 0.0, -1.0]), turn([0.0, -1.0, 0.0]))
+        });
+        let had = self.pad.magazine.in_hand();
+        if self.pad.magazine.step(pair, self.grips[other], now) {
+            tracing::info!("vr.play: a magazine goes in");
+            input::pulse(other, 0.7, 160.0, Duration::from_millis(40));
+            input::pulse(gun, 0.5, 120.0, Duration::from_millis(40));
+            // X reloads while a gun is out (jokinclown1's vrprobe.c, larp-vr's window combat), and hits without one.
+            self.pad.gesture_until[1] = now + PRESS;
+        } else if !had && self.pad.magazine.in_hand() {
+            input::pulse(other, 0.4, 200.0, Duration::from_millis(25));
         }
         let [crouch, melee] = self.pad.gesture_until.map(|until| now < until);
         (if crouch { button::B } else { 0 }) | (if melee { button::X } else { 0 })
@@ -720,7 +739,18 @@ impl State {
     }
 }
 
-/// Presses View's camera step until the title shows first person: once a session, when play has gone on a while.
+/// Whether first person is to be asked for again: play came back from a gap (a save loaded, a scene) in another view than
+/// it was left in. A view changed in the middle of play is the player's own choice.
+fn lost_first(was_first: &mut bool, shown: Option<bool>, playing: Duration) -> bool {
+    const SETTLED: Duration = Duration::from_secs(6);
+    if shown == Some(true) || shown == Some(false) && playing >= SETTLED {
+        *was_first = shown == Some(true);
+    }
+    *was_first && shown == Some(false)
+}
+
+/// Presses View's camera step until the title shows first person, when play has gone on a while: at the start, and after
+/// a gap in play that lost it.
 fn start_in_first_person(play: &VrPlay, menu: bool) {
     const STEPS: u32 = 8;
     if !play.first_person_start {
@@ -731,16 +761,25 @@ fn start_in_first_person(play: &VrPlay, menu: bool) {
         if !live {
             s.pad.playing_since = None;
         }
-        if s.pad.view_steps >= STEPS || !live {
-            return;
-        }
-        if first_person::shown() == Some(true) {
-            tracing::info!(steps = s.pad.view_steps, "vr.play: in first person");
-            s.pad.view_steps = STEPS;
+        if !live {
             return;
         }
         let now = Instant::now();
         let playing = now.duration_since(*s.pad.playing_since.get_or_insert(now));
+        let shown = first_person::shown();
+        if s.pad.view_steps >= STEPS {
+            if !lost_first(&mut s.pad.was_first, shown, playing) {
+                return;
+            }
+            tracing::info!("vr.play: play came back in another view: first person again");
+            s.pad.was_first = false;
+            s.pad.view_steps = 0;
+        }
+        if shown == Some(true) {
+            tracing::info!(steps = s.pad.view_steps, "vr.play: in first person");
+            s.pad.view_steps = STEPS;
+            return;
+        }
         let waited = s.pad.view_asked.is_none_or(|at| at.elapsed() >= Duration::from_millis(900));
         if playing >= Duration::from_secs(2) && waited {
             keyboard_events::ask_view_step();
@@ -777,6 +816,19 @@ fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loaded_save_goes_back_to_first_person_and_a_chosen_view_stays() {
+        let (early, late) = (Duration::from_secs(1), Duration::from_secs(20));
+        let mut was = false;
+        assert!(!lost_first(&mut was, Some(true), late));
+        // A save loads: another view, soon after play came back.
+        assert!(!lost_first(&mut was, None, early));
+        assert!(lost_first(&mut was, Some(false), early));
+        // Changed in the middle of play, and still so after the next gap.
+        assert!(!lost_first(&mut was, Some(false), late));
+        assert!(!lost_first(&mut was, Some(false), early));
+    }
 
     #[test]
     fn without_controllers_nothing_changes() {
