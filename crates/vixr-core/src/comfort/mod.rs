@@ -5,6 +5,8 @@
 //! timing.
 
 pub mod body_yaw;
+/// A panel that glides after the head.
+pub mod follow;
 /// Height / crouch offset, smoothed.
 pub mod height;
 /// HUD head-lock while aiming, with a release tail.
