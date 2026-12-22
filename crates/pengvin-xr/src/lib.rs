@@ -63,4 +63,5 @@ pub const WANTED_EXTENSIONS: &[&str] = &[
     "XR_FB_swapchain_update_state",
     "XR_META_recommended_layer_resolution",
     input::FRAME_EXTENSION,
+    "XR_EXT_interaction_profile_battery_state_display",
 ];

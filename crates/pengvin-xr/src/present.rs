@@ -566,6 +566,7 @@ impl Display {
         let mut layers = self.interface.layers(&self.local, overlay::aimed());
         if let Some(over) = &self.over {
             layers.extend(over.layers(&self.local, &self.space));
+            layers.extend(batteries(over, &self.interface, &self.local));
         }
         frame::end_projection(
             &mut self.stream,
@@ -598,7 +599,17 @@ impl Display {
                 let quad = self.quad.as_ref().unwrap();
                 let mut pose = xr::Posef::IDENTITY;
                 pose.position.z = -QUAD_AWAY;
-                let (space, pose) = if panel { (&self.local, self.interface.pose()) } else { (&self.space, pose) };
+                let mut layers = self.interface.layers(&self.local, None);
+                layers.extend(
+                    self.over
+                        .iter()
+                        .flat_map(|over| batteries(over, &self.interface, &self.local)),
+                );
+                let (space, pose) = if panel {
+                    (&self.local, self.interface.pose())
+                } else {
+                    (&self.space, pose)
+                };
                 frame::end_quad(
                     &mut self.stream,
                     &pair.state,
@@ -607,8 +618,11 @@ impl Display {
                     &quad.chain,
                     quad.extent,
                     pose,
-                    xr::Extent2Df { width: wide, height },
-                    &self.interface.layers(&self.local, None),
+                    xr::Extent2Df {
+                        width: wide,
+                        height,
+                    },
+                    &layers,
                 )?;
                 self.counts.quads += 1;
             }
@@ -639,6 +653,22 @@ impl Display {
         }
         self.since = Instant::now();
     }
+}
+
+/// The controllers' batteries that are asked for, on the interface's panel.
+fn batteries<'a>(
+    over: &'a overlay::Overlay,
+    panel: &interface::Interface,
+    local: &'a xr::Space,
+) -> Vec<xr::CompositionLayerQuad<'a, G>> {
+    let Some(size) = panel.size() else {
+        return Vec::new();
+    };
+    let xr::Posef {
+        orientation: q,
+        position: p,
+    } = panel.pose();
+    over.on_panel(local, ([q.x, q.y, q.z, q.w], [p.x, p.y, p.z]), size)
 }
 
 impl Drop for Display {

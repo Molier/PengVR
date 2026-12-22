@@ -117,6 +117,10 @@ pub fn create_instance(
             "XR_META_recommended_layer_resolution" => {
                 enabled.meta_recommended_layer_resolution = known.meta_recommended_layer_resolution
             }
+            "XR_EXT_interaction_profile_battery_state_display" => {
+                enabled.ext_interaction_profile_battery_state_display =
+                    known.ext_interaction_profile_battery_state_display
+            }
             // The `openxr` crate has no field for it: it goes in by the name the runtime listed.
             crate::input::FRAME_EXTENSION => enabled.other.extend(known.other.iter().find(|name| {
                 name.strip_suffix(&[0]).unwrap_or(name) == crate::input::FRAME_EXTENSION.as_bytes()

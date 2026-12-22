@@ -17,7 +17,14 @@ use crate::{G, XrError, head, swapchain};
 const CELL: u32 = 256;
 /// The dot, then three dark edges, the widest hole first.
 const HOLES: [f32; 3] = [0.62, 0.48, 0.34];
-const CELLS: u32 = 1 + HOLES.len() as u32;
+/// Then an empty battery, and what fills it.
+const BATTERY: usize = 1 + HOLES.len();
+const CHARGE: usize = BATTERY + 1;
+const CELLS: u32 = CHARGE as u32 + 1;
+/// A battery on the panel: metres wide, how high by its width, and the share of its width and height the charge fills.
+const BATTERY_WIDE: f32 = 0.10;
+const BATTERY_HIGH: f32 = 0.45;
+const CHARGE_IN: [f32; 2] = [0.76, 0.56];
 /// The dot's cell is this wide seen from the eye, radians.
 const DOT_WIDE: f32 = 0.022;
 /// The edge's layer: metres ahead, and wide enough for every headset's view.
@@ -39,9 +46,14 @@ struct Dot {
 struct Marks {
     dot: Option<Dot>,
     edge: f32,
+    batteries: [Option<f32>; 2],
 }
 
-static MARKS: Mutex<Marks> = Mutex::new(Marks { dot: None, edge: 0.0 });
+static MARKS: Mutex<Marks> = Mutex::new(Marks {
+    dot: None,
+    edge: 0.0,
+    batteries: [None; 2],
+});
 
 fn marks() -> std::sync::MutexGuard<'static, Marks> {
     MARKS.lock().unwrap_or_else(|e| e.into_inner())
@@ -69,6 +81,11 @@ pub fn dark_edge(amount: f32) {
     marks().edge = amount;
 }
 
+/// The controllers' batteries (left, right), `0..=1`, below the panel on their sides; `None` shows none.
+pub fn batteries(levels: [Option<f32>; 2]) {
+    marks().batteries = levels;
+}
+
 /// A cell's texel: linear light times cover, and cover.
 fn texel(cell: usize, x: f32, y: f32) -> (f32, f32) {
     let r = x.hypot(y);
@@ -77,6 +94,20 @@ fn texel(cell: usize, x: f32, y: f32) -> (f32, f32) {
         // A light point in a dark ring: seen on snow and at night.
         let (light, all) = (inside(0.42, 0.10), inside(0.72, 0.14) * 0.75);
         return (light, light.max(all));
+    }
+    if cell == BATTERY {
+        // A light frame on a dark ground, and a knob on its right.
+        let body = x.abs() < 0.92 && y.abs() < 0.92 && x < 0.86;
+        let frame = body && (x > 0.80 || x < -0.86 || y.abs() > 0.74);
+        let knob = x >= 0.86 && y.abs() < 0.36;
+        return if frame || knob {
+            (0.8, 1.0)
+        } else {
+            (0.0, if body { 0.6 } else { 0.0 })
+        };
+    }
+    if cell == CHARGE {
+        return (0.8, 1.0);
     }
     (0.0, 1.0 - inside(HOLES[cell - 1], 0.16))
 }
@@ -131,7 +162,7 @@ impl Overlay {
         cell: usize,
         space: &'a xr::Space,
         (orientation, position): ([f32; 4], [f32; 3]),
-        wide: f32,
+        [width, height]: [f32; 2],
     ) -> xr::CompositionLayerQuad<'a, G> {
         let side = CELL as i32;
         let [x, y, z, w] = orientation;
@@ -146,9 +177,13 @@ impl Overlay {
             .sub_image(image)
             .pose(xr::Posef {
                 orientation: xr::Quaternionf { x, y, z, w },
-                position: xr::Vector3f { x: position[0], y: position[1], z: position[2] },
+                position: xr::Vector3f {
+                    x: position[0],
+                    y: position[1],
+                    z: position[2],
+                },
             })
-            .size(xr::Extent2Df { width: wide, height: wide })
+            .size(xr::Extent2Df { width, height })
     }
 
     /// The layers to go over the title's picture now.
@@ -160,13 +195,61 @@ impl Overlay {
         let mut layers = Vec::new();
         if edge > 0.05 {
             let cell = 1 + ((edge.min(1.0) * HOLES.len() as f32) as usize).min(HOLES.len() - 1);
-            layers.push(self.quad(cell, view, ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, -EDGE_AWAY]), EDGE_WIDE));
+            layers.push(self.quad(
+                cell,
+                view,
+                ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, -EDGE_AWAY]),
+                [EDGE_WIDE; 2],
+            ));
         }
         if let (Some(dot), Some(center)) = (dot, head::center()) {
-            layers.push(self.quad(0, local, dot_pose(&dot, &center), dot.away * DOT_WIDE));
+            layers.push(self.quad(0, local, dot_pose(&dot, &center), [dot.away * DOT_WIDE; 2]));
         }
         layers
     }
+
+    /// The batteries that are asked for, at the lower corners of the interface's panel at `panel`, `wide` by `high` metres.
+    pub fn on_panel<'a>(
+        &'a self,
+        local: &'a xr::Space,
+        panel: ([f32; 4], [f32; 3]),
+        size: [f32; 2],
+    ) -> Vec<xr::CompositionLayerQuad<'a, G>> {
+        let levels = marks().batteries;
+        let mut layers = Vec::new();
+        for (side, level) in levels.into_iter().enumerate() {
+            let Some(level) = level else { continue };
+            for (cell, at, size) in battery(side, level, size) {
+                let offset = qrot(panel.0, at);
+                layers.push(self.quad(
+                    cell,
+                    local,
+                    (panel.0, std::array::from_fn(|i| panel.1[i] + offset[i])),
+                    size,
+                ));
+            }
+        }
+        layers
+    }
+}
+
+/// A battery's two pictures: cell, place from the panel's middle, size.
+fn battery(side: usize, level: f32, [wide, high]: [f32; 2]) -> [(usize, [f32; 3], [f32; 2]); 2] {
+    let tall = BATTERY_WIDE * BATTERY_HIGH;
+    let x = (wide * 0.5 - BATTERY_WIDE) * if side == 0 { -1.0 } else { 1.0 };
+    let y = -(high * 0.5 + tall);
+    // Filled from the left; the frame is a little left of its cell's middle, for the knob.
+    let full = BATTERY_WIDE * CHARGE_IN[0];
+    let charge = full * level.clamp(0.04, 1.0);
+    let left = x - BATTERY_WIDE * 0.015 - full * 0.5;
+    [
+        (BATTERY, [x, y, 0.0], [BATTERY_WIDE, tall]),
+        (
+            CHARGE,
+            [left + charge * 0.5, y, 0.002],
+            [charge, tall * CHARGE_IN[1]],
+        ),
+    ]
 }
 
 /// The dot's place in LOCAL, turned to the eye.
@@ -276,10 +359,25 @@ mod tests {
         assert_eq!(texel(0, 0.0, 0.0), (1.0, 1.0));
         assert!(texel(0, 0.55, 0.0).0 == 0.0 && texel(0, 0.55, 0.0).1 > 0.5);
         assert_eq!(texel(0, 0.95, 0.0), (0.0, 0.0));
-        for cell in 1..CELLS as usize {
-            assert_eq!((texel(cell, 0.0, 0.1).1, texel(cell, 0.9, 0.9)), (0.0, (0.0, 1.0)));
+        for cell in 1..BATTERY {
+            assert_eq!(
+                (texel(cell, 0.0, 0.1).1, texel(cell, 0.9, 0.9)),
+                (0.0, (0.0, 1.0))
+            );
         }
         assert_eq!(picture().len(), (CELL * CELLS * CELL * 4) as usize);
+    }
+
+    #[test]
+    fn a_battery_is_below_its_side_of_the_panel_and_filled_from_the_left() {
+        let [(_, frame, size), (_, half, charge)] = battery(0, 0.5, [2.4, 1.6]);
+        assert!(frame[0] < -1.0 && frame[1] + size[1] * 0.5 < -0.8 && charge[0] < size[0] * 0.5);
+        let (_, full, all) = battery(0, 1.0, [2.4, 1.6])[1];
+        assert!((half[0] - charge[0] * 0.5 - (full[0] - all[0] * 0.5)).abs() < 1e-6);
+        assert!(full[0] + all[0] * 0.5 < frame[0] + size[0] * 0.5);
+        assert!(
+            battery(1, 0.0, [2.4, 1.6])[1].2[0] > 0.0 && battery(1, 1.0, [2.4, 1.6])[0].1[0] > 1.0
+        );
     }
 
     #[test]

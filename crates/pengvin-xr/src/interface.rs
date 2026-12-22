@@ -134,6 +134,13 @@ impl Interface {
         self.pose
     }
 
+    /// The panel's size in metres, while the whole of it is shown.
+    pub fn size(&self) -> Option<[f32; 2]> {
+        self.shown
+            .filter(|(_, at)| *at == [0.0; 2])
+            .map(|(size, _)| size)
+    }
+
     /// The panel; while the title's aim is elsewhere (`aim`: its place, turned to the eye, and metres away), with the
     /// middle cut out and hung there, as large as it looked on the panel: the title draws its crosshair in it.
     pub fn layers<'a>(

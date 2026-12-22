@@ -7,8 +7,11 @@
 //! present worker   start(): actions, bindings, the session's one xrAttachSessionActionSets
 //! input poll       sync(): xrSyncActions and every state, about 125 times a second -> Raw
 //! title's thread   hands(): grip and aim poses at the time the frame should be shown, from the recentred origin
-//! input poll       vibrate(): the title's motor levels, or a pulse of our own
+//! input poll       vibrate(): a hand's motor, strength and pitch, or a pulse of our own
 //! ```
+//!
+//! Every click and every touch is an action of its own, named by what it is on: `a` and `a_touch`. A profile is offered
+//! whole first, and without the touches and end stops when the runtime knows no such components.
 //!
 //! A session attaches action sets once, so a second set (eye gaze) has to join the call in [`start`].
 //! The runtime gives a hand's state only while the session has the focus; without it everything reads as let go.
@@ -22,6 +25,8 @@ use crate::head::{self, Pose};
 use crate::{G, XrError, session};
 
 pub const FRAME_EXTENSION: &str = "XR_VALVE_frame_controller_interaction";
+/// The pitches we ask of a motor. The controllers' real range is not published.
+const HZ: [f32; 2] = [30.0, 400.0];
 const HANDS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
 pub const LEFT: usize = 0;
 pub const RIGHT: usize = 1;
@@ -42,10 +47,18 @@ pub mod button {
     pub const RIGHT_SHOULDER: u32 = 0x800;
     pub const LEFT_STICK: u32 = 0x1000;
     pub const RIGHT_STICK: u32 = 0x2000;
+    // Not of a gamepad. As a click: the end of the pull. The same bits are the touches in `Raw::touches`.
+    pub const LEFT_TRIGGER: u32 = 0x4000;
+    pub const RIGHT_TRIGGER: u32 = 0x8000;
+    pub const LEFT_GRIP: u32 = 0x1_0000;
+    pub const RIGHT_GRIP: u32 = 0x2_0000;
+    /// Touch only: SteamVR keeps the press.
+    pub const LEFT_SYSTEM: u32 = 0x4_0000;
+    pub const RIGHT_SYSTEM: u32 = 0x8_0000;
 }
 
-/// The button actions: name, shown name, gamepad button.
-const BUTTONS: [(&str, &str, u32); 14] = [
+/// The actions of a press: name, shown name, bit in [`Raw::buttons`].
+const BUTTONS: [(&str, &str, u32); 18] = [
     ("a", "A", button::A),
     ("b", "B", button::B),
     ("x", "X", button::X),
@@ -59,7 +72,75 @@ const BUTTONS: [(&str, &str, u32); 14] = [
     ("left_shoulder", "Left shoulder", button::LEFT_SHOULDER),
     ("right_shoulder", "Right shoulder", button::RIGHT_SHOULDER),
     ("left_stick_click", "Left stick click", button::LEFT_STICK),
-    ("right_stick_click", "Right stick click", button::RIGHT_STICK),
+    (
+        "right_stick_click",
+        "Right stick click",
+        button::RIGHT_STICK,
+    ),
+    (
+        "left_trigger_click",
+        "Left trigger, full",
+        button::LEFT_TRIGGER,
+    ),
+    (
+        "right_trigger_click",
+        "Right trigger, full",
+        button::RIGHT_TRIGGER,
+    ),
+    ("left_grip_click", "Left grip, full", button::LEFT_GRIP),
+    ("right_grip_click", "Right grip, full", button::RIGHT_GRIP),
+];
+
+/// The actions of a finger resting on something: name, shown name, bit in [`Raw::touches`].
+const TOUCHES: [(&str, &str, u32); 20] = [
+    ("a_touch", "A touched", button::A),
+    ("b_touch", "B touched", button::B),
+    ("x_touch", "X touched", button::X),
+    ("y_touch", "Y touched", button::Y),
+    ("menu_touch", "Menu touched", button::MENU),
+    ("view_touch", "View touched", button::VIEW),
+    ("up_touch", "D-pad up touched", button::UP),
+    ("down_touch", "D-pad down touched", button::DOWN),
+    ("left_touch", "D-pad left touched", button::LEFT),
+    ("right_touch", "D-pad right touched", button::RIGHT),
+    (
+        "left_shoulder_touch",
+        "Left shoulder touched",
+        button::LEFT_SHOULDER,
+    ),
+    (
+        "right_shoulder_touch",
+        "Right shoulder touched",
+        button::RIGHT_SHOULDER,
+    ),
+    ("left_stick_touch", "Left stick touched", button::LEFT_STICK),
+    (
+        "right_stick_touch",
+        "Right stick touched",
+        button::RIGHT_STICK,
+    ),
+    (
+        "left_trigger_touch",
+        "Left trigger touched",
+        button::LEFT_TRIGGER,
+    ),
+    (
+        "right_trigger_touch",
+        "Right trigger touched",
+        button::RIGHT_TRIGGER,
+    ),
+    ("left_grip_touch", "Left grip touched", button::LEFT_GRIP),
+    ("right_grip_touch", "Right grip touched", button::RIGHT_GRIP),
+    (
+        "left_system_touch",
+        "Left system button touched",
+        button::LEFT_SYSTEM,
+    ),
+    (
+        "right_system_touch",
+        "Right system button touched",
+        button::RIGHT_SYSTEM,
+    ),
 ];
 
 /// Where a kind of controller has its controls. A runtime refuses a whole profile for one path it does not know.
@@ -69,6 +150,8 @@ struct Profile {
     frame: bool,
     /// Per action name, the component below `/user/hand/`.
     buttons: &'static [(&'static str, &'static str)],
+    /// The same for what the title can do without: left out when the runtime refuses the profile with them.
+    extras: &'static [(&'static str, &'static str)],
     trigger: &'static str,
     squeeze: Option<&'static str>,
     stick: Option<&'static str>,
@@ -90,6 +173,35 @@ const FRAME_BUTTONS: &[(&str, &str)] = &[
     ("right_stick_click", "right/input/thumbstick/click"),
 ];
 
+/// Everything else of the Frame's controllers that SteamVR binds. It also has a thumb rest in its driver's profile, but
+/// refuses `thumbrest/touch`, and it takes `system/click` without ever binding it.
+const FRAME_EXTRAS: &[(&str, &str)] = &[
+    ("left_trigger_click", "left/input/trigger/click"),
+    ("right_trigger_click", "right/input/trigger/click"),
+    ("left_grip_click", "left/input/squeeze/click"),
+    ("right_grip_click", "right/input/squeeze/click"),
+    ("a_touch", "right/input/a/touch"),
+    ("b_touch", "right/input/b/touch"),
+    ("x_touch", "right/input/x/touch"),
+    ("y_touch", "right/input/y/touch"),
+    ("menu_touch", "right/input/menu/touch"),
+    ("view_touch", "left/input/view/touch"),
+    ("up_touch", "left/input/dpad_up/touch"),
+    ("down_touch", "left/input/dpad_down/touch"),
+    ("left_touch", "left/input/dpad_left/touch"),
+    ("right_touch", "left/input/dpad_right/touch"),
+    ("left_shoulder_touch", "left/input/bumper/touch"),
+    ("right_shoulder_touch", "right/input/bumper/touch"),
+    ("left_stick_touch", "left/input/thumbstick/touch"),
+    ("right_stick_touch", "right/input/thumbstick/touch"),
+    ("left_trigger_touch", "left/input/trigger/touch"),
+    ("right_trigger_touch", "right/input/trigger/touch"),
+    ("left_grip_touch", "left/input/squeeze/touch"),
+    ("right_grip_touch", "right/input/squeeze/touch"),
+    ("left_system_touch", "left/input/system/touch"),
+    ("right_system_touch", "right/input/system/touch"),
+];
+
 /// The Frame's shoulder button: runtimes and Valve's own documents do not agree on its name.
 const FRAME_SHOULDERS: [&str; 2] = ["bumper", "shoulder"];
 
@@ -98,6 +210,7 @@ const PROFILES: [Profile; 4] = [
         path: "/interaction_profiles/valve/frame_controller_valve",
         frame: true,
         buttons: FRAME_BUTTONS,
+        extras: FRAME_EXTRAS,
         trigger: "trigger/value",
         squeeze: Some("squeeze/value"),
         stick: Some("thumbstick"),
@@ -116,6 +229,16 @@ const PROFILES: [Profile; 4] = [
             ("right_shoulder", "right/input/squeeze/value"),
             ("left_stick_click", "left/input/thumbstick/click"),
             ("right_stick_click", "right/input/thumbstick/click"),
+        ],
+        extras: &[
+            ("a_touch", "right/input/a/touch"),
+            ("b_touch", "right/input/b/touch"),
+            ("x_touch", "left/input/x/touch"),
+            ("y_touch", "left/input/y/touch"),
+            ("left_stick_touch", "left/input/thumbstick/touch"),
+            ("right_stick_touch", "right/input/thumbstick/touch"),
+            ("left_trigger_touch", "left/input/trigger/touch"),
+            ("right_trigger_touch", "right/input/trigger/touch"),
         ],
         trigger: "trigger/value",
         squeeze: Some("squeeze/value"),
@@ -137,6 +260,18 @@ const PROFILES: [Profile; 4] = [
             ("left_stick_click", "left/input/thumbstick/click"),
             ("right_stick_click", "right/input/thumbstick/click"),
         ],
+        extras: &[
+            ("left_trigger_click", "left/input/trigger/click"),
+            ("right_trigger_click", "right/input/trigger/click"),
+            ("a_touch", "right/input/a/touch"),
+            ("b_touch", "right/input/b/touch"),
+            ("x_touch", "left/input/a/touch"),
+            ("y_touch", "left/input/b/touch"),
+            ("left_stick_touch", "left/input/thumbstick/touch"),
+            ("right_stick_touch", "right/input/thumbstick/touch"),
+            ("left_trigger_touch", "left/input/trigger/touch"),
+            ("right_trigger_touch", "right/input/trigger/touch"),
+        ],
         trigger: "trigger/value",
         squeeze: Some("squeeze/value"),
         stick: Some("thumbstick"),
@@ -145,7 +280,11 @@ const PROFILES: [Profile; 4] = [
     Profile {
         path: "/interaction_profiles/khr/simple_controller",
         frame: false,
-        buttons: &[("menu", "left/input/menu/click"), ("a", "right/input/menu/click")],
+        buttons: &[
+            ("menu", "left/input/menu/click"),
+            ("a", "right/input/menu/click"),
+        ],
+        extras: &[],
         trigger: "select/click",
         squeeze: None,
         stick: None,
@@ -164,6 +303,18 @@ pub struct Raw {
     pub sticks: [[f32; 2]; 2],
     /// The controllers have a D-pad.
     pub dpad: bool,
+    /// What a finger rests on, of [`button`].
+    pub touches: u32,
+    /// The controllers feel fingers: without it `touches` says nothing.
+    pub feels: bool,
+}
+
+/// A controller's battery as the runtime tells it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Battery {
+    /// `0..=1`
+    pub level: f32,
+    pub charging: bool,
 }
 
 /// One hand from the recentred origin ([`head::Sample::recentred`]'s space).
@@ -178,14 +329,16 @@ struct Side {
     path: xr::Path,
     aim: xr::Space,
     grip: xr::Space,
-    /// Motor level given last, and when.
-    level: (f32, Instant),
+    /// Motor strength and pitch given last, and when.
+    level: (f32, f32, Instant),
     pulse_until: Option<Instant>,
+    battery: Option<Battery>,
 }
 
 struct Input {
     set: xr::ActionSet,
-    buttons: [(xr::Action<bool>, u32); BUTTONS.len()],
+    buttons: Vec<(xr::Action<bool>, u32)>,
+    touches: Vec<(xr::Action<bool>, u32)>,
     trigger: xr::Action<f32>,
     squeeze: xr::Action<f32>,
     stick: xr::Action<xr::Vector2f>,
@@ -194,6 +347,8 @@ struct Input {
     local: xr::Space,
     dpad: bool,
     tell_profile: bool,
+    /// The batteries were read then.
+    batteries: Option<Instant>,
     stats: Stats,
     // Last: everything above belongs to it.
     session: xr::Session<G>,
@@ -207,11 +362,22 @@ struct Stats {
     located: [u32; 2],
     lost: [u32; 2],
     last: Raw,
+    /// Vibrations sent, and the last one's strength and pitch, by hand.
+    buzzes: [(u32, f32, f32); 2],
 }
 
 impl Stats {
     fn new() -> Self {
-        Self { since: Instant::now(), syncs: 0, active: 0, failed: 0, located: [0; 2], lost: [0; 2], last: Raw::default() }
+        Self {
+            since: Instant::now(),
+            syncs: 0,
+            active: 0,
+            failed: 0,
+            located: [0; 2],
+            lost: [0; 2],
+            last: Raw::default(),
+            buzzes: [(0, 0.0, 0.0); 2],
+        }
     }
 }
 
@@ -267,18 +433,24 @@ pub fn hands() -> [Option<Hand>; 2] {
     [LEFT, RIGHT].map(|side| input.hand(side, xr::Time::from_nanos(target_ns), &center))
 }
 
-/// Sets a hand's motor, `0..=1`; to be called again while it should go on.
-pub fn vibrate(side: usize, level: f32) {
+/// Sets a hand's motor: strength `0..=1` and pitch in Hz, 0 for the controller's own. To be called again while it should
+/// go on.
+pub fn vibrate(side: usize, level: f32, hz: f32) {
     if let Some(input) = lock().as_mut() {
-        input.vibrate(side, level);
+        input.vibrate(side, level, hz);
     }
 }
 
 /// One short pulse of our own; the title's levels wait for its end.
-pub fn pulse(side: usize, level: f32, length: Duration) {
+pub fn pulse(side: usize, level: f32, hz: f32, length: Duration) {
     if let Some(input) = lock().as_mut() {
-        input.pulse(side, level, length);
+        input.pulse(side, level, hz, length);
     }
+}
+
+/// Both controllers' batteries (left, right), where the runtime tells them.
+pub fn batteries() -> [Option<Battery>; 2] {
+    lock().as_mut().map_or([None; 2], Input::batteries)
 }
 
 impl Input {
@@ -296,11 +468,19 @@ impl Input {
         ) -> Result<xr::Action<T>, XrError> {
             set.create_action::<T>(name, shown, hands).map_err(|r| XrError::from_call("xrCreateAction", r))
         }
-        let mut buttons = Vec::with_capacity(BUTTONS.len());
-        for (name, shown, bit) in BUTTONS {
-            buttons.push((action::<bool>(&set, name, shown, &[])?, bit));
-        }
-        let Ok(buttons) = <[_; BUTTONS.len()]>::try_from(buttons) else { unreachable!("one action for each") };
+        let digital = |all: &[(&str, &str, u32)]| {
+            all.iter()
+                .map(|&(name, shown, bit)| Ok((action::<bool>(&set, name, shown, &[])?, bit)))
+                .collect::<Result<Vec<_>, XrError>>()
+        };
+        let (buttons, touches) = (digital(&BUTTONS)?, digital(&TOUCHES)?);
+        let named = |name: &str| {
+            let at = |all: &[(&str, &str, u32)]| all.iter().position(|b| b.0 == name);
+            at(&BUTTONS)
+                .map(|i| &buttons[i].0)
+                .or_else(|| at(&TOUCHES).map(|i| &touches[i].0))
+                .expect("a named action")
+        };
         let trigger = action::<f32>(&set, "trigger", "Trigger", &hands)?;
         let squeeze = action::<f32>(&set, "squeeze", "Grip", &hands)?;
         let stick = action::<xr::Vector2f>(&set, "stick", "Stick", &hands)?;
@@ -312,17 +492,28 @@ impl Input {
         for profile in &PROFILES {
             let shoulders: &[&str] = if profile.frame { &FRAME_SHOULDERS } else { &[""] };
             let mut refused = None;
-            for shoulder in shoulders {
+            for (extras, shoulder) in [profile.extras, &[]]
+                .into_iter()
+                .flat_map(|e| shoulders.iter().map(move |s| (e, s)))
+            {
                 let mut bindings = Vec::new();
-                for (name, component) in profile.buttons {
-                    let at = BUTTONS.iter().position(|b| b.0 == *name).expect("a named button");
-                    bindings.push(xr::Binding::new(&buttons[at].0, path(&format!("/user/hand/{component}"))?));
+                for (name, component) in profile.buttons.iter().chain(extras) {
+                    bindings.push(xr::Binding::new(
+                        named(name),
+                        path(&format!("/user/hand/{component}"))?,
+                    ));
                 }
                 for hand in HANDS {
                     if profile.frame {
-                        let name = if hand == HANDS[LEFT] { "left_shoulder" } else { "right_shoulder" };
-                        let at = BUTTONS.iter().position(|b| b.0 == name).expect("a named button");
-                        bindings.push(xr::Binding::new(&buttons[at].0, path(&format!("{hand}/input/{shoulder}/click"))?));
+                        let name = if hand == HANDS[LEFT] {
+                            "left_shoulder"
+                        } else {
+                            "right_shoulder"
+                        };
+                        bindings.push(xr::Binding::new(
+                            named(name),
+                            path(&format!("{hand}/input/{shoulder}/click"))?,
+                        ));
                     }
                     bindings.push(xr::Binding::new(&trigger, path(&format!("{hand}/input/{}", profile.trigger))?));
                     if let Some(at) = profile.squeeze {
@@ -337,7 +528,7 @@ impl Input {
                 }
                 match instance.suggest_interaction_profile_bindings(path(profile.path)?, &bindings) {
                     Ok(()) => {
-                        taken.push(format!("{} {shoulder}", profile.path).trim_end().to_owned());
+                        taken.push(format!("{} {shoulder} +{}", profile.path, extras.len()));
                         refused = None;
                         break;
                     }
@@ -357,7 +548,14 @@ impl Input {
             let space = |a: &xr::Action<xr::Posef>| {
                 a.create_space(session, hands[i], xr::Posef::IDENTITY).map_err(call("xrCreateActionSpace"))
             };
-            Ok(Side { path: hands[i], aim: space(&aim)?, grip: space(&grip)?, level: (0.0, Instant::now()), pulse_until: None })
+            Ok(Side {
+                path: hands[i],
+                aim: space(&aim)?,
+                grip: space(&grip)?,
+                level: (0.0, 0.0, Instant::now()),
+                pulse_until: None,
+                battery: None,
+            })
         };
         tracing::info!(profiles = ?taken, "vr.input: controllers bound");
         Ok(Self {
@@ -365,12 +563,14 @@ impl Input {
             local: session::create_reference_space(session, xr::ReferenceSpaceType::LOCAL)?,
             set,
             buttons,
+            touches,
             trigger,
             squeeze,
             stick,
             haptic,
             dpad: false,
             tell_profile: true,
+            batteries: None,
             stats: Stats::new(),
             session: session.clone(),
         })
@@ -385,13 +585,21 @@ impl Input {
             return None;
         }
         let mut active = false;
-        let mut raw = Raw { dpad: self.dpad, ..Raw::default() };
-        for (action, bit) in &self.buttons {
-            if let Ok(state) = action.state(session, xr::Path::NULL)
-                && state.is_active
-            {
-                active = true;
-                raw.buttons |= if state.current_state { *bit } else { 0 };
+        let mut raw = Raw {
+            dpad: self.dpad,
+            ..Raw::default()
+        };
+        for (all, bits, seen) in [
+            (&self.buttons, &mut raw.buttons, &mut active),
+            (&self.touches, &mut raw.touches, &mut raw.feels),
+        ] {
+            for (action, bit) in all {
+                if let Ok(state) = action.state(session, xr::Path::NULL)
+                    && state.is_active
+                {
+                    *seen = true;
+                    *bits |= if state.current_state { *bit } else { 0 };
+                }
             }
         }
         let unit = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
@@ -455,35 +663,106 @@ impl Input {
         hand
     }
 
-    fn apply(&mut self, i: usize, level: f32, length: Duration) {
+    /// Read every ten seconds: they change by the minute.
+    fn batteries(&mut self) -> [Option<Battery>; 2] {
+        if self
+            .batteries
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+        {
+            self.batteries = Some(Instant::now());
+            for i in [LEFT, RIGHT] {
+                let battery = self.battery(i);
+                if battery != self.sides[i].battery {
+                    tracing::info!(hand = ["left", "right"][i], ?battery, "vr.input: battery");
+                    self.sides[i].battery = battery;
+                }
+            }
+        }
+        [self.sides[LEFT].battery, self.sides[RIGHT].battery]
+    }
+
+    fn battery(&self, i: usize) -> Option<Battery> {
+        use xr::sys::{
+            BatteryStateDisplayEXT, BatteryStateDisplayStateFlagsEXT as Flags,
+            InteractionProfileState,
+        };
+        self.session
+            .instance()
+            .exts()
+            .ext_interaction_profile_battery_state_display
+            .as_ref()?;
+        let mut battery = BatteryStateDisplayEXT {
+            ty: BatteryStateDisplayEXT::TYPE,
+            next: std::ptr::null_mut(),
+            state_flags: Flags::EMPTY,
+            battery_level: 0.0,
+        };
+        let mut state = InteractionProfileState {
+            ty: InteractionProfileState::TYPE,
+            next: (&raw mut battery).cast(),
+            interaction_profile: xr::Path::NULL,
+        };
+        // SAFETY: the extension is on; both structures live through the call, and nothing else points at them.
+        let told = unsafe {
+            (self.session.instance().fp().get_current_interaction_profile)(
+                self.session.as_raw(),
+                self.sides[i].path,
+                &mut state,
+            )
+        };
+        (told.into_raw() >= 0
+            && battery.state_flags.contains(Flags::VALID)
+            && battery.battery_level.is_finite())
+        .then(|| Battery {
+            level: battery.battery_level.clamp(0.0, 1.0),
+            charging: battery.state_flags.contains(Flags::CHARGING),
+        })
+    }
+
+    fn apply(&mut self, i: usize, level: f32, hz: f32, length: Duration) {
+        let hz = if hz > 0.0 {
+            hz.clamp(HZ[0], HZ[1])
+        } else {
+            0.0
+        };
         let side = &mut self.sides[i];
         let _ = if level > 0.01 {
             let event = xr::HapticVibration::new()
                 .amplitude(level.min(1.0))
                 .duration(xr::Duration::from_nanos(length.as_nanos() as i64))
-                .frequency(0.0);
+                .frequency(hz);
+            let (sent, strength, pitch) = &mut self.stats.buzzes[i];
+            (*sent, *strength, *pitch) = (*sent + 1, level, hz);
             self.haptic.apply_feedback(&self.session, side.path, &event)
         } else {
             self.haptic.stop_feedback(&self.session, side.path)
         };
-        side.level = (level, Instant::now());
+        side.level = (level, hz, Instant::now());
     }
 
-    fn vibrate(&mut self, i: usize, level: f32) {
+    fn vibrate(&mut self, i: usize, level: f32, hz: f32) {
         let side = &mut self.sides[i];
         if side.pulse_until.is_some_and(|until| Instant::now() < until) {
             return;
         }
         side.pulse_until = None;
-        let (was, at) = side.level;
-        // A pulse outlasts two of its renewals, and ends by itself when the title stops asking.
-        if (level - was).abs() > 0.01 || (level > 0.01 && at.elapsed() >= Duration::from_millis(60)) {
-            self.apply(i, level, Duration::from_millis(130));
+        let (was, pitch, at) = side.level;
+        // A pulse outlasts two of its renewals, and ends by itself when the title stops asking. What gets much stronger
+        // or stops is sent at once, the rest at most 60 times a second: each one goes over the air.
+        let waited = at.elapsed();
+        let jumped = level > was + 0.1 || (level <= 0.01 && was > 0.01);
+        let changed = (level - was).abs() > 0.02
+            || (level > 0.01 && (hz - pitch).abs() > 0.15 * pitch.max(HZ[0]));
+        if jumped
+            || changed && waited >= Duration::from_millis(16)
+            || level > 0.01 && waited >= Duration::from_millis(60)
+        {
+            self.apply(i, level, hz, Duration::from_millis(130));
         }
     }
 
-    fn pulse(&mut self, i: usize, level: f32, length: Duration) {
-        self.apply(i, level, length);
+    fn pulse(&mut self, i: usize, level: f32, hz: f32, length: Duration) {
+        self.apply(i, level, hz, length);
         self.sides[i].pulse_until = Some(Instant::now() + length);
     }
 
@@ -495,6 +774,7 @@ impl Input {
         let r = s.last;
         tracing::info!(syncs = s.syncs, active = s.active, failed = s.failed, located = ?s.located, lost = ?s.lost,
             buttons = format_args!("{:#x}", r.buttons), triggers = ?r.triggers, squeezes = ?r.squeezes, sticks = ?r.sticks,
+            touches = format_args!("{:#x}", r.touches), feels = r.feels, buzzes = ?s.buzzes,
             "vr.input: per second");
         self.stats = Stats { last: r, ..Stats::new() };
     }
@@ -507,17 +787,44 @@ mod tests {
     #[test]
     fn the_frames_controllers_have_every_gamepad_button() {
         let frame = PROFILES.iter().find(|p| p.frame).unwrap();
-        let bound = |name: &str| frame.buttons.iter().any(|b| b.0 == name) || name.ends_with("_shoulder");
-        assert!(BUTTONS.iter().all(|b| bound(b.0)));
-        assert_eq!(BUTTONS.iter().fold(0, |all, b| all | b.2), 0x3FFF);
+        let bound =
+            |name: &str| frame.buttons.iter().any(|b| b.0 == name) || name.ends_with("_shoulder");
+        assert!(BUTTONS[..14].iter().all(|b| bound(b.0)));
+        assert_eq!(BUTTONS[..14].iter().fold(0, |all, b| all | b.2), 0x3FFF);
+        // And everything over: each end stop and each touch, once.
+        let mut extras: Vec<_> = frame.extras.iter().map(|e| e.0).collect();
+        let mut all: Vec<_> = BUTTONS[14..].iter().chain(&TOUCHES).map(|b| b.0).collect();
+        extras.sort_unstable();
+        all.sort_unstable();
+        assert_eq!(extras, all);
+        assert_eq!(TOUCHES.iter().fold(0, |all, b| all | b.2), 0xF_FFFF);
+    }
+
+    #[test]
+    fn a_controls_bit_is_its_number_in_the_bindings() {
+        use vixr_core::interact::bindings::CONTROLS;
+        for (name, _, bit) in BUTTONS {
+            let name = name.replace("_click", "").replace("shoulder", "bumper");
+            assert_eq!(
+                CONTROLS.iter().position(|c| *c == name),
+                Some(bit.trailing_zeros() as usize),
+                "{name}"
+            );
+        }
     }
 
     #[test]
     fn every_binding_names_an_action_and_a_component() {
         for profile in &PROFILES {
-            for (name, component) in profile.buttons {
-                assert!(BUTTONS.iter().any(|b| b.0 == *name), "{name}");
-                assert!(component.starts_with("left/input/") || component.starts_with("right/input/"), "{component}");
+            for (name, component) in profile.buttons.iter().chain(profile.extras) {
+                assert!(
+                    BUTTONS.iter().chain(&TOUCHES).any(|b| b.0 == *name),
+                    "{name}"
+                );
+                assert!(
+                    component.starts_with("left/input/") || component.starts_with("right/input/"),
+                    "{component}"
+                );
             }
         }
     }
@@ -526,7 +833,8 @@ mod tests {
     fn without_a_session_there_are_no_controllers() {
         assert_eq!(sync(), None);
         assert_eq!(hands(), [None; 2]);
-        vibrate(LEFT, 1.0);
-        pulse(RIGHT, 1.0, Duration::from_millis(10));
+        assert_eq!(batteries(), [None; 2]);
+        vibrate(LEFT, 1.0, 0.0);
+        pulse(RIGHT, 1.0, 170.0, Duration::from_millis(10));
     }
 }
