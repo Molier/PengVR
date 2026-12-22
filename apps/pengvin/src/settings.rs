@@ -1262,7 +1262,7 @@ impl<'de> Deserialize<'de> for VrSends {
         }
         let known = CONTROLS[..PAD].join(", ");
         Err(serde::de::Error::custom(format!(
-            "nothing is sent as `{name}`: one of {known}, recentre or none"
+            "nothing is sent as `{name}`: one of {known}, several with + between them, recentre or none"
         )))
     }
 }
@@ -3025,7 +3025,7 @@ mod tests {
                 all.of(Mode::Foot, LEFT_GRIP),
                 all.of(Mode::Vehicle, LEFT_GRIP)
             ),
-            (Sends::Pad(11), Sends::Pad(2))
+            (Sends::Pad(1 << 11), Sends::Pad(1 << 2))
         );
         let file: SettingsLayer =
             toml::from_str("[vr.bindings]\nleft_grip = \"none\"\n\"wheel.a\" = \"recentre\"\n")
@@ -3034,7 +3034,7 @@ mod tests {
         for text in [
             "vr.bindings.boat.a=a",
             "vr.bindings.nose=a",
-            "vr.bindings.a=left_grip",
+            "vr.bindings.a=left_grip", "vr.bindings.a=x+nose",
         ] {
             assert!(Flag::set(text).is_err(), "{text}");
         }

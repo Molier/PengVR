@@ -296,6 +296,7 @@ pub fn pad() -> Option<ControllerState> {
     let mode = match (menu, wheel) {
         (true, _) => Mode::Menu,
         (_, true) => Mode::Wheel,
+        _ if keyboard_events::phone_up() => Mode::Phone,
         _ if turn::in_vehicle() => Mode::Vehicle,
         _ => Mode::Foot,
     };
@@ -524,7 +525,7 @@ impl State {
                 track[other].0 *= 0.3;
             }
             for (side, motor) in motors.iter_mut().enumerate() {
-                *motor = feel::stronger(feel::stronger(*motor, track[side]), pulled[side].buzz);
+                *motor = feel::felt(feel::stronger(feel::stronger(*motor, track[side]), pulled[side].buzz));
             }
         }
         motors

@@ -47,26 +47,28 @@ impl Latch {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
-    /// On foot, the phone too: the title does not say that it is out.
     #[default]
     Foot,
     Wheel,
     Vehicle,
+    /// The phone is out, on foot or in a vehicle.
+    Phone,
     Menu,
 }
 
-pub const MODES: [(&str, Mode); 4] = [
+pub const MODES: [(&str, Mode); 5] = [
     ("foot", Mode::Foot),
     ("wheel", Mode::Wheel),
     ("vehicle", Mode::Vehicle),
+    ("phone", Mode::Phone),
     ("menu", Mode::Menu),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sends {
     Nothing,
-    /// A control of the title's pad, by its number.
-    Pad(u8),
+    /// Controls of the title's pad, all at once: a bit each, by their numbers.
+    Pad(u32),
     Recentre,
 }
 
@@ -79,14 +81,17 @@ pub fn control(name: &str) -> Option<(Option<Mode>, usize)> {
     Some((mode, CONTROLS.iter().position(|c| *c == name)?))
 }
 
+/// `a`, or `left_stick+right_stick` for what the title wants pressed together.
 pub fn sends(name: &str) -> Option<Sends> {
     match name {
         "none" => Some(Sends::Nothing),
         "recentre" => Some(Sends::Recentre),
-        name => CONTROLS[..PAD]
-            .iter()
-            .position(|c| *c == name)
-            .map(|n| Sends::Pad(n as u8)),
+        names => names
+            .split('+')
+            .try_fold(0, |all, name| {
+                Some(all | 1 << CONTROLS[..PAD].iter().position(|c| *c == name.trim())?)
+            })
+            .map(Sends::Pad),
     }
 }
 
@@ -98,7 +103,7 @@ impl Default for Bindings {
         Self(
             [std::array::from_fn(|n| {
                 if n < PAD {
-                    Sends::Pad(n as u8)
+                    Sends::Pad(1 << n)
                 } else {
                     Sends::Nothing
                 }
@@ -173,13 +178,18 @@ impl Binder {
             *held = (level > if was.is_some() { 0.02 } else { 0.05 }).then(|| was.unwrap_or(mode));
             let Some(mode) = *held else { continue };
             match bindings.of(mode, control) {
-                Sends::Pad(n) if usize::from(n) >= LEFT_TRIGGER => {
-                    let to = &mut out.triggers[usize::from(n) - LEFT_TRIGGER];
-                    *to = to.max(level);
+                Sends::Pad(all) => {
+                    for (side, to) in out.triggers.iter_mut().enumerate() {
+                        if all >> (LEFT_TRIGGER + side) & 1 != 0 {
+                            *to = to.max(level);
+                        }
+                    }
+                    if down {
+                        out.buttons |= all & ((1 << LEFT_TRIGGER) - 1);
+                    }
                 }
-                Sends::Pad(n) if down => out.buttons |= 1 << n,
                 Sends::Recentre => out.recentre |= down && !before,
-                Sends::Pad(_) | Sends::Nothing => {}
+                Sends::Nothing => {}
             }
         }
         out
@@ -204,7 +214,7 @@ mod tests {
         for (_, mode) in MODES {
             for pad in 0..PAD {
                 let from: Vec<_> = (0..CONTROLS.len())
-                    .filter(|&c| all.of(mode, c) == Sends::Pad(pad as u8))
+                    .filter(|&c| all.of(mode, c) == Sends::Pad(1 << pad))
                     .collect();
                 assert_eq!(from, [pad], "{mode:?} {}", CONTROLS[pad]);
             }
@@ -238,11 +248,22 @@ mod tests {
             ("y", "nose"),
         ];
         let all = Bindings::changed(changes.iter().copied());
-        assert_eq!(all.of(Mode::Vehicle, LEFT_GRIP), Sends::Pad(2));
-        assert_eq!(all.of(Mode::Foot, LEFT_GRIP), Sends::Pad(11));
+        assert_eq!(all.of(Mode::Vehicle, LEFT_GRIP), Sends::Pad(1 << 2));
+        assert_eq!(all.of(Mode::Foot, LEFT_GRIP), Sends::Pad(1 << 11));
         assert_eq!(all.of(Mode::Menu, 4), Sends::Nothing);
-        assert_eq!(all.of(Mode::Foot, 5), Sends::Pad(5));
+        assert_eq!(all.of(Mode::Foot, 5), Sends::Pad(1 << 5));
         assert_eq!((control("boat.a"), sends("left_grip")), (None, None));
+    }
+
+    #[test]
+    fn one_control_sends_what_the_title_wants_together() {
+        let changes = [("left_grip", "left_stick+right_stick"), ("phone.a", "b + right_trigger")];
+        let all = Bindings::changed(changes.into_iter());
+        let mut binder = Binder::default();
+        assert_eq!(binder.step(&all, Mode::Foot, &pressed(&[("left_grip", 0.7)])).buttons, 0x3000);
+        let phone = Binder::default().step(&all, Mode::Phone, &pressed(&[("a", 1.0)]));
+        assert_eq!((phone.buttons, phone.triggers), (1 << 3, [0.0, 1.0]));
+        assert_eq!([sends("a+"), sends("a+nose"), sends("a+none")], [None; 3]);
     }
 
     #[test]

@@ -65,7 +65,11 @@ impl Track {
 }
 
 fn played((level, hz): Buzz) -> Buzz {
-    if level < FAINT { (0.0, 0.0) } else { (level, if hz > TONE_HZ { 0.0 } else { hz }) }
+    (level, if hz > TONE_HZ { 0.0 } else { hz })
+}
+
+pub fn felt(buzz: Buzz) -> Buzz {
+    if buzz.0 < FAINT { (0.0, buzz.1) } else { buzz }
 }
 
 /// One trigger under the title's effect for it.
@@ -212,7 +216,7 @@ mod tests {
     fn a_crack_goes_out_at_the_controllers_own_pitch() {
         assert_eq!(played((0.7, 150.0)), (0.7, 150.0));
         assert_eq!(played((0.7, 900.0)), (0.7, 0.0));
-        assert_eq!(played((0.02, 150.0)), (0.0, 0.0));
+        assert_eq!((felt((0.02, 150.0)), felt((0.2, 150.0))), ((0.0, 150.0), (0.2, 150.0)));
     }
 
     #[test]
