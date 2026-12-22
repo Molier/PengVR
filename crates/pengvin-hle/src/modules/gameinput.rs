@@ -2884,18 +2884,30 @@ mod x11_host {
             let focused = window::focused();
             let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
             let host = self.pads.connected(pad_active);
+            // The headset's controllers play whatever window has the focus.
+            let vr = vixr_play::pad();
+            let pad_active = pad_active || vr.is_some();
             // A sustained effect may have no further requests after the switch.
             self.rumble.poll(rumble_enabled(), |id| {
+                if id == vixr_play::PAD_ID {
+                    vixr_play::rumble(0, 0);
+                }
                 self.pads.rumble(id, 0, 0);
             });
-            self.held_exit(&host.iter().map(|&(id, state)| (id, title_pad(state))).collect::<Vec<_>>());
-            let connected: Vec<_> = host.into_iter()
+            self.held_exit(&host.iter().chain(&vr.map(|state| (vixr_play::PAD_ID, state)))
+                .map(|&(id, state)| (id, title_pad(state))).collect::<Vec<_>>());
+            let mut connected: Vec<_> = host.into_iter()
                 .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state)))).collect();
+            if let Some(vr) = vr {
+                // One player: a pad beside the headset works too.
+                let all = connected.iter().fold(title_pad(vr), |all, (_, pad)| merged(all, *pad));
+                connected = vec![(vixr_play::PAD_ID, all)];
+            }
             let touring = pengvin_loader::tour_pad();
             let driver = pengvin_loader::route::driver_pad();
             let downtown_nudge = pengvin_loader::route::downtown::camera_nudge();
             let wake_player = pengvin_loader::route::downtown::movement_nudge();
-            self.results_pad = if focused {
+            self.results_pad = if focused || vr.is_some() {
                 connected
                     .iter()
                     .fold(PadState::default(), |all, (_, pad)| merged(all, *pad))
@@ -3087,7 +3099,11 @@ mod x11_host {
             if let Some(id) = self.pad_slots.get(slot).copied().flatten()
                 && self.rumble.request(slot, id, (low, high), rumble_enabled())
             {
-                self.pads.rumble(id, low, high);
+                if id == vixr_play::PAD_ID {
+                    vixr_play::rumble(low, high);
+                } else {
+                    self.pads.rumble(id, low, high);
+                }
             }
         }
     }

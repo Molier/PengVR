@@ -1,0 +1,433 @@
+// The title's look as the lever for the hand's aim is from egaliTechnology/larp-vr (crates/larp-hle/src/mouselook.rs)
+// and jokinclown1's vrprobe.c; the hook itself is PengVIn's own mouse turn (rico::turn). See THIRD-PARTY.md.
+//! Playing with the headset's controllers: `[vr] controllers`, `aim` and what goes with them.
+//!
+//! ```text
+//! input poll, 125 Hz   pad(): xrSyncActions -> vr_pad::Shaper -> the title's pad; the right stick becomes a turn
+//! title's thread       lead(): once a look update: the hand's direction -> the turn that brings the look there
+//! title's thread       body(): each camera frame: is the title's camera the look's? then draw from the body's heading
+//! ```
+//!
+//! The title's look is led only in first person on foot. Everywhere else the right stick and the title's own camera
+//! work as with any pad, and the head looks round on top of it.
+
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use pengvin_linux::input::ControllerState;
+use pengvin_loader::settings::{VrPlay, settings};
+use pengvin_loader::stereo::{Aim, HeadPose, LateSplit};
+use pengvin_loader::{first_person, keyboard_events, turn};
+use pengvin_xr::input::{self, Hand, LEFT, RIGHT, Raw};
+use pengvin_xr::{head, overlay};
+use vixr_core::comfort::turn::vignette_amount;
+use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_S};
+use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
+use vixr_core::motion::holster::{BodyFrame, DEFAULT_ZONES, Event, Holsters};
+use vixr_core::motion::steer::{self, Flick, Lead, Ray, Steer, wrap};
+use vixr_core::stereo::orient::qrot;
+
+/// The controllers among the host's pads.
+pub const PAD_ID: u64 = u64::from_be_bytes(*b"VIXRpad1");
+
+/// A camera this far from the look, in either angle, is another one: a cut scene's, a menu's.
+const SAME_CAMERA: f32 = 0.5;
+/// The look is live while its updates are this recent.
+const LIVE: Duration = Duration::from_millis(250);
+/// Head to belt and to breastbone, metres, for the holsters.
+const HIPS_BELOW: f32 = 0.64;
+const CHEST_BELOW: f32 = 0.28;
+const GRIPPED: f32 = 0.5;
+
+#[derive(Default)]
+struct State {
+    steer: Steer,
+    /// The stick's turn not yet given to the title, radians, left positive.
+    turn: f32,
+    /// The title's look as led last (yaw, pitch), and when.
+    look: [f32; 2],
+    looked: Option<Instant>,
+    head_yaw: f32,
+    eye: [f32; 3],
+    /// The title's camera was the look's at its last frame.
+    ours: bool,
+    triggers: [f32; 2],
+    squeezes: [f32; 2],
+    armed: bool,
+    motors: [f32; 2],
+    pad: Pad,
+    stats: Stats,
+}
+
+/// What the input poll keeps for itself.
+#[derive(Default)]
+struct Pad {
+    shaper: Shaper,
+    flick: Flick,
+    holsters: Holsters,
+    polled: Option<Instant>,
+    weapon_until: f32,
+    weapon_held: bool,
+    fired: bool,
+    view_steps: u32,
+    view_asked: Option<Instant>,
+    playing_since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Stats {
+    since: Option<Instant>,
+    looks: u32,
+    led: u32,
+    locked: u32,
+    cameras: u32,
+    other_cameras: u32,
+    /// How far the look was from what was asked one update earlier, degrees.
+    miss: f32,
+    miss_max: f32,
+    /// How far the title's camera was from its look, degrees.
+    lag: f32,
+    lag_max: f32,
+    asked: Option<[f32; 2]>,
+    hand: Option<[f32; 2]>,
+    camera: [f32; 2],
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn state<R>(run: impl FnOnce(&mut State) -> R) -> R {
+    let mut state: MutexGuard<'_, Option<State>> = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    run(state.get_or_insert_with(State::default))
+}
+
+fn asked() -> Option<VrPlay> {
+    let s = settings();
+    (s.openxr && s.vr_play.controllers).then_some(s.vr_play)
+}
+
+fn clock() -> f32 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f32()
+}
+
+/// Asks for the controllers and takes the title's look, when `[vr]` wants them. Before the headset's session is made
+/// and before PengVIn hooks the look.
+pub fn install() {
+    let Some(play) = asked() else { return };
+    input::want();
+    let s = settings();
+    if play.aim != Aim::Title {
+        if s.head_pose.any() && s.late_split == LateSplit::Sbs {
+            turn::set_lead(lead);
+        } else {
+            tracing::warn!("vr.play: aim needs head_pose and late_split=sbs; the right stick aims");
+        }
+    }
+    tracing::info!(?play, "vr.play: controllers asked for");
+}
+
+fn sides(play: &VrPlay) -> (usize, usize) {
+    if play.left_handed { (LEFT, RIGHT) } else { (RIGHT, LEFT) }
+}
+
+/// The turn for this update of the title's look, which is `have`; `None` leaves it to the title.
+fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
+    let play = asked()?;
+    let first_person = first_person::shown() == Some(true);
+    let free = first_person && !turn::in_vehicle();
+    let sample = free.then(|| head::sample(true)).flatten();
+    let hands = if sample.is_some() && play.aim == Aim::Hand { input::hands() } else { [None; 2] };
+    let armed = !turn::unarmed();
+    let turned = state(|s| {
+        let now = Instant::now();
+        let dt = s.looked.replace(now).map_or(0.0, |at| now.duration_since(at).as_secs_f32());
+        s.stats.looks += 1;
+        s.armed = armed;
+        let turn = std::mem::take(&mut s.turn);
+        s.look = have;
+        let Some(sample) = sample else {
+            s.steer.stop();
+            return None;
+        };
+        if locked {
+            s.stats.locked += 1;
+            return None;
+        }
+        if let Some(asked) = s.stats.asked {
+            let miss = wrap(have[0] - asked[0]).abs().max((have[1] - asked[1]).abs()).to_degrees();
+            s.stats.miss += miss;
+            s.stats.miss_max = s.stats.miss_max.max(miss);
+        }
+        let head = sample.recentred;
+        let seen = steer::angles(qrot(head.orientation, [0.0, 0.0, -1.0]))?;
+        s.head_yaw = seen[0];
+        s.eye = if settings().head_pose == HeadPose::Full { [0.0; 3] } else { head.position };
+        let (gun, other) = sides(&play);
+        let aims = armed || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
+        let by_hand = hands[gun].filter(|_| aims).and_then(|hand| {
+            let support = hands[other].filter(|_| play.two_handed && s.squeezes[other] > GRIPPED);
+            let ray = Ray {
+                from: hand.aim.position,
+                orientation: hand.aim.orientation,
+                support: support.map(|hand| hand.grip.position),
+            };
+            steer::hand_look(&ray, s.eye, AIM_DIST_M, play.aim_pitch_deg.to_radians())
+        });
+        s.stats.hand = by_hand.map(|(look, _)| look);
+        let (look, by) = by_hand.unwrap_or((seen, Lead::Head));
+        let was = s.steer.lead();
+        let turn = s.steer.step(have, look, by, turn, dt)?;
+        if was != Some(by) {
+            tracing::info!(from = ?was, to = ?by, armed, "vr.play: what leads the title's look");
+        }
+        s.look = [wrap(have[0] + turn[0]), have[1] + turn[1]];
+        s.stats.asked = Some(s.look);
+        s.stats.led += 1;
+        Some(turn)
+    });
+    if turned.is_none() {
+        state(|s| s.stats.asked = None);
+        overlay::aim_dot(None, [0.0; 3], AIM_DIST_M);
+    }
+    report();
+    turned
+}
+
+/// The heading to draw a camera of the title from, when it is the one the look leads: `forward` is the way it looks,
+/// in the title's world. `None`: draw from the camera itself.
+pub fn body(forward: [f32; 3]) -> Option<f32> {
+    let play = asked()?;
+    state(|s| {
+        let body = s.steer.base()?;
+        let level = forward[0].hypot(forward[1]);
+        let camera = [(-forward[0]).atan2(forward[1]), forward[2].atan2(level)];
+        let off = [wrap(camera[0] - s.look[0]), camera[1] - s.look[1]];
+        s.ours = off.iter().all(|a| a.abs() < SAME_CAMERA);
+        s.stats.camera = camera;
+        if !s.ours {
+            s.stats.other_cameras += 1;
+            overlay::aim_dot(None, s.eye, AIM_DIST_M);
+            return None;
+        }
+        let lag = off[0].abs().max(off[1].abs()).to_degrees();
+        s.stats.cameras += 1;
+        s.stats.lag += lag;
+        s.stats.lag_max = s.stats.lag_max.max(lag);
+        let by_hand = matches!(s.steer.lead(), Some(Lead::Hand | Lead::BothHands));
+        let live = s.looked.is_some_and(|at| at.elapsed() < LIVE);
+        let dot = (play.aim_dot && by_hand && live).then(|| [wrap(camera[0] - body), camera[1]]);
+        overlay::aim_dot(dot, s.eye, AIM_DIST_M);
+        Some(body)
+    })
+}
+
+/// The controllers as a pad; `None` when they are not asked for, not there, or the headset's focus is elsewhere.
+pub fn pad() -> Option<ControllerState> {
+    let play = asked()?;
+    let raw = input::sync();
+    let Some(raw) = raw else {
+        state(|s| (s.triggers, s.squeezes, s.motors) = Default::default());
+        return None;
+    };
+    let wheel = keyboard_events::IN_WHEEL.load(std::sync::atomic::Ordering::Relaxed);
+    let menu = keyboard_events::IN_MENU.load(std::sync::atomic::Ordering::Relaxed)
+        || keyboard_events::IN_MAP.load(std::sync::atomic::Ordering::Relaxed)
+        || keyboard_events::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+    let hands = if play.wheel_by_hand && wheel || play.holsters { input::hands() } else { [None; 2] };
+    let now = clock();
+    let (shaped, motors) = state(|s| {
+        let (gun, _) = sides(&play);
+        (s.triggers, s.squeezes) = (raw.triggers, raw.squeezes);
+        let live = s.looked.is_some_and(|at| at.elapsed() < LIVE);
+        let steering = s.steer.base().filter(|_| live && s.ours && !menu);
+        let hand = hands[gun].filter(|_| play.wheel_by_hand && wheel).map(|hand| beside(&hand, s.head_yaw));
+        let context = Context {
+            steering: steering.is_some(),
+            wheel,
+            left_handed: play.left_handed,
+            walk: steering.filter(|_| play.walk_by_head).map(|body| wrap(body + s.head_yaw - s.look[0])),
+            hand,
+        };
+        let controls =
+            Controls { buttons: raw.buttons, triggers: raw.triggers, sticks: raw.sticks, dpad: raw.dpad };
+        let mut shaped = s.pad.shaper.step(&controls, &context, now);
+        if play.holsters && raw.dpad && context.steering {
+            shaped.buttons |= s.holster(&raw, hands[gun], gun, now);
+        }
+        s.turn_body(&play, shaped.turn);
+        (shaped, s.motors(&play, &raw))
+    });
+    if shaped.recentre {
+        head::recentre();
+        input::pulse(LEFT, 0.6, Duration::from_millis(40));
+        input::pulse(RIGHT, 0.6, Duration::from_millis(40));
+    }
+    for (side, level) in motors.into_iter().enumerate() {
+        input::vibrate(side, level);
+    }
+    start_in_first_person(&play, menu);
+    let [[left_x, left_y], [right_x, right_y]] = shaped.sticks;
+    Some(ControllerState {
+        buttons: shaped.buttons,
+        left_trigger: shaped.triggers[LEFT],
+        right_trigger: shaped.triggers[RIGHT],
+        left_x,
+        left_y,
+        right_x,
+        right_y,
+    })
+}
+
+/// The title's motor levels for the controllers.
+pub fn rumble(low: u16, high: u16) {
+    state(|s| s.motors = [low, high].map(|level| f32::from(level) / f32::from(u16::MAX)));
+}
+
+/// The hand right and up of the origin, along the way the head looks.
+fn beside(hand: &Hand, head_yaw: f32) -> [f32; 2] {
+    let [x, y, z] = hand.grip.position;
+    let (s, c) = head_yaw.sin_cos();
+    [x * c - z * s, y]
+}
+
+impl State {
+    fn turn_body(&mut self, play: &VrPlay, push: f32) {
+        let now = Instant::now();
+        let dt = self.pad.polled.replace(now).map_or(0.0, |at| now.duration_since(at).as_secs_f32().min(0.05));
+        if play.turn_snap_deg > 0.0 {
+            // A push to the right turns right, which is negative.
+            let step = self.pad.flick.step(push);
+            self.turn -= step * play.turn_snap_deg.min(180.0).to_radians();
+            overlay::dark_edge(0.0);
+            return;
+        }
+        let rate = steer::turn_rate(push) * play.turn_speed_deg.clamp(0.0, 720.0);
+        self.turn -= rate.to_radians() * dt;
+        overlay::dark_edge(vignette_amount(play.turn_shade, rate.abs(), false));
+    }
+
+    /// The weapon button for a grip at a holster.
+    fn holster(&mut self, raw: &Raw, hand: Option<Hand>, gun: usize, now: f32) -> u32 {
+        let pad = &mut self.pad;
+        if let (Some(hand), Some(sample)) = (hand, head::sample(true)) {
+            let at = sample.recentred.position;
+            let (s, c) = self.head_yaw.sin_cos();
+            let below = |by: f32| [at[0], at[1] - by, at[2]];
+            let body = BodyFrame {
+                hips: below(HIPS_BELOW),
+                chest: below(CHEST_BELOW),
+                right: [c, 0.0, -s],
+                up: [0.0, 1.0, 0.0],
+                fwd: [-s, 0.0, -c],
+            };
+            let zones = if gun == RIGHT { DEFAULT_ZONES } else { DEFAULT_ZONES.map(|zone| zone.mirrored()) };
+            let event =
+                pad.holsters.update(&zones, &body, gun, hand.grip.position, raw.squeezes[gun], self.armed, now);
+            if let Some(event) = event {
+                tracing::info!(?event, armed = self.armed, "vr.play: holster");
+                match event {
+                    Event::Wheel { .. } => pad.weapon_held = true,
+                    Event::Draw { .. } | Event::Stow { .. } => pad.weapon_until = now + TAP_S,
+                }
+            }
+        }
+        pad.weapon_held &= raw.squeezes[gun] > GRIPPED;
+        if pad.weapon_held || now < pad.weapon_until { LEFT_SHOULDER } else { 0 }
+    }
+
+    /// Each hand's motor: the title's on the gun hand and, softer, the other; a kick of our own when a shot brings none.
+    fn motors(&mut self, play: &VrPlay, raw: &Raw) -> [f32; 2] {
+        let (gun, other) = sides(play);
+        let level = self.motors[0].max(self.motors[1]);
+        let fired = raw.triggers[gun] > 0.6;
+        let shot = fired && !std::mem::replace(&mut self.pad.fired, fired);
+        self.pad.fired = fired;
+        let by_hand = matches!(self.steer.lead(), Some(Lead::Hand | Lead::BothHands));
+        let mut motors = [0.0; 2];
+        motors[gun] = if shot && self.armed && by_hand { level.max(0.5) } else { level };
+        motors[other] = if self.steer.lead() == Some(Lead::Hand) { 0.0 } else { level * 0.7 };
+        motors
+    }
+}
+
+/// Presses View's camera step until the title shows first person: once a session, when play has gone on a while.
+fn start_in_first_person(play: &VrPlay, menu: bool) {
+    const STEPS: u32 = 8;
+    if !play.first_person_start {
+        return;
+    }
+    state(|s| {
+        let live = s.looked.is_some_and(|at| at.elapsed() < LIVE) && !menu && !turn::in_vehicle();
+        if !live {
+            s.pad.playing_since = None;
+        }
+        if s.pad.view_steps >= STEPS || !live {
+            return;
+        }
+        if first_person::shown() == Some(true) {
+            tracing::info!(steps = s.pad.view_steps, "vr.play: in first person");
+            s.pad.view_steps = STEPS;
+            return;
+        }
+        let now = Instant::now();
+        let playing = now.duration_since(*s.pad.playing_since.get_or_insert(now));
+        let waited = s.pad.view_asked.is_none_or(|at| at.elapsed() >= Duration::from_millis(900));
+        if playing >= Duration::from_secs(2) && waited {
+            keyboard_events::ask_view_step();
+            s.pad.view_asked = Some(now);
+            s.pad.view_steps += 1;
+        }
+    });
+}
+
+fn report() {
+    let Some(line) = state(|s| {
+        let since = *s.stats.since.get_or_insert_with(Instant::now);
+        (since.elapsed().as_secs_f32() >= 1.0).then(|| {
+            let stats = std::mem::replace(&mut s.stats, Stats { since: Some(Instant::now()), ..Stats::default() });
+            s.stats.asked = stats.asked;
+            (stats, s.steer, s.look, s.head_yaw, s.armed)
+        })
+    }) else {
+        return;
+    };
+    let (stats, steer, look, head_yaw, armed) = line;
+    let deg = |a: [f32; 2]| a.map(f32::to_degrees);
+    tracing::info!(looks = stats.looks, led = stats.led, locked = stats.locked, lead = ?steer.lead(), armed,
+        first_person = ?first_person::shown(), vehicle = turn::in_vehicle(), body_deg = ?steer.base().map(f32::to_degrees),
+        head_yaw_deg = head_yaw.to_degrees(), hand_deg = ?stats.hand.map(deg), look_deg = ?deg(look),
+        camera_deg = ?deg(stats.camera), miss_deg = stats.miss / stats.led.max(1) as f32, miss_max_deg = stats.miss_max,
+        cameras = stats.cameras, other_cameras = stats.other_cameras,
+        lag_deg = stats.lag / stats.cameras.max(1) as f32, lag_max_deg = stats.lag_max, "vr.play: per second");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_controllers_nothing_changes() {
+        assert_eq!(pad(), None);
+        assert_eq!(body([0.0, 1.0, 0.0]), None);
+        assert_eq!(lead([0.0; 2], false), None);
+    }
+
+    #[test]
+    fn the_hand_beside_a_turned_head_is_right_of_it() {
+        let pose = head::Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0, 0.2, -1.0] };
+        let hand = Hand { aim: pose, grip: pose };
+        // Looking left, what was ahead is on the right.
+        let [x, y] = beside(&hand, std::f32::consts::FRAC_PI_2);
+        assert!((x - 1.0).abs() < 1e-5 && (y - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn one_push_turns_one_step_to_the_right() {
+        let mut s = State::default();
+        let play = VrPlay { turn_snap_deg: 30.0, ..VrPlay::default() };
+        for push in [0.0, 1.0, 1.0, 1.0] {
+            s.turn_body(&play, push);
+        }
+        assert!((s.turn.to_degrees() + 30.0).abs() < 1e-3);
+    }
+}

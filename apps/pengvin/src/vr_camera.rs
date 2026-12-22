@@ -77,7 +77,11 @@ fn head_on(s: &pengvin_loader::settings::Settings) -> bool {
 
 /// `frame` seen from the recentred `head`; `None` when its rows are no camera.
 fn turned(frame: &Frame, keep: Base, head: &head::Pose, moves: bool) -> Option<Frame> {
-    let base = camera::base(&frame.rows, keep)?;
+    let base = match vixr_play::body(frame.rows[1]) {
+        // The title's look is led by a hand or the head: the picture is drawn from the body's heading.
+        Some(heading) => camera::level(heading),
+        None => camera::base(&frame.rows, keep)?,
+    };
     let (rows, by) = camera::compose(&base, head.orientation, if moves { head.position } else { [0.0; 3] });
     Some(Frame { rows, position: std::array::from_fn(|i| frame.position[i] + by[i]), ..*frame })
 }

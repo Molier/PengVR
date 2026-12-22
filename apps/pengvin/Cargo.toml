@@ -18,6 +18,7 @@ pengvin-gpu.workspace = true
 pengvin-game.workspace = true
 pengvin-win32.workspace = true
 pengvin-xr.workspace = true
+vixr-play.workspace = true
 vixr-core = { path = "../../crates/vixr-core" }
 pengvin-linux.workspace = true
 pengvin-probe.workspace = true

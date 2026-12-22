@@ -1168,6 +1168,45 @@ pengvin_core::section! {
         #[title = "Menus as a flat screen"]
         #[help = "With openxr on and late_split sbs, shows frames without a 3D picture as a screen two metres ahead."]
         pub flat_quad: bool = false,
+        #[title = "Controllers as the gamepad"]
+        #[help = "With openxr on, the headset's controllers are the title's pad: sticks, triggers, face buttons and D-pad. Holding Menu recentres."]
+        pub controllers: bool = false,
+        #[title = "Aim"]
+        #[help = "In first person, hand makes the gun follow the gun hand and head the view; the right stick then turns the body. Title leaves aiming on the right stick. Needs controllers and head_pose."]
+        pub aim: pengvin_loader::stereo::Aim = pengvin_loader::stereo::Aim::Title,
+        #[title = "Left-handed"]
+        #[help = "The left hand has the gun; triggers and shoulders change sides."]
+        pub left_handed: bool = false,
+        #[title = "Turn step (degrees)"]
+        #[help = "How far one push of the right stick turns; 0 turns smoothly. Used while aim is head or hand."]
+        pub turn_snap_deg: f32 = 0.0,
+        #[title = "Turn speed (degrees a second)"]
+        #[help = "The right stick's full turn speed when turn_snap_deg is 0."]
+        pub turn_speed_deg: f32 = 120.0,
+        #[title = "Walk where the head looks"]
+        #[help = "While aim is head or hand, pushing the left stick ahead walks where the head looks, not where the gun points."]
+        pub walk_by_head: bool = true,
+        #[title = "Gun pitch in the hand (degrees)"]
+        #[help = "Tilts the gun against the controller; positive is up."]
+        pub aim_pitch_deg: f32 = 0.0,
+        #[title = "Aim dot"]
+        #[help = "A dot where the title aims, while the hand aims."]
+        pub aim_dot: bool = false,
+        #[title = "Two-handed guns"]
+        #[help = "Gripping with the other hand along the barrel aims the gun along both hands."]
+        pub two_handed: bool = false,
+        #[title = "Holsters"]
+        #[help = "Gripping at the hip or shoulder with the gun hand presses the weapon button: short puts the gun away or takes it, long opens the wheel."]
+        pub holsters: bool = false,
+        #[title = "Weapon wheel by hand"]
+        #[help = "While a wheel is open, moving the gun hand picks a slot."]
+        pub wheel_by_hand: bool = false,
+        #[title = "Dark edges while turning"]
+        #[help = "0 to 1: how much of the view's edge goes dark while the stick turns smoothly."]
+        pub turn_shade: f32 = 0.0,
+        #[title = "Start in first person"]
+        #[help = "Steps the camera to first person once, when play begins. Needs title.first_person."]
+        pub first_person_start: bool = false,
     }
 }
 
@@ -2053,6 +2092,21 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         head_pose: s.vr.head_pose,
         camera_base: s.vr.camera_base,
         flat_quad: s.vr.flat_quad,
+        vr_play: pengvin_loader::settings::VrPlay {
+            controllers: s.vr.controllers,
+            aim: s.vr.aim,
+            left_handed: s.vr.left_handed,
+            turn_snap_deg: s.vr.turn_snap_deg,
+            turn_speed_deg: s.vr.turn_speed_deg,
+            walk_by_head: s.vr.walk_by_head,
+            aim_pitch_deg: s.vr.aim_pitch_deg,
+            aim_dot: s.vr.aim_dot,
+            two_handed: s.vr.two_handed,
+            holsters: s.vr.holsters,
+            wheel_by_hand: s.vr.wheel_by_hand,
+            turn_shade: s.vr.turn_shade,
+            first_person_start: s.vr.first_person_start,
+        },
     };
     (loader, fly)
 }
@@ -2203,6 +2257,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     });
     let (loader, fly) = loader_settings(&s);
     pengvin_loader::settings::install(loader);
+    vixr_play::install();
     pengvin_gpu::settings::install(gpu_settings(&s, decided));
     pengvin_hle::settings::install(pengvin_hle::settings::Settings {
         skip_bink: s.title.skip_bink,
@@ -2852,6 +2907,22 @@ mod tests {
         assert_eq!(loader.late_split_holes, LateSplitHoles::Mark);
         assert_eq!(loader.late_split_ipd_mm, 70.0);
         assert_eq!(loader.late_split_max_px, 128);
+    }
+
+    #[test]
+    fn vr_play_is_off_by_default_and_parses_via_set_flag() {
+        use pengvin_loader::stereo::Aim;
+        let read = |s: &Settings| loader_settings(s).0.vr_play;
+        let off = read(&Settings::default());
+        assert!(!off.controllers && off.aim == Aim::Title && !off.aim_dot && !off.holsters && !off.first_person_start);
+        let mut settings = Settings::default();
+        for text in ["vr.controllers=true", "vr.aim=hand", "vr.turn_snap_deg=30", "vr.left_handed=true"] {
+            let flag = Flag::set(text).expect("vr play flag parses");
+            settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
+        }
+        let child: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let on = read(&child);
+        assert_eq!((on.controllers, on.aim, on.turn_snap_deg, on.left_handed), (true, Aim::Hand, 30.0, true));
     }
 
     #[test]

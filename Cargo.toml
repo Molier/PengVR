@@ -43,6 +43,7 @@ pengvin-linux = { path = "crates/pengvin-linux" }
 rico = { path = "crates/rico" }
 pengvin-probe = { path = "crates/pengvin-probe" }
 pengvin-xr = { path = "crates/pengvin-xr" }
+vixr-play = { path = "crates/vixr-play" }
 pengvin-profile = { path = "crates/pengvin-profile" }
 pengvin-gui = { path = "crates/pengvin-gui" }
 

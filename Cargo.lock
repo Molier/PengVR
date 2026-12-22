@@ -4605,6 +4605,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "vixr-core",
+ "vixr-play",
  "walkdir",
 ]
 
@@ -4728,6 +4729,7 @@ dependencies = [
  "serde",
  "tempfile",
  "tracing",
+ "vixr-play",
  "zlib-rs",
 ]
 
@@ -7167,6 +7169,17 @@ dependencies = [
 [[package]]
 name = "vixr-core"
 version = "0.3.0"
+
+[[package]]
+name = "vixr-play"
+version = "0.3.0"
+dependencies = [
+ "pengvin-linux",
+ "pengvin-loader",
+ "pengvin-xr",
+ "tracing",
+ "vixr-core",
+]
 
 [[package]]
 name = "vtable"
