@@ -45,6 +45,8 @@ impl From<xr::Posef> for Pose {
 pub struct Rendered {
     /// The head in LOCAL space, as located.
     pub head: Pose,
+    /// Which way the title's camera looked, in LOCAL: the head's orientation, or pitched from it.
+    pub drawn: [f32; 4],
     /// The head's place moved the camera, not only its direction.
     pub moved: bool,
     /// Which LOCAL space it is in: the runtime can move the space's origin.
@@ -193,7 +195,7 @@ pub fn sample(moves: bool) -> Option<Sample> {
     let (head, heading) = (t.last?, t.center.heading?);
     let (orientation, position) = recentred(heading, t.origin, head.orientation, head.position);
     Some(Sample {
-        rendered: Rendered { head, moved: moves, epoch: t.epoch, target_ns, sampled: now },
+        rendered: Rendered { head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, sampled: now },
         recentred: Pose { orientation, position },
     })
 }
@@ -248,7 +250,7 @@ mod tests {
 
     fn drawn(target_ns: i64) -> Rendered {
         let head = Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] };
-        Rendered { head, moved: true, epoch: 0, target_ns, sampled: Instant::now() }
+        Rendered { head, drawn: head.orientation, moved: true, epoch: 0, target_ns, sampled: Instant::now() }
     }
 
     #[test]

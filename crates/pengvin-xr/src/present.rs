@@ -12,8 +12,8 @@ use vixr_core::stereo::orient::{angle_deg, dst_to_src};
 use crate::head::{self, Pose, Rendered};
 use crate::{G, SessionStateMachine, XrError, frame, host::Binding, session, swapchain, views};
 
-/// The longest side of any image drawn into.
-pub const MAX_SIDE: u32 = 2048;
+/// The longest side of any image drawn into: the headset's recommended 3036 fits.
+pub const MAX_SIDE: u32 = 3072;
 /// The flat picture: metres ahead, and wide (62 degrees).
 const QUAD_AWAY: f32 = 2.0;
 const QUAD_WIDE: f32 = 2.4;
@@ -69,8 +69,8 @@ impl Eye {
         })
     }
 
-    /// `tangents` and `turn` as in [`Target`].
-    fn acquire(&mut self, tangents: [f32; 4], turn: [f32; 4]) -> Result<Target, XrError> {
+    /// `tangents`, `turn` and `ipd_mm` as in [`Target`].
+    fn acquire(&mut self, tangents: [f32; 4], turn: [f32; 4], ipd_mm: f32) -> Result<Target, XrError> {
         let index = self
             .chain
             .acquire_image()
@@ -84,6 +84,7 @@ impl Eye {
             size: [self.extent.width as u32, self.extent.height as u32],
             tangents,
             turn,
+            ipd_mm,
         })
     }
 
@@ -105,6 +106,14 @@ pub struct Target {
     pub tangents: [f32; 4],
     /// Rotates a ray of this eye into the camera the title's picture was drawn with.
     pub turn: [f32; 4],
+    /// The distance between the eyes as the headset is set, millimetres; 0 for a flat picture.
+    pub ipd_mm: f32,
+}
+
+fn ipd_mm(views: &[xr::View; 2]) -> f32 {
+    let [left, right] = views.map(|v| Pose::from(v.pose).position);
+    let apart: [f32; 3] = std::array::from_fn(|i| right[i] - left[i]);
+    apart.iter().map(|d| d * d).sum::<f32>().sqrt() * 1000.0
 }
 
 fn tangents(fov: xr::Fovf) -> [f32; 4] {
@@ -362,7 +371,7 @@ impl Display {
                 let turned = angle_deg(dst_to_src(rendered.head.orientation, now));
                 heads.turn_deg += f64::from(turned);
                 heads.turn_max_deg = heads.turn_max_deg.max(turned);
-                (submitted(world, &rendered), rendered.head.orientation, true)
+                (submitted(world, &rendered), rendered.drawn, true)
             }
             _ => {
                 heads.without += 1;
@@ -370,11 +379,12 @@ impl Display {
             }
         };
         let turns = views.map(|v| dst_to_src(from, Pose::from(v.pose).orientation));
+        let ipd = ipd_mm(&views);
         let [left, right] = self.eyes.as_mut().unwrap();
         Ok((
             Work::Eyes([
-                left.acquire(tangents(views[0].fov), turns[0])?,
-                right.acquire(tangents(views[1].fov), turns[1])?,
+                left.acquire(tangents(views[0].fov), turns[0], ipd)?,
+                right.acquire(tangents(views[1].fov), turns[1], ipd)?,
             ]),
             Layer::Views { views: views.to_vec(), local },
         ))
@@ -387,7 +397,7 @@ impl Display {
         }
         let quad = self.quad.as_mut().unwrap();
         let height = QUAD_WIDE * source[1] as f32 / source[0].max(1) as f32;
-        Ok((Work::Quad(quad.acquire([0.0; 4], AHEAD)?), Layer::Quad { height }))
+        Ok((Work::Quad(quad.acquire([0.0; 4], AHEAD, 0.0)?), Layer::Quad { height }))
     }
 
     fn release(&mut self) -> Result<(), XrError> {
@@ -591,9 +601,10 @@ mod tests {
     use super::*;
     #[test]
     fn cap_preserves_aspect_and_small_views() {
-        assert_eq!(size(3036, 3036), [2048, 2048]);
+        assert_eq!(size(3036, 3036), [3036, 3036]);
         assert_eq!(size(1500, 1200), [1500, 1200]);
-        assert_eq!(size(2400, 3000), [1638, 2048]);
+        assert_eq!(size(4800, 6000), [2457, 3072]);
+        assert_eq!(size(3840, 2560), [3072, 2048]);
     }
 
     #[test]
@@ -605,8 +616,9 @@ mod tests {
         };
         let head = Pose { orientation: AHEAD, position: [0.0, 1.6, 0.0] };
         let mut rendered =
-            Rendered { head, moved: true, epoch: 0, target_ns: 0, sampled: Instant::now() };
+            Rendered { head, drawn: AHEAD, moved: true, epoch: 0, target_ns: 0, sampled: Instant::now() };
         let at = |r: &Rendered| submitted([view(0.07), view(0.13)], r).map(|v| Pose::from(v.pose).position);
+        assert!((ipd_mm(&[view(0.07), view(0.13)]) - 60.0).abs() < 1e-3);
         for (got, want) in at(&rendered).iter().zip([[-0.03, 1.6, 0.0], [0.03, 1.6, 0.0]]) {
             for i in 0..3 {
                 assert!((got[i] - want[i]).abs() < 1e-6, "{got:?}");
