@@ -129,6 +129,12 @@ struct Pad {
     /// The gun is at an eye.
     sights: AdsState,
     sights_at: f32,
+    /// When the title's reload button was sent last.
+    reload_at: Option<Instant>,
+    /// The eye before them, in eye distances from the middle, how far the view has gone there, and when.
+    eye_side: f32,
+    eye_share: f32,
+    eye_at: f32,
     /// The title's crouch and melee are pressed until then.
     gesture_until: [f32; 2],
 }
@@ -317,7 +323,7 @@ pub fn crouched(height: f32) -> f32 {
 }
 
 /// Whether the title is made to aim: a trigger half pulled, or the gun at an eye.
-fn aims() -> bool {
+pub fn aiming() -> bool {
     state(|s| s.pad.sights.active || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD))
 }
 
@@ -329,6 +335,30 @@ pub fn in_vehicle() -> bool {
 /// Whether something is drawn in the gun hand, from who draws it there; `None` when nobody can tell.
 pub fn holds(held: Option<bool>) {
     state(|s| s.holds = held);
+}
+
+/// Whether the title was sent its reload button within `lately`: by the wearer's own or a magazine put in.
+pub fn reload_asked(lately: std::time::Duration) -> bool {
+    state(|s| s.pad.reload_at.is_some_and(|at| at.elapsed() < lately))
+}
+
+/// Whether the other hand's grip is held for the gun, and not for a magazine.
+pub fn supports() -> bool {
+    asked().is_some_and(|play| state(|s| s.grips[sides(&play).1] && !s.pad.magazine.in_hand()))
+}
+
+/// The eye the gun is held before: how far right of the middle of the head, in eye distances (-0.5 to 0.5; 0 for
+/// none), gliding in and out over 0.25 s. The rule (no text) of jokinclown1's gta6-vr-mod src/vrprobe.c at 7f11c8d
+/// (`bs_frame`, `bs_glide`): the picture is taken from the aiming eye, or the sights line up for neither.
+pub fn aiming_eye() -> f32 {
+    state(|s| {
+        let now = clock();
+        let dt = (now - std::mem::replace(&mut s.pad.eye_at, now)).clamp(0.0, 0.1);
+        let by = if s.pad.sights.active { dt } else { -dt } / 0.25;
+        s.pad.eye_share = (s.pad.eye_share + by).clamp(0.0, 1.0);
+        let share = s.pad.eye_share;
+        s.pad.eye_side * share * share * (3.0 - 2.0 * share)
+    })
 }
 
 /// Whether the gun is aimed along both hands now.
@@ -469,6 +499,9 @@ pub fn pad() -> Option<ControllerState> {
         s.turn_body(&play, shaped.turn);
         if context.steering && shaped.sticks[1] == [0.0; 2] {
             shaped.sticks[1][0] = s.keep_awake(&raw, now);
+        }
+        if shaped.buttons & button::X != 0 {
+            s.pad.reload_at = Some(Instant::now());
         }
         if std::mem::replace(&mut s.pad.sent, shaped.buttons) != shaped.buttons {
             tracing::info!(
@@ -690,11 +723,14 @@ impl State {
             ads::eye_to_sights(eyes, 0.064, hand.aim.position, qrot(q, [0.0, 0.0, -1.0]), qrot(q, [0.0, 1.0, 0.0]))
         });
         let was = self.pad.sights.active;
-        let (beside, behind) = at.unwrap_or((f32::INFINITY, f32::INFINITY));
+        let (beside, behind, side) = at.unwrap_or((f32::INFINITY, f32::INFINITY, 0.0));
         let kind = if at.is_some() { SightType::Iron } else { SightType::None };
         let at_eye = self.pad.sights.update(beside, behind, kind, dt);
+        if at_eye && !was && self.pad.eye_share <= 0.0 {
+            self.pad.eye_side = side;
+        }
         if at_eye != was {
-            tracing::info!(at_eye, beside, behind, "vr.play: the gun at the eye");
+            tracing::info!(at_eye, beside, behind, side, "vr.play: the gun at the eye");
         }
         at_eye
     }

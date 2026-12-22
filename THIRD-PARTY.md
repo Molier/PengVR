@@ -738,6 +738,16 @@ Translated from jokinclown1's `gta6-vr-mod` (commit `7f11c8d`, MIT License, Copy
 From bvrmods/larp-vr (commit `69cf12bb`, GPL-3.0), `crates/larp-hle/src/arms.rs`: `Votes` in
 `crates/vixr-core/src/motion/arm_calm.rs`.
 
+Gunplay. From the same `src/vrprobe.c` (MIT), as rules and numbers, written anew: a gun keeps one hold in the bone it hangs
+on (`gh_ffq`; `crates/vixr-core/src/motion/arm_rig.rs`), the picture taken from the aiming eye (`bs_frame`, `bs_glide`;
+`crates/vixr-play/src/lib.rs`), how a scope's camera is told (`bino0`; `apps/pengvin/src/vr_camera.rs`), the routines of a
+round and of a reload, and that no reload starts unasked (`hk_fireinfo`, `hk_rt`, `rt_decide`; `apps/pengvin/src/vr_shots.rs`).
+The hold learnt once and then kept is egaliTechnology/larp-vr's (`96845cc`, GPL-3.0, `place_with_anim_body`).
+Where the other hand takes the gun is the rule of REFramework (<https://github.com/praydog/REFramework>, commit
+`d8f215ac`, MIT License, Copyright (c) 2019 praydog), `RE8VR.cpp`; no code of it is copied.
+How far each kind of gun kicks back and up, and for how long, are numbers measured in the recoil animations of Valve's
+Half-Life: Alyx (`vr_shots.rs`); nothing else of that game, no code, text or asset, is here.
+
 ## VI-XR background plate (`crates/pengvin-gpu/src/external/plate.comp`, `crates/vixr-core/src/stereo/plate.rs`)
 
 Filling what an eye sees past a near thing from the program's own earlier frame, reprojected and checked by depth, is the

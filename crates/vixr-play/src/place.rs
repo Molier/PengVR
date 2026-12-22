@@ -89,7 +89,7 @@ pub fn walked(by: [f32; 2]) -> Option<[f32; 2]> {
 /// camera is the look's, on foot.
 pub fn drive(head: [f32; 2], free: bool) {
     if asked() {
-        let free = free && !crate::aims();
+        let free = free && !crate::aiming();
         place(|p| p.drive(head, free, clock()));
     }
 }

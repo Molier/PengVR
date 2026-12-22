@@ -3822,23 +3822,24 @@ unsafe extern "win64" fn hk_uiflow_trigger_event(flow: usize, event_hash: u32) -
     result
 }
 
-/// Each tab's id and title: the launcher's groups that have rows here, then Diagnostics when asked for.
-/// The VR tab is there while the headset and its controllers are asked for.
-fn vr_on() -> bool {
+/// The VR tab is there, and first, while the headset and its controllers are asked for.
+pub fn vr_on() -> bool {
     let s = pengvin_loader::settings::settings();
     s.openxr && s.vr_play.controllers
 }
 
+/// Each tab's id and title: the launcher's groups that have rows here, then Diagnostics when asked for.
 fn menu_tabs(diagnostics: bool, mods: bool, vr: bool) -> impl Iterator<Item = (u32, u32)> {
-    [
+    let launchers = [
         (TAB_GENERAL_ID, H_TAB_GENERAL),
         (TAB_DISPLAY_ID, H_TAB_DISPLAY),
         (TAB_GRAPHICS_ID, H_TAB_GRAPHICS),
         (TAB_INPUT_ID, H_TAB_INPUT),
         (TAB_OVERLAYS_ID, H_TAB_OVERLAYS),
-    ]
+    ];
+    vr.then_some((TAB_VR_ID, H_TAB_VR))
         .into_iter()
-        .chain(vr.then_some((TAB_VR_ID, H_TAB_VR)))
+        .chain(launchers)
         .chain(mods.then_some((TAB_MODS_ID, H_TAB_MODS)))
         .chain(diagnostics.then_some((TAB_ADVANCED_ID, H_TAB_ADVANCED)))
 }

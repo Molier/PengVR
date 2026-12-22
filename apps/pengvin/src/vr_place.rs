@@ -79,7 +79,7 @@ pub fn steady(body: Option<&Matrix>, place: [f32; 4], raised: f32, base: Option<
     let seen = body.zip(base).map(|(body, base)| {
         let mut camera = between(body[3], place);
         camera[2] += raised;
-        Seen { camera, body: [axis(body[0]), axis(body[1])], view: [base[0], base[1]] }
+        Seen { camera, body: [axis(body[0]), axis(body[1])], view: [base[0], base[1]], aims: vixr_play::aiming() }
     });
     let on = settings().vr_play.steady_view;
     let by = state(|s| {

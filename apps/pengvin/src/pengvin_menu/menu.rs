@@ -80,6 +80,8 @@ struct AlertButtons {
 }
 
 pub static PENGVIN_LABEL_CSTR: &[u8] = b"PengVIn\0";
+/// The same entry while the headset is on: its page opens on the VR tab, which nobody looked for behind the plain name.
+static PENGVIN_VR_LABEL_CSTR: &[u8] = b"PengVIn VR\0";
 pub static EXIT_LABEL_CSTR: &[u8] = b"Exit Game\0";
 
 static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -139,7 +141,7 @@ pub fn sidebar_label_override(node: usize) -> Option<(&'static [u8], bool)> {
     }
     if node == PENGVIN_TEXT_NODE.load(Ordering::Acquire) {
         return Some((
-            PENGVIN_LABEL_CSTR,
+            if super::page::vr_on() { PENGVIN_VR_LABEL_CSTR } else { PENGVIN_LABEL_CSTR },
             PENGVIN_OVERRIDES.fetch_add(1, Ordering::Relaxed) == 0,
         ));
     }

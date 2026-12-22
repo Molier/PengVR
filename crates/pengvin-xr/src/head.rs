@@ -350,6 +350,11 @@ pub fn beside(m: f32) -> f32 {
     step_beside(m, right, TAGGED.load(Ordering::Relaxed))
 }
 
+/// How far to the right of the head the title's next camera goes to be at `m` metres there, frame after frame.
+pub fn aside(m: f32) -> f32 {
+    if TAGGED.load(Ordering::Relaxed) < TAGGED_LEAST { 0.0 } else { m }
+}
+
 fn step_beside(m: f32, right: bool, tagged: u32) -> f32 {
     if !(m > 0.0) || tagged < TAGGED_LEAST {
         return 0.0;

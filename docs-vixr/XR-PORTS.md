@@ -1,7 +1,6 @@
 # Gameplay taken from other VR mods
 
-What `VI-XR` took from other mods rather than wrote again: where from, which setting, how far it is proven. All are off by
-default. Licences and commits: `THIRD-PARTY.md`.
+What `VI-XR` took from other mods rather than wrote again: where from, which setting, how far it is proven. Licences and commits: `THIRD-PARTY.md`.
 
 | Feature | Setting | Source | Where | State |
 |---|---|---|---|---|
@@ -9,12 +8,28 @@ default. Licences and commits: `THIRD-PARTY.md`.
 | The character walks after the wearer's own steps | `roomscale` | jokinclown1/gta6-vr-mod `rs_step`, `rs_learn` | `vixr-core/comfort/roomscale.rs`, `vixr-play/place.rs` | unit tests; not seen in the title |
 | Shoulders under the headset, elbows that do not flip | `arms_calm` | jokinclown1/gta6-vr-mod `aw_apply`, `tq_step` | `vixr-core/motion/arm_calm.rs` | unit tests; not seen in the title |
 | Only what is really worn on a wrist goes with it | `arms_calm` | bvrmods/larp-vr `Votes` | `vixr-core/motion/arm_calm.rs` | unit tests; not seen in the title |
+| A gun keeps one hold in the hand, whatever the animation does | `arms` | jokinclown1/gta6-vr-mod `gh_ffq`, egali/larp-vr `place_with_anim_body` | `vixr-core/motion/arm_rig.rs` | unit tests; not seen in the title |
+| The left hand takes the gun where the animation has it | `two_handed` | REFramework `RE8VR.cpp` | `vixr-core/motion/arm_rig.rs`, `apps/pengvin/src/vr_arms.rs` | unit tests; not seen in the title |
+| The picture from the aiming eye while the gun is before it | `sight` | jokinclown1/gta6-vr-mod `bs_frame` | `vixr-play/lib.rs`, `apps/pengvin/src/vr_camera.rs` | not seen in the title |
+| A scope or binoculars on the flat panel at their own zoom | `sight` | jokinclown1/gta6-vr-mod `bino0` | `apps/pengvin/src/vr_camera.rs` | unit test; not seen in the title |
+| A round kicks the drawn gun, by the kind of gun | `arms` | numbers from Half-Life: Alyx; the round from jokinclown1/gta6-vr-mod `hk_fireinfo` | `apps/pengvin/src/vr_shots.rs` | unit tests; not seen in the title |
+| No reload that was not asked for | `reload_hand` | jokinclown1/gta6-vr-mod `hk_rt` | `apps/pengvin/src/vr_shots.rs` | not seen in the title |
+
+## Gunplay
+
+Iron sights do not zoom the headset's view: a picture that grows while the head stays still makes people sick, and the
+donor's testers asked for it to go. A scope does, on the flat panel. The kick moves the drawn gun and never the aim. With
+`reload_hand` an empty gun stays empty until the reload button is pressed or a magazine is put in.
+
+The log has a line for each round (`vr.shots: a round of the player's`): `off_the_barrel_deg` is how far it goes from the
+way the drawn barrel points.
 
 ## steady_view
 
 The title's first-person camera is on the character's head, which bends to the aim, turns with the torso and bobs with each
 step. The arms are placed from that camera, so they look steady and the world swings behind them. With the setting on, the
-view is the body's place and the head's average offset over two seconds, laid along the picture's heading; the height
+view is the body's place and the head's average offset over two seconds, laid along the picture's heading, learnt apart
+for aiming and not aiming; the height
 follows within 0.12 s. A camera far from the body (0.6 m, a cover or a climb) is the title's again, and the change glides
 over 0.3 s. The arms and the gun are placed from the same steady place.
 

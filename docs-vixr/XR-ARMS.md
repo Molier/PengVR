@@ -13,13 +13,16 @@ the right hand.
    shoulder, elbow, wrist and all that hangs from them are moved in the skeleton's model-space bones: a two-bone solve with
    the elbow out and down, the hand's twist shared with the forearm, no bone stretched. When the routine returns, the bones
    are put back. The animation, the game's own aiming and the next frame see nothing of it.
-3. **The gun.** Things in the hand have a matrix of their own. It is moved with the wrist after the title made it, and so
-   stays in the grip the title's animation has it in, eased so that its sway does not show. The right hand is turned for the
-   gun's barrel, its first axis, to go along the controller; without a gun the fingers do. The title places held things up
+3. **The gun.** Things in the hand have a matrix of their own, moved after the title made it. Each keeps the place it has
+   in the bone it hangs on: the mean of its first 60 frames, learnt anew only when the title has it 1 cm or 2 degrees
+   elsewhere for 30. For every pose that bone is put in the controller and turned until the gun's barrel, its first axis,
+   goes along it; so the fingers close around the gun as the animation has them, and it stays when they move. Without a gun
+   the fingers go along the controller. The title places held things up
    to three times a frame, once after the body's next step and before the next camera; so they go by the body as it is at
    that moment, as the arms are drawn, and not by the camera's.
 4. **A lost hand** stays where it was for up to a second and glides to where it is when tracking is back.
-5. **Two hands** (`two_handed`): with both hands on the gun the left hand is put along the barrel.
+5. **Two hands** (`two_handed`): with both hands on the gun the barrel goes along them. With its grip held, the left hand
+   within 12 cm of where the animation has it on the gun is put there.
 
 The arms are found by their fingers and lengths, not by numbers of bones, so other clothes and the other player character
 need nothing. The three routines' first bytes are compared before anything is hooked; in another build of the title nothing is.
@@ -31,7 +34,8 @@ person, in scripted cameras, when the title locks the look, and 0.1 s after the 
 
 ## In the log
 
-`vr.arms: hooked`, `vr.arms: the player's arms` (once per clothes), and once a second `vr.arms: per second`: `led` (the
+`vr.arms: hooked`, `vr.arms: the player's arms` (once per clothes), and once a second `vr.arms: per second`: `palm_m_support` (how far
+the grip's bone is from the wrist, and how much of the left hand is on the gun), `led` (the
 look is ours, so the arms may move), `wrists` (metres in the player's axes), `palettes` moved, `bones` in each, `held_moved`
 and `held_left` (attached things nearby that no hand holds).
 

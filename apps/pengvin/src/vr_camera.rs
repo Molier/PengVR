@@ -20,7 +20,7 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::Instant;
 
@@ -92,7 +92,18 @@ static OWN_VFOV: AtomicU32 = AtomicU32::new(0);
 pub fn scoped(vfov: f32) -> bool {
     OWN_VFOV.store(vfov.to_bits(), Ordering::Relaxed);
     let s = settings();
-    s.openxr && s.vr_play.sight && vfov > 0.0 && vfov < SCOPE_DEG
+    s.openxr && s.vr_play.sight && vfov > 0.0 && (vfov < SCOPE_DEG || SCOPE.load(Ordering::Relaxed))
+}
+
+/// Whether the title's last camera looked through a scope or binoculars.
+static SCOPE: AtomicBool = AtomicBool::new(false);
+
+/// Two numbers of a camera frame, which only a scope's or the binoculars' view has: from jokinclown1's gta6-vr-mod
+/// src/vrprobe.c at 7f11c8d (`bino0`), whose frame is this one.
+const LENS_AT: [usize; 2] = [0x60, 0x68];
+
+fn through_a_scope(lens: [f32; 2]) -> bool {
+    (lens[0] - 1.0).abs() < 0.01 && (lens[1] - 650.0).abs() < 1.0
 }
 
 /// The fields of a camera frame the headset changes.
@@ -105,6 +116,12 @@ struct Frame {
     near: f32,
 }
 
+/// The distance between the eyes in the title's metres.
+fn eyes_apart(s: &pengvin_loader::settings::Settings) -> f32 {
+    let ipd_mm = if s.late_split_ipd_mm > 0.0 { s.late_split_ipd_mm } else { DEFAULT_IPD_MM };
+    scale_ipd(ipd_mm / 1000.0, s.world_scale)
+}
+
 /// The view the title's cameras get for the headset; `None` leaves them the title's.
 fn cover() -> Option<Cover> {
     let s = settings();
@@ -113,9 +130,8 @@ fn cover() -> Option<Cover> {
     }
     let (eyes, aspect) = head::screen()?;
     // 0 is the headset's own, which the warp has; here it only widens the edges a little.
-    let ipd_mm = if s.late_split_ipd_mm > 0.0 { s.late_split_ipd_mm } else { DEFAULT_IPD_MM };
     // A camera beside the head is that much further from one of the eyes.
-    let (ipd_m, margin) = (scale_ipd(ipd_mm / 1000.0, s.world_scale) + 2.0 * step_m(s), s.camera_margin_deg);
+    let (ipd_m, margin) = (eyes_apart(s) + 2.0 * step_m(s), s.camera_margin_deg);
     // Only a frame with a head pose tells the warp which way it was drawn.
     if s.camera_fov == CameraFov::Lens
         && let Some(seen) = head::with_outlines(|outlines| camera::cover_seen(outlines, aspect, ipd_m, margin, head_on(s))).flatten()
@@ -268,7 +284,12 @@ fn apply(frame: &mut Frame) {
             crate::vr_arms::shoulders(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
             // After the arms, which hang on the head and not on the camera; and only with the tag that takes it out again.
             let tag = frame.near.is_finite() && frame.near > 0.0;
-            let aside_m = if tag { head::beside(step_m(s)) } else { 0.0 };
+            let eye = if s.vr_play.sight { vixr_play::aiming_eye() } else { 0.0 };
+            let aside_m = match tag {
+                true if eye != 0.0 => head::aside(eye * eyes_apart(s)),
+                true => head::beside(step_m(s)),
+                false => 0.0,
+            };
             beside(frame, aside_m);
             if frame.near.is_finite() && frame.near > 0.0 {
                 let drawn = looks(sample.rendered.head.orientation);
@@ -282,9 +303,14 @@ fn apply(frame: &mut Frame) {
     } else if head_on(s) {
         stats.no_head += 1;
     }
-    if s.vr_play.sight && title.vfov > 0.0 && title.vfov < SCOPE_DEG {
+    let through = SCOPE.load(Ordering::Relaxed);
+    if s.vr_play.sight && title.vfov > 0.0 && (title.vfov < SCOPE_DEG || through) {
         // Its zoom and its mask are the title's own: without a head on the camera the picture goes on the flat panel.
         *frame = title;
+        let own = f32::from_bits(OWN_VFOV.load(Ordering::Relaxed));
+        if through && (1.0..120.0).contains(&own) {
+            frame.vfov = own;
+        }
     }
     let since = *stats.since.get_or_insert_with(Instant::now);
     if since.elapsed().as_secs_f64() < 1.0 {
@@ -359,6 +385,10 @@ unsafe extern "win64" fn hook(frame: *mut u8, cam: usize, viewport: usize, d: us
                 vfov: float(VFOV_AT).read_unaligned(),
                 near: float(NEAR_AT).read_unaligned(),
             };
+            let through = through_a_scope(LENS_AT.map(|at| float(at).read_unaligned()));
+            if SCOPE.swap(through, Ordering::Relaxed) != through {
+                tracing::info!(through, vfov_deg = title.vfov, own_vfov_deg = f32::from_bits(OWN_VFOV.load(Ordering::Relaxed)), "vr.camera: a scope's view");
+            }
             let mut seen = title;
             apply(&mut seen);
             if seen != title || copied != title.position {
@@ -424,6 +454,12 @@ pub unsafe fn install(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_scopes_camera_is_one() {
+        assert!(through_a_scope([1.0, 650.0]));
+        assert!(!through_a_scope([0.9, 650.0]) && !through_a_scope([1.0, 40.0]) && !through_a_scope([f32::NAN; 2]));
+    }
 
     #[test]
     fn hair_is_drawn_from_where_the_head_is_and_no_shift_adds_up() {

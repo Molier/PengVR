@@ -40,11 +40,16 @@ pub struct Seen {
     pub body: [[f32; 3]; 2],
     /// Right and ahead of the heading the picture is drawn from.
     pub view: [[f32; 3]; 2],
+    /// The character stands as it aims, with its head elsewhere over its feet.
+    pub aims: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SteadyView {
-    usual: Option<[f32; 2]>,
+    /// Not aiming, and aiming; each with the seconds it was learnt for: its v129.
+    usual: [Option<([f32; 2], f32)>; 2],
+    /// How far the shown place has gone over to the aiming one.
+    aiming: f32,
     height: Option<f32>,
     weight: f32,
 }
@@ -74,10 +79,16 @@ impl SteadyView {
             return [0.0; 3];
         }
         let now = [x * right[0] + y * right[1], x * ahead[0] + y * ahead[1]];
-        let share = 1.0 - (-dt / USUAL_S).exp();
-        let was = self.usual.unwrap_or(now);
-        let usual: [f32; 2] = std::array::from_fn(|i| was[i] + (now[i] - was[i]) * share);
-        self.usual = Some(usual);
+        let first = self.usual == [None; 2];
+        let (was, age) = self.usual[usize::from(seen.aims)].unwrap_or((now, 0.0));
+        // The mean of what there is until it is `USUAL_S` old, then the slow average.
+        let share = if age < USUAL_S { dt / (age + dt).max(1e-4) } else { 1.0 - (-dt / USUAL_S).exp() };
+        self.usual[usize::from(seen.aims)] = Some((std::array::from_fn(|i| was[i] + (now[i] - was[i]) * share), age + dt));
+        let to = if seen.aims { dt } else { -dt } / GLIDE_S;
+        self.aiming = if first { f32::from(u8::from(seen.aims)) } else { (self.aiming + to).clamp(0.0, 1.0) };
+        let over = self.aiming * self.aiming * (3.0 - 2.0 * self.aiming);
+        let [rest, aimed] = [0, 1].map(|i| self.usual[i].or(self.usual[1 - i]).map_or(now, |(at, _)| at));
+        let usual: [f32; 2] = std::array::from_fn(|i| rest[i] + (aimed[i] - rest[i]) * over);
         let by: [f32; 2] =
             std::array::from_fn(|i| usual[0] * view_right[i] + usual[1] * view_ahead[i] - seen.camera[i]);
         let off = by[0].hypot(by[1]);
@@ -112,7 +123,7 @@ mod tests {
     fn settled() -> SteadyView {
         let mut view = SteadyView::default();
         for _ in 0..200 {
-            view.step(Some(Seen { camera: head(NORTH, 0.7), body: NORTH, view: NORTH }), DT);
+            view.step(Some(Seen { camera: head(NORTH, 0.7), body: NORTH, view: NORTH, aims: false }), DT);
         }
         view
     }
@@ -126,7 +137,7 @@ mod tests {
             let body = turned(60.0 * i as f32 / 44.0);
             let mut camera = head(body, 0.7);
             camera[0] -= 0.15 * i as f32 / 44.0;
-            let by = view.step(Some(Seen { camera, body, view: NORTH }), DT);
+            let by = view.step(Some(Seen { camera, body, view: NORTH, aims: false }), DT);
             let at = [camera[0] + by[0], camera[1] + by[1]];
             most = most.max(at[0].hypot(at[1] - 0.1));
         }
@@ -141,30 +152,30 @@ mod tests {
         for i in 0..90 {
             // 5 cm up and down, twice a second and a bit.
             let z = 0.7 + 0.05 * (i as f32 * DT * 15.0).sin();
-            let by = view.step(Some(Seen { camera: head(NORTH, z), body: NORTH, view: NORTH }), DT);
+            let by = view.step(Some(Seen { camera: head(NORTH, z), body: NORTH, view: NORTH, aims: false }), DT);
             if i > 20 {
                 span = [span[0].min(z + by[2]), span[1].max(z + by[2])];
             }
         }
         assert!(span[1] - span[0] < 0.06, "{span:?}");
         // The body's own fall is not in the camera's height over it: nothing to trail.
-        assert!(settled().step(Some(Seen { camera: head(NORTH, 0.7), body: NORTH, view: NORTH }), DT)[2].abs() < 1e-3);
+        assert!(settled().step(Some(Seen { camera: head(NORTH, 0.7), body: NORTH, view: NORTH, aims: false }), DT)[2].abs() < 1e-3);
     }
 
     #[test]
     fn a_camera_away_from_the_head_is_the_titles() {
         let mut view = settled();
         for camera in [[0.8, 0.1, 0.7], [2.0, 0.0, 0.7], [f32::NAN, 0.0, 0.7]] {
-            assert_eq!(view.step(Some(Seen { camera, body: NORTH, view: NORTH }), DT)[..2], [0.0, 0.0], "{camera:?}");
+            assert_eq!(view.step(Some(Seen { camera, body: NORTH, view: NORTH, aims: false }), DT)[..2], [0.0, 0.0], "{camera:?}");
         }
         let lying = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
-        assert_eq!(view.step(Some(Seen { camera: [0.1, 0.1, 0.2], body: lying, view: NORTH }), DT), [0.0; 3]);
+        assert_eq!(view.step(Some(Seen { camera: [0.1, 0.1, 0.2], body: lying, view: NORTH, aims: false }), DT), [0.0; 3]);
     }
 
     #[test]
     fn it_glides_in_and_forgets_when_it_is_not_wanted() {
         let mut view = SteadyView::default();
-        let lean = Seen { camera: [0.0, 0.1, 0.7], body: NORTH, view: turned(90.0) };
+        let lean = Seen { camera: [0.0, 0.1, 0.7], body: NORTH, view: turned(90.0), aims: false };
         let first = view.step(Some(lean), DT);
         assert!(first[0].hypot(first[1]) < 0.01, "{first:?}");
         for _ in 0..20 {
@@ -175,5 +186,25 @@ mod tests {
             assert_eq!(view.step(None, DT), [0.0; 3]);
         }
         assert_eq!(view, SteadyView::default());
+    }
+
+    #[test]
+    fn the_place_over_the_feet_is_learnt_apart_for_aiming() {
+        let mut view = SteadyView::default();
+        let place = |aims: bool| if aims { [0.0, 0.26, 0.7] } else { [0.0, 0.1, 0.7] };
+        let mut shown = |aims: bool, frames: usize| {
+            (0..frames).map(|_| {
+                let camera = place(aims);
+                camera[1] + view.step(Some(Seen { camera, body: NORTH, view: NORTH, aims }), DT)[1]
+            }).collect::<Vec<_>>()
+        };
+        shown(false, 200);
+        shown(true, 200);
+        // Both known: half a second later it is there, and stays.
+        for (aims, at) in [(false, 0.1), (true, 0.26), (false, 0.1)] {
+            let seen = shown(aims, 60);
+            assert!(seen[22..].iter().all(|y| (y - at).abs() < 0.005), "{seen:?}");
+            assert!(seen.windows(2).all(|w| (w[0] - w[1]).abs() < 0.02), "{seen:?}");
+        }
     }
 }

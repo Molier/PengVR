@@ -2,9 +2,12 @@
 // kestrel-next 021b70bb (GPL-3.0-or-later): `discover` is upstream's `discover`, `plan` its `plan_with_fists` without
 // the fists, `Wrist` and `Binding` its types of those names (`transform`, `carries`, `place_with_anim_body`).
 // VI-XR changes: no title memory and no logging here; places are relative to the player, not world metres in f32, so
-// they stay exact far from the map's origin. `Binding` keeps a thing where the title's own animation has it in the hand,
-// and `gripping` turns the hand so that the gun's barrel goes along the controller: the rule of bvrmods/larp-vr
-// crates/larp-hle/src/{arms,aimtarget}.rs at 69cf12bb (GPL-3.0), in place of upstream's fixed place in the palm.
+// they stay exact far from the map's origin. The barrel goes along the controller: the rule of bvrmods/larp-vr
+// crates/larp-hle/src/{arms,aimtarget}.rs at 69cf12bb (GPL-3.0). `Binding` learns a held thing once and keeps it, as
+// upstream's `place_with_anim_body` at 96845cc; it keeps it in the bone the thing hangs on and not in the wrist, and
+// `gripping` turns that bone onto the controller with the same frame's pose: the rule (no text) of jokinclown1's
+// gta6-vr-mod src/vrprobe.c at 7f11c8d, "the gun keeps one hold in the hand" (`gh_ffq`). `support` puts the other hand
+// where the animation has it on the gun: the rule (no text) of REFramework's RE8VR.cpp at d8f215ac.
 //! The player's two arms in the title's model-space bones: which bones they are, where each goes when the wrists are
 //! at the hands, and how a held thing goes with them.
 //!
@@ -22,9 +25,14 @@ pub type Bone = [f32; 12];
 
 /// From the wrist to the controller's grip point, ahead (`grip_target`).
 const GRIP: f32 = 0.07;
-/// How much of what the animation does to a held thing is taken with each frame, as bvrmods/larp-vr's `GRIP_EASE`: its
-/// sway is not seen, a gun being drawn arrives within a second or two.
-const EASE: f32 = 0.03;
+/// So many frames a held thing's place is the mean of; then it is kept.
+const LEARN: u32 = 60;
+/// A kept place is learnt anew when the title has the thing this much elsewhere (metres, degrees) for so many frames.
+const ELSEWHERE: (f32, f32, u32) = (0.01, 2.0, 30);
+/// How far from the wrist the bone of a grip can be to be the palm's.
+const PALM: core::ops::RangeInclusive<f32> = 0.02..=0.16;
+/// How far from the gun hand's grip the animation can have the other hand for it to be on the gun.
+const SUPPORT_M: f32 = 0.75;
 
 fn sub(a: V, b: V) -> V {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -301,6 +309,45 @@ pub struct Wrist {
     rotation: Q,
     delta: Q,
     bones: [u64; 64],
+    /// The bones that go with it as the animation has them, from the wrist.
+    hand: Vec<(usize, Joint)>,
+}
+
+/// A bone in another one's space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Joint {
+    turn: Q,
+    at: V,
+}
+
+impl Joint {
+    fn of(bone: Bone) -> Self {
+        Self { turn: qnorm(orientation(bone)), at: position(bone) }
+    }
+
+    /// `self`, which is in the same space as `parent`, in `parent`'s.
+    fn within(self, parent: Self) -> Self {
+        let back = conj(parent.turn);
+        Self { turn: qnorm(qmul(back, self.turn)), at: qrot(back, sub(self.at, parent.at)) }
+    }
+
+    /// `self`, which is in `parent`'s space, in the one `parent` is in.
+    fn out_of(self, parent: Self) -> Self {
+        Self { turn: qnorm(qmul(parent.turn, self.turn)), at: add(parent.at, qrot(parent.turn, self.at)) }
+    }
+
+    pub fn from_origin(&self) -> f32 {
+        length(self.at)
+    }
+}
+
+/// Skeleton bone `inner` in bone `outer`'s space, as the animation has both.
+pub fn between(poses: &[Bone], map: &[i16], inner: usize, outer: usize) -> Option<Joint> {
+    let at = |i: usize| {
+        let bone = *poses.get(usize::try_from(*map.get(i)?).ok()?)?;
+        valid(bone).then(|| Joint::of(bone))
+    };
+    Some(at(inner)?.within(at(outer)?))
 }
 
 /// The bones to change, as places in `poses` and their new values, for the wrists to be at `targets` (left, right);
@@ -368,7 +415,9 @@ pub fn plan_with(
             rotation: goal.rotation,
             delta: turns[2],
             bones: [0; 64],
+            hand: Vec::with_capacity(32),
         };
+        let animated_wrist = Joint::of(joints[2]);
         for &(i, mut part) in &arm.members {
             if part == 2 && i < 4096 {
                 wrist.bones[i / 64] |= 1u64 << (i % 64);
@@ -381,6 +430,9 @@ pub fn plan_with(
             let mut bone = poses[idx];
             if !valid(bone) {
                 return None;
+            }
+            if part == 2 {
+                wrist.hand.push((i, Joint::of(bone).within(animated_wrist)));
             }
             let p = position(bone);
             if part < 2 && i != s && i != e {
@@ -482,6 +534,8 @@ pub fn plan_with(
                 if i < 4096 {
                     w.bones[i / 64] |= 1u64 << (i % 64);
                 }
+                let wrist = Joint { turn: qnorm(qmul(conj(w.delta), w.rotation)), at: w.from };
+                w.hand.push((i, Joint::of(poses[idx]).within(wrist)));
                 changes.push((idx, bone));
             }
         }
@@ -493,6 +547,12 @@ impl Wrist {
     /// Whether the skeleton's `bone` goes with this hand.
     pub fn carries(&self, bone: usize) -> bool {
         bone < 4096 && self.bones[bone / 64] & (1u64 << (bone % 64)) != 0
+    }
+
+    /// Where one of its bones is now, in model space: the hand of the pose it was made for, put at the target.
+    fn joint(&self, bone: usize) -> Option<Joint> {
+        let (_, joint) = self.hand.iter().find(|(i, _)| *i == bone)?;
+        Some(joint.out_of(Joint { turn: self.rotation, at: self.to }))
     }
 
     /// How far a place in model space is from where the animation has the wrist.
@@ -517,54 +577,90 @@ pub struct Held {
     pub at: V,
 }
 
-/// Where a held thing sits in the hand: in the wrist's own space, as the title's animation has it, eased.
+/// Where a held thing sits in the hand: in the space of the bone the title hangs it on, learnt once and kept. The
+/// animation tips that bone in the hand between carrying and aiming, and the thing not at all in it.
 #[derive(Clone, Copy, Debug)]
 pub struct Binding {
+    bone: usize,
     /// The thing's turn: +x its first axis (a gun's barrel), +y its third (up), +z right of them, as a hand's target.
-    turn: Q,
-    at: V,
+    grip: Joint,
     /// How long its three axes are.
     size: V,
+    /// Frames it is the mean of, and frames since the title had it there.
+    learnt: u32,
+    off: u32,
 }
 
 impl Binding {
-    /// `held` in the animated hand; `None` when it is not held or its axes are none.
-    fn seen(wrist: &Wrist, held: &Held) -> Option<Self> {
+    /// `held` in `bone` of the animated hand; `None` when it is not held or its axes are none.
+    fn seen(wrist: &Wrist, bone: usize, held: &Held) -> Option<Self> {
         let posed = wrist.moved(held)?;
-        let back = conj(wrist.rotation);
         let size = posed.axes.map(length);
         let ahead = normalize(posed.axes[0])?;
         let right = normalize(cross3(&ahead, &posed.axes[2]))?;
-        let turn = qnorm(qmul(back, qfrom_columns(&ahead, &cross3(&right, &ahead), &right)));
-        let at = qrot(back, sub(posed.at, wrist.to));
-        turn.iter().chain(&at).chain(&size).all(|x| x.is_finite()).then_some(Self { turn, at, size })
+        let thing = Joint { turn: qfrom_columns(&ahead, &cross3(&right, &ahead), &right), at: posed.at };
+        let grip = thing.within(wrist.joint(bone)?);
+        let finite = grip.turn.iter().chain(&grip.at).chain(&size).all(|x| x.is_finite());
+        finite.then_some(Self { bone, grip, size, learnt: 1, off: 0 })
     }
 
     /// Where `held`, as the animation has it, goes: along with the hand, its axes as the hand was turned for.
     /// `learn`: this is the frame's first sample of the grip; the title places a thing several times in one.
-    pub fn place(slot: &mut Option<Self>, wrist: &Wrist, held: &Held, learn: bool) -> Option<Held> {
-        let now = Self::seen(wrist, held)?;
+    pub fn place(slot: &mut Option<Self>, wrist: &Wrist, bone: usize, held: &Held, learn: bool) -> Option<Held> {
+        let now = Self::seen(wrist, bone, held)?;
         let b = slot.get_or_insert(now);
-        let near = if dot4(&b.turn, &now.turn) < 0.0 { now.turn.map(|x| -x) } else { now.turn };
-        let ease = if learn { EASE } else { 0.0 };
-        b.turn = qnorm(std::array::from_fn(|i| b.turn[i] + (near[i] - b.turn[i]) * ease));
-        b.at = add(b.at, scale(sub(now.at, b.at), ease));
         b.size = now.size;
-        let turn = qmul(wrist.rotation, b.turn);
+        if learn {
+            b.learn(&now.grip);
+        }
+        let Joint { turn, at } = b.grip.out_of(wrist.joint(bone)?);
         // Its own axes: the first, the second to the left of it, the third up.
         let axes = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
-        let placed = Held {
-            axes: std::array::from_fn(|i| scale(qrot(turn, axes[i]), b.size[i])),
-            at: add(wrist.to, qrot(wrist.rotation, b.at)),
-        };
+        let placed = Held { axes: std::array::from_fn(|i| scale(qrot(turn, axes[i]), b.size[i])), at };
         placed.axes.as_flattened().iter().chain(&placed.at).all(|x| x.is_finite()).then_some(placed)
     }
 
-    /// The hand's target for the thing's barrel, and not the fingers, to go along `aim`; the hand turns about the grip.
-    pub fn gripping(&self, aim: WristTarget) -> WristTarget {
-        let rotation = qnorm(qmul(aim.rotation, conj(self.turn)));
-        let ahead = |q: Q| qrot(q, [GRIP, 0.0, 0.0]);
-        WristTarget { wrist: sub(add(aim.wrist, ahead(aim.rotation)), ahead(rotation)), rotation }
+    fn learn(&mut self, now: &Joint) {
+        let same = dot4(&self.grip.turn, &now.turn);
+        let (far, tipped, frames) = ELSEWHERE;
+        let elsewhere = length(sub(now.at, self.grip.at)) > far || 2.0 * same.abs().min(1.0).acos().to_degrees() > tipped;
+        self.off = if elsewhere { self.off + 1 } else { 0 };
+        if self.learnt >= LEARN {
+            if self.off < frames {
+                return;
+            }
+            (self.learnt, self.off) = (3, 0);
+        }
+        self.learnt += 1;
+        let share = 1.0 / self.learnt as f32;
+        let near = if same < 0.0 { now.turn.map(|x| -x) } else { now.turn };
+        self.grip.turn = qnorm(std::array::from_fn(|i| self.grip.turn[i] + (near[i] - self.grip.turn[i]) * share));
+        self.grip.at = add(self.grip.at, scale(sub(now.at, self.grip.at), share));
+    }
+
+    /// The skeleton's bone it hangs on.
+    pub fn bone(&self) -> usize {
+        self.bone
+    }
+
+    /// The hand's target for the thing's barrel, and not the fingers, to go along `aim`, with the grip in the
+    /// controller. `palm`: the bone it hangs on from the wrist ([`between`]), of the pose the target is for.
+    pub fn gripping(&self, aim: WristTarget, palm: &Joint) -> WristTarget {
+        let rotation = qnorm(qmul(qmul(aim.rotation, conj(self.grip.turn)), conj(palm.turn)));
+        let point = add(aim.wrist, qrot(aim.rotation, [GRIP, 0.0, 0.0]));
+        let from_wrist = if PALM.contains(&length(palm.at)) { palm.at } else { [GRIP, 0.0, 0.0] };
+        WristTarget { wrist: sub(point, qrot(rotation, from_wrist)), rotation }
+    }
+
+    /// Where the other hand goes to be on the thing as the animation has it, with the gun hand at `gripping`'s target.
+    /// `other`: the other wrist from the bone the thing hangs on; `None` when the animation has it elsewhere.
+    pub fn support(gripping: &WristTarget, palm: &Joint, other: &Joint) -> Option<WristTarget> {
+        if !(length(other.at) < SUPPORT_M) {
+            return None;
+        }
+        let wrist = Joint { turn: gripping.rotation, at: gripping.wrist };
+        let Joint { turn, at } = other.out_of(palm.out_of(wrist));
+        turn.iter().chain(&at).all(|x| x.is_finite()).then_some(WristTarget { wrist: at, rotation: turn })
     }
 }
 
@@ -713,45 +809,89 @@ mod tests {
         assert!(elbows.iter().all(|&e| length(sub(e, elbows[0])) < 2e-3), "{elbows:?}");
     }
 
+    /// The fixture's right hand with a grip bone (34, 2 cm from the wrist) and a gun on it, both tipped in the hand.
+    fn tipped(degrees: f32) -> (Vec<Bone>, Held) {
+        let (_, mut poses, _) = fixture();
+        let (s, c) = (degrees.to_radians() * 0.5).sin_cos();
+        let turn = [0.0, -s, 0.0, c];
+        poses[34][..4].copy_from_slice(&turn);
+        poses[34][5] += 0.05;
+        // Along the hand, 40 degrees up in the grip, its side twice as long.
+        let (s, c) = 40f32.to_radians().sin_cos();
+        let axes = [[c, 0., s], [0., 2., 0.], [-s, 0., c]].map(|v| qrot(turn, v));
+        let at = add(position(poses[34]), qrot(turn, [0.05, 0.0, 0.02]));
+        (poses, Held { axes, at })
+    }
+
     #[test]
-    fn a_gun_stays_in_the_grip_and_its_barrel_goes_along_the_controller() {
+    fn a_gun_does_not_move_in_the_hand_when_the_animation_goes_from_carrying_to_aiming() {
         let (parents, poses, map) = fixture();
         let rig = discover(&parents, &poses, &map).unwrap();
-        let posed = |goal| {
-            let mut wrists = [None, None];
-            plan(&rig, &parents, &poses, &map, [None, Some(goal)], &mut wrists).unwrap();
-            wrists[1].take().unwrap()
-        };
-        // The animated hand's axes are the model's, so a barrel along +x is along the hand.
-        let gun = Held { axes: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], at: [0.30, 0.32, 1.15] };
-        let mut slot = None;
-        let first = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &gun, true).unwrap();
-        close(first.axes[0], [0., 1., 0.]);
-        // As far from the wrist as the title has it.
-        assert!((length(sub(first.at, [0.1, 0.37, 1.25])) - length(sub(gun.at, [0.25, 0.3, 1.15]))).abs() < 1e-3);
-        // The clip sways the gun; in the hand hardly any of it is seen, and a lasting move is.
-        let swayed = Held { at: [0.31, 0.33, 1.16], ..gun };
-        let mut second = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &swayed, true).unwrap();
-        assert!(length(sub(first.at, second.at)) < 0.0015);
-        let again = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &swayed, false).unwrap();
-        close(again.at, second.at);
-        for _ in 0..150 {
-            second = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &swayed, true).unwrap();
-        }
-        close(sub(second.at, first.at), [0.01, 0.01, 0.01]);
-        assert!(Binding::place(&mut None, &posed(ahead([0.1, 0.37, 1.25])), &Held { at: [3., 0., 0.], ..gun }, true).is_none());
-
-        // A gun that lies 40 degrees up in the hand: the hand goes down by it, and the barrel along the controller.
-        let (s, c) = 40f32.to_radians().sin_cos();
-        let tipped = Held { axes: [[c, 0., s], [0., 2., 0.], [-s, 0., c]], at: gun.at };
         let aim = ahead([0.1, 0.37, 1.25]);
+        let point = add(aim.wrist, qrot(aim.rotation, [GRIP, 0., 0.]));
+        let mut slot: Option<Binding> = None;
+        let mut first = None;
+        for frame in 0..200 {
+            // Carried, then tipped 25 degrees over 20 frames; and the title's matrix one frame late now and then.
+            let tip = |frame: i32| 25.0 * ((frame - 100) as f32 / 20.0).clamp(0.0, 1.0);
+            let (poses, gun) = tipped(tip(frame));
+            let palm = between(&poses, &map, 34, 33).unwrap();
+            let goal = slot.map_or(aim, |b| b.gripping(aim, &palm));
+            let mut wrists = [None, None];
+            let changes = plan(&rig, &parents, &poses, &map, [None, Some(goal)], &mut wrists).unwrap();
+            let placed = Binding::place(&mut slot, wrists[1].as_ref().unwrap(), 34, &gun, true).unwrap();
+            if frame == 0 {
+                continue;
+            }
+            close(placed.axes[0], qrot(aim.rotation, [1., 0., 0.]));
+            close(placed.axes[2], qrot(aim.rotation, [0., 1., 0.]));
+            assert!((length(placed.axes[1]) - 2.0).abs() < 1e-3);
+            close(placed.at, first.get_or_insert(placed).at);
+            // The bone the fingers close around is in the controller, and the gun where it hangs on it.
+            let grip = changes.iter().find(|&&(i, _)| i == 34).unwrap().1;
+            close(position(grip), point);
+            close(placed.at, add(position(grip), qrot(orientation(grip), [0.05, 0., 0.02])));
+        }
+        assert!(Binding::place(&mut None, &{
+            let mut wrists = [None, None];
+            plan(&rig, &parents, &poses, &map, [None, Some(aim)], &mut wrists).unwrap();
+            wrists[1].take().unwrap()
+        }, 34, &Held { at: [3., 0., 0.], ..tipped(0.0).1 }, true).is_none());
+    }
+
+    #[test]
+    fn a_kept_place_ignores_a_late_frame_and_is_learnt_anew_when_the_title_moves_the_thing() {
+        let (_, gun) = tipped(0.0);
+        let there = Joint { turn: [0., 0., 0., 1.], at: gun.at };
+        let mut b = Binding { bone: 34, grip: there, size: [1.; 3], learnt: LEARN, off: 0 };
+        let moved = Joint { at: add(gun.at, [0.05, 0., 0.]), ..there };
+        for frame in 0..200 {
+            b.learn(if frame % 3 == 0 { &moved } else { &there });
+        }
+        assert_eq!(b.grip, there);
+        for _ in 0..200 {
+            b.learn(&moved);
+        }
+        assert!(length(sub(b.grip.at, moved.at)) < 0.01);
+    }
+
+    #[test]
+    fn the_other_hand_goes_where_the_animation_has_it_on_the_gun() {
+        let (poses, gun) = tipped(10.0);
+        let (parents, _, map) = fixture();
+        let rig = discover(&parents, &poses, &map).unwrap();
+        let palm = between(&poses, &map, 34, 33).unwrap();
+        let other = between(&poses, &map, 3, 34).unwrap();
+        let mut wrists = [None, None];
+        let aim = ahead([0.1, 0.37, 1.25]);
+        plan(&rig, &parents, &poses, &map, [None, Some(aim)], &mut wrists).unwrap();
         let mut slot = None;
-        Binding::place(&mut slot, &posed(aim), &tipped, true).unwrap();
-        let hand = slot.unwrap().gripping(aim);
-        let placed = Binding::place(&mut slot, &posed(hand), &tipped, true).unwrap();
-        close(placed.axes[0], qrot(aim.rotation, [1., 0., 0.]));
-        close(placed.axes[2], qrot(aim.rotation, [0., 1., 0.]));
-        assert!((length(placed.axes[1]) - 2.0).abs() < 1e-3);
-        close(add(hand.wrist, qrot(hand.rotation, [GRIP, 0., 0.])), add(aim.wrist, qrot(aim.rotation, [GRIP, 0., 0.])));
+        Binding::place(&mut slot, wrists[1].as_ref().unwrap(), 34, &gun, true).unwrap();
+        let goal = slot.unwrap().gripping(aim, &palm);
+        let left = Binding::support(&goal, &palm, &other).unwrap();
+        // As far from the gun hand as in the animation.
+        let apart = length(sub(position(poses[3]), position(poses[33])));
+        assert!((length(sub(left.wrist, goal.wrist)) - apart).abs() < 1e-3);
+        assert!(Binding::support(&goal, &palm, &Joint { at: [0.8, 0., 0.], ..other }).is_none());
     }
 }

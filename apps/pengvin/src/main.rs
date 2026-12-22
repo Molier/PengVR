@@ -40,6 +40,7 @@ mod upscaler_replay;
 mod tree_lod;
 mod vignette;
 mod vr_arms;
+mod vr_shots;
 mod vr_camera;
 mod vr_place;
 
