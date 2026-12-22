@@ -69,6 +69,7 @@ pengvin_core::choices!(open Output {
     Output::Size(3200, 2000) => "3200 × 2000",
     Output::Size(3840, 2400) => "3840 × 2400",
     Output::Size(3840, 2560) => "3840 × 2560",
+    Output::Size(4608, 3072) => "4608 × 3072",
     Output::Size(2560, 1080) => "2560 × 1080",
     Output::Size(3440, 1440) => "3440 × 1440",
     Output::Size(5120, 1440) => "5120 × 1440",
@@ -147,7 +148,7 @@ pub fn common_sizes(aspect: f32) -> &'static [(u32, u32)] {
         .map_or(&[], |&(_, sizes)| sizes)
 }
 
-pub const SUPPORTED: &str = "a listed resolution, an even 16:10 (768 to 3840 wide), 3:2 (1280 to 3840 wide), ultrawide (720 to 2160 high, at most 7680 wide), or a headset's shape (1280 to 3840 wide, at most 2560 high, 1.15 to 1.5 times as wide as high)";
+pub const SUPPORTED: &str = "a listed resolution, an even 16:10 (768 to 3840 wide), 3:2 (1280 to 3840 wide), ultrawide (720 to 2160 high, at most 7680 wide), or a headset's shape (1280 to 4608 wide, at most 3072 high, 1.15 to 1.5 times as wide as high)";
 
 pub fn supported(size: (u32, u32)) -> bool {
     MODES.contains(&size) || native_tall(size) || headset_shape(size) || wide(size) || COMMON_SIZES.iter().any(|(_, sizes)| sizes.contains(&size))
@@ -163,14 +164,16 @@ pub fn three_by_two((width, height): (u32, u32)) -> bool {
 }
 
 /// Between nearly square and 3:2, as both eyes of a headset together see: a wider picture is drawn for nobody. Only by
-/// name: a monitor of such a shape gets what it got before ([`automatic_output`]).
+/// name: a monitor of such a shape gets what it got before ([`automatic_output`]). 3:2 itself is [`three_by_two`]'s up to
+/// its width; beyond, up to the size whose middle is as dense as an eye's image of 3036, it is only a headset's.
 pub fn headset_shape((width, height): (u32, u32)) -> bool {
-    (1280..=3840).contains(&width)
-        && height <= 2560
+    let (wide, high) = (u64::from(width) * 2, u64::from(height) * 3);
+    (1280..=4608).contains(&width)
+        && height <= 3072
         && width.is_multiple_of(2)
         && height.is_multiple_of(2)
         && u64::from(width) * 100 >= u64::from(height) * 115
-        && u64::from(width) * 2 < u64::from(height) * 3
+        && (wide < high || wide == high && width > 3840)
 }
 
 /// Wider than 16:9 by more than 1% (21:9, 32:9); the title lays its UI out at 3840x2160 for it and the host keeps the UI at 16:9, centred.
@@ -1005,12 +1008,15 @@ mod tests {
 
     #[test]
     fn a_headset_shape_lies_between_nearly_square_and_three_by_two() {
-        for size in [(3072, 2560), (3200, 2560), (2400, 2000), (1536, 1280)] {
+        for size in [(3072, 2560), (3200, 2560), (2400, 2000), (1536, 1280), (3840, 2800), (4224, 2816), (4608, 3072)] {
             assert!(headset_shape(size) && supported(size) && !native_tall(size), "{size:?}");
         }
-        for size in [(2560, 2560), (3840, 2560), (3073, 2560), (3840, 2800), (1024, 800)] {
+        for size in [(2560, 2560), (3840, 2560), (3073, 2560), (4800, 3200), (4608, 2592), (1024, 800)] {
             assert!(!headset_shape(size), "{size:?}");
         }
+        // The largest still fits the title's own allocator for its render targets.
+        let (pool_mb, _) = crate::pool_sizes::sized(4608 * 3072).unwrap();
+        assert!(pool_mb <= crate::pool_sizes::POOL_2_LARGEST_MB);
     }
 
     #[test]
