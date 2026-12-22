@@ -37,7 +37,9 @@ pub mod arbiter;
 pub mod bindings;
 pub mod bridge;
 pub mod door;
+pub mod feel;
 pub mod gesture;
+pub mod gloves;
 pub mod grab;
 pub mod handedness;
 pub mod handoff;
@@ -49,8 +51,10 @@ pub mod release;
 pub mod reload;
 pub mod scanner;
 pub mod sector;
+pub mod strike;
 pub mod throw;
 pub mod vr_pad;
+pub mod works;
 
 /// Small vector helpers shared by the modules (plain `[f32; 3]` arrays keep
 /// the crate dependency-free and the layout explicit).

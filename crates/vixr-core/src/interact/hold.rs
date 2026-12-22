@@ -94,10 +94,7 @@ pub enum CarryState {
     /// Fewer than two hands on it yet: it does not move.
     Waiting,
     /// Carried: the hands' midpoint and the unit line from left to right.
-    Carried {
-        middle: [f32; 3],
-        across: [f32; 3],
-    },
+    Carried { middle: [f32; 3], across: [f32; 3] },
     /// Both hands opened close enough together: throw it.
     Thrown,
     /// One hand stayed: set it down.
@@ -125,9 +122,7 @@ impl TwoHandCarry {
             }
             _ if !self.lifted => CarryState::Waiting,
             [None, None] => {
-                let in_time = self
-                    .first_open
-                    .is_none_or(|t| now - t <= TWO_HAND_THROW_S);
+                let in_time = self.first_open.is_none_or(|t| now - t <= TWO_HAND_THROW_S);
                 *self = Self::default();
                 if in_time {
                     CarryState::Thrown
@@ -152,7 +147,12 @@ impl TwoHandCarry {
 /// `radius` in front of the plane (it slides with the real hand). `point` and `normal` come from a probe toward the
 /// real hand; the normal faces the player's side. Returns the shown position and how far it is from the real one
 /// (more than [`DETACH_M`] with a thing in hand: drop it).
-pub fn clip_to_wall(real: [f32; 3], point: [f32; 3], normal: [f32; 3], radius: f32) -> ([f32; 3], f32) {
+pub fn clip_to_wall(
+    real: [f32; 3],
+    point: [f32; 3],
+    normal: [f32; 3],
+    radius: f32,
+) -> ([f32; 3], f32) {
     let Some(n) = vec3::normalize(normal) else {
         return (real, 0.0);
     };
@@ -225,7 +225,10 @@ mod tests {
     fn the_shown_hand_stays_in_front_of_a_wall() {
         let wall = ([0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
         let (p, sep) = clip_to_wall([0.1, 0.2, -1.3], wall.0, wall.1, 0.04);
-        assert!((p[2] + 0.96).abs() < 1e-6 && (p[0] - 0.1).abs() < 1e-6, "{p:?}");
+        assert!(
+            (p[2] + 0.96).abs() < 1e-6 && (p[0] - 0.1).abs() < 1e-6,
+            "{p:?}"
+        );
         assert!(sep > DETACH_M);
         assert_eq!(clip_to_wall([0.0, 0.0, -0.5], wall.0, wall.1, 0.04).1, 0.0);
     }

@@ -300,10 +300,16 @@ mod tests {
         let far = [one(1, 1.0, 1.0)];
         let near = [one(1, 0.05, 1.0)];
         g.step([Some(1.0), None], &far, 0.0, |_| false);
-        assert_eq!(g.step([Some(1.0), None], &near, 0.2, |_| false).took[0], Some(1));
+        assert_eq!(
+            g.step([Some(1.0), None], &near, 0.2, |_| false).took[0],
+            Some(1)
+        );
         let mut g = Grab::default();
         g.step([Some(1.0), None], &far, 0.0, |_| false);
-        assert_eq!(g.step([Some(1.0), None], &near, 0.3, |_| false).took[0], None);
+        assert_eq!(
+            g.step([Some(1.0), None], &near, 0.3, |_| false).took[0],
+            None
+        );
     }
 
     #[test]
@@ -331,10 +337,16 @@ mod tests {
         let mut g = Grab::default();
         let t = [one(1, 0.0, 1.0)];
         g.step([Some(1.0), None], &t, 0.0, |_| false);
-        assert_eq!(g.step([Some(0.0), None], &t, 1.0, |_| false).dropped[0], Some(1));
+        assert_eq!(
+            g.step([Some(0.0), None], &t, 1.0, |_| false).dropped[0],
+            Some(1)
+        );
         assert_eq!(g.step([Some(1.0), None], &t, 1.1, |_| false).took[0], None);
         g.step([Some(0.0), None], &t, 1.2, |_| false);
-        assert_eq!(g.step([Some(1.0), None], &t, 1.26, |_| false).took[0], Some(1));
+        assert_eq!(
+            g.step([Some(1.0), None], &t, 1.26, |_| false).took[0],
+            Some(1)
+        );
     }
 
     #[test]

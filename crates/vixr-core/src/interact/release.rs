@@ -99,10 +99,7 @@ pub fn aim_toward_gaze(velocity: V3, gaze: V3) -> V3 {
     };
     let p = pitch(gaze) + AIM_PITCH_HAND * (pitch(velocity) - pitch(gaze));
     let yaw = gaze_yaw + wrap(own - gaze_yaw) * share;
-    scale(
-        [yaw.sin() * p.cos(), p.sin(), -yaw.cos() * p.cos()],
-        speed,
-    )
+    scale([yaw.sin() * p.cos(), p.sin(), -yaw.cos() * p.cos()], speed)
 }
 
 #[cfg(test)]

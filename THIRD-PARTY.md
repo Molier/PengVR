@@ -762,6 +762,8 @@ method of egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>,
   commit `f5a2684`, MIT License, Copyright (c) 2026 dariulone), `rust/crates/cvr-ffi/src/mechanics/weapon_combat.rs`.
 - `grab.rs` takes its grip thresholds from Amusingdock25_larp-roomscale-vr (`e5931b8`, GPL-3.0),
   `crates/larp-gpu/src/vr/doors.rs`.
+- `strike.rs` takes PLANCK's (adamhynek, `e5f62cc`, GPL-3.0) hit thresholds and test order, and `feel.rs` HIGGS's
+  (`93bf67b`, GPL-3.0) haptic strengths; numbers only, written anew.
 - `hold.rs` `follow_velocity` is translated from Valve's SteamVR Unity Plugin
   (<https://github.com/ValveSoftware/steamvr_unity_plugin>, commit `056c823`, BSD-3-Clause),
   `Assets/SteamVR/InteractionSystem/Core/Scripts/Hand.cs`. Its licence:
