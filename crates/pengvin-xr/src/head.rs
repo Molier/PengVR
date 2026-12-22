@@ -124,6 +124,35 @@ static SCREEN: Mutex<Screen> = Mutex::new(Screen { eyes: None, source: None });
 /// What the lenses show of each eye's picture: closed outlines, tangents, right and up positive. Empty when not given.
 static OUTLINES: Mutex<[Vec<[f32; 2]>; 2]> = Mutex::new([const { Vec::new() }; 2]);
 static RING: Mutex<Ring> = Mutex::new(Ring::new());
+/// The vertical view angle the title last drew a scope's or the binoculars' picture with, radians; 0 before any.
+static LENS: AtomicU32 = AtomicU32::new(0);
+static LENS_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// The title draws through a scope now, with this vertical view angle in degrees.
+pub fn set_lens(vfov_deg: f32) {
+    LENS.store(vfov_deg.to_radians().to_bits(), Ordering::Relaxed);
+}
+
+/// Whether a 3D picture drawn with `fov_y` radians is a scope's. In the eyes it would be a window as small as its angle,
+/// which magnifies nothing; on the panel it is as large as any flat picture. By the picture's own angle, as it comes
+/// some frames after its camera.
+pub fn through_a_lens(fov_y: f32) -> bool {
+    is_lens(f32::from_bits(LENS.load(Ordering::Relaxed)), fov_y)
+}
+
+/// Whether the picture just handed on is a scope's, on the panel.
+pub fn show_lens(shown: bool) {
+    LENS_SHOWN.store(shown, Ordering::Relaxed);
+}
+
+pub(crate) fn lens_shown() -> bool {
+    LENS_SHOWN.load(Ordering::Relaxed)
+}
+
+fn is_lens(lens: f32, fov_y: f32) -> bool {
+    // A zoom under way changes it from frame to frame.
+    lens > 0.0 && (fov_y - lens).abs() < 0.25 * lens
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -450,6 +479,14 @@ mod tests {
         }
         assert_eq!(on_refresh(1_000, R, 900), 1_000);
         assert_eq!(on_refresh(1_000, 0, 1_234), 1_234, "before the runtime named a period");
+    }
+
+    #[test]
+    fn a_scopes_picture_is_told_by_its_angle() {
+        let [scope, zooming, play] = [18.2f32, 21.8, 92.0].map(f32::to_radians);
+        assert!(!is_lens(0.0, play) && !is_lens(0.0, scope));
+        assert!(is_lens(scope, scope) && is_lens(scope, zooming) && !is_lens(scope, play));
+        assert!(!is_lens(scope, f32::NAN));
     }
 
     #[test]

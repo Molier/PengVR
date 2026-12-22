@@ -313,6 +313,8 @@ fn apply(frame: &mut Frame) {
         if through && (1.0..120.0).contains(&own) {
             frame.vfov = own;
         }
+        head::set_lens(frame.vfov);
+        *SCOPED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), frame.rows[1]));
     }
     let since = *stats.since.get_or_insert_with(Instant::now);
     if since.elapsed().as_secs_f64() < 1.0 {
@@ -332,6 +334,15 @@ fn apply(frame: &mut Frame) {
         held_up_down = ?held, head_yaw = yaw, head_pitch = pitch, head_roll = roll,
         head_at = ?at.map(|at| at.position), title_forward = ?title.rows[1], forward = ?frame.rows[1],
         near = frame.near, body_deg = ?faces().map(f32::to_degrees), in_vehicle = vixr_play::in_vehicle(), "vr.camera: per second");
+}
+
+/// Where a scope's picture looked last, and when.
+static SCOPED: Mutex<Option<(Instant, [f32; 3])>> = Mutex::new(None);
+
+/// The way through the scope the wearer looks through now.
+pub fn scope() -> Option<[f32; 3]> {
+    let seen = *SCOPED.lock().unwrap_or_else(|e| e.into_inner());
+    seen.filter(|(at, _)| at.elapsed().as_millis() < 200).map(|(_, way)| way)
 }
 
 /// The place put into the published frame last, and the title's own that was there.

@@ -176,7 +176,13 @@ impl Resources {
                 return None;
             }
         }
+        let scope = settings.flat_quad && taken.as_ref().is_some_and(|taken| pengvin_xr::head::through_a_lens(taken.values.fov));
+        pengvin_xr::head::show_lens(scope);
         let content = match (&taken, settings.late_split) {
+            // Through a scope: on the panel, where its zoom is one.
+            (Some(_), _) if scope => {
+                Content::Flat { size: source, lost: false }
+            }
             (Some(taken), _) => {
                 pengvin_xr::head::set_source(source);
                 Content::Scene { fov_y: taken.values.fov, head: taken.head }
@@ -239,9 +245,12 @@ impl Resources {
                     record(Warp { cmd, scene, eye, output, target })
                 })
             }
-            (Work::Quad(target), _) => self.draw(ctx, cmd, &[(target, None)], |target, eye, output| {
-                record(Warp { cmd, scene, eye, output, target })
-            }),
+            (Work::Quad(target), taken) => {
+                self.held[slot].extend(taken.map(|taken| Arc::clone(&taken.depth)));
+                self.draw(ctx, cmd, &[(target, None)], |target, eye, output| {
+                    record(Warp { cmd, scene, eye, output, target })
+                })
+            }
             (Work::Eyes(_), None) => Err("eyes without a 3D picture".to_owned()),
         };
         if let Some((plane, target)) = interface {

@@ -367,7 +367,12 @@ pub fn stand(base: Option<&Basis>, eyes: [f32; 4], place: [f32; 4], seen: &head:
 
 static LONG_GUN: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title aims the gun in the hand with the other hand well ahead on it.
+/// Whether the left hand is on the gun.
+pub fn both_hands() -> bool {
+    state(|s| s.support.share > 0.5)
+}
+
+/// Whether the title aims what is in the hand with the other hand well ahead on it.
 pub fn long_gun() -> bool {
     LONG_GUN.load(Ordering::Relaxed)
 }
@@ -858,7 +863,11 @@ mod tests {
         drop(moved);
         assert_eq!(bits(std::hint::black_box(&buffer)), untouched);
         // The whole body under the view, the hands still where they are asked for, and back.
-        state(|s| s.under = [0.0, -0.3, 0.0]);
+        state(|s| {
+            s.under = [0.0, -0.3, 0.0];
+            // A loaded machine can have let them go stale since.
+            s.hands = Some(Hands { when: Instant::now(), ..hands });
+        });
         let moved = move_arms(at, instance + 0x268).expect("the player's body");
         // SAFETY: as above.
         let read = |bone: usize| -> [f32; 3] { std::array::from_fn(|i| unsafe { buffer.as_ptr().add(12 + N * 12 + bone * 12 + 4 + i).read_volatile() }) };

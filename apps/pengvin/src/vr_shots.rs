@@ -45,6 +45,9 @@ fn place(at: usize) -> Option<[f32; 3]> {
 type Kick = &'static [[f32; 3]];
 const HANDGUN: Kick = &[[0., 0., 6.7], [25., 15., 12.], [50., 30.7, 5.6], [75., 20.1, 1.9], [100., 11.9, 0.], [125., 6.4, -0.4],
     [150., 3., -0.5], [200., 0., -0.3], [275., -1.3, 0.2], [425., 0., 0.]];
+/// The handgun's with the other hand on it, as Alyx has it (`b_LowKick`).
+const HANDGUN_BOTH: Kick = &[[0., 0., 0.], [25., 0., 2.7], [50., 7.4, 5.4], [75., 4.8, 2.3], [100., 2.8, -0.2], [125., 1., -1.3],
+    [150., -0.3, -1.4], [200., -1.5, -0.9], [250., -2., -0.2], [325., -1.3, 0.2], [450., 0., 0.]];
 const SHOTGUN: Kick = &[[0., 0., 0.], [29., 117., -3.6], [57., 77.5, 1.1], [86., 46.2, 4.6], [114., 23.1, 5.8], [143., 6.9, 6.4],
     [171., -3., 6.4], [200., -8.4, 5.9], [257., -12.2, 3.2], [314., -9.9, 0.7], [457., 0., 0.]];
 const AUTOMATIC: Kick = &[[0., 0., 0.], [20., 15., 0.2], [50., 8., 0.4], [110., 1.5, 0.1], [120., 0., 0.]];
@@ -53,10 +56,11 @@ const AUTOMATIC: Kick = &[[0., 0., 0.], [20., 15., 0.2], [50., 8., 0.4], [110., 
 const MAGAZINE_AT: usize = 0x11A0;
 
 /// `long`: the title aims it with the other hand well ahead on it. A handgun can hold as few rounds as a shotgun.
-fn kind(magazine: u32, long: bool) -> Kick {
+fn kind(magazine: u32, long: bool, both: bool) -> Kick {
     match magazine {
         1..=8 if long => SHOTGUN,
         21.. => AUTOMATIC,
+        _ if both => HANDGUN_BOTH,
         _ => HANDGUN,
     }
 }
@@ -85,11 +89,12 @@ fn fired(weapon: usize, parameters: usize) -> Option<()> {
     }
     let mut raw = [0; 4];
     let magazine = title_read::read((weapon + MAGAZINE_AT) as u64, &mut raw).then(|| u32::from_le_bytes(raw));
-    *FIRED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), kind(magazine.unwrap_or(0), crate::vr_arms::long_gun())));
+    *FIRED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), kind(magazine.unwrap_or(0), crate::vr_arms::long_gun(), crate::vr_arms::both_hands())));
     let way = pointer(parameters + 0x70).and_then(place).zip(pointer(parameters + 0x78).and_then(place));
     let way = way.map(|(from, to)| std::array::from_fn(|i| to[i] - from[i]));
     let off = way.zip(crate::vr_arms::barrel()).and_then(|(way, barrel)| degrees(way, barrel));
-    tracing::info!(?magazine, off_the_barrel_deg = ?off, metres = ?way.map(|way: [f32; 3]| dot3(&way, &way).sqrt()), "vr.shots: a round of the player's");
+    let off_scope = way.zip(crate::vr_camera::scope()).and_then(|(way, scope)| degrees(way, scope));
+    tracing::info!(?magazine, off_the_barrel_deg = ?off, off_the_scope_deg = ?off_scope, metres = ?way.map(|way: [f32; 3]| dot3(&way, &way).sqrt()), "vr.shots: a round of the player's");
     Some(())
 }
 
@@ -158,12 +163,13 @@ mod tests {
     #[test]
     fn each_kind_of_gun_kicks_at_once_and_comes_to_rest() {
         for magazine in [6, 17, 30, 0] {
-            let kick = kind(magazine, magazine == 6);
+            let kick = kind(magazine, magazine == 6, magazine == 0);
             assert!(kick.array_windows().all(|[a, b]| a[0] < b[0]));
             assert_eq!([-1.0, 460.0, f32::NAN].map(|ms| kick_at(kick, ms)), [[0.0; 2]; 3]);
         }
-        assert_eq!(kick_at(kind(8, false), 25.0), [15.0, 12.0]);
-        assert!(kick_at(kind(6, true), 29.0)[0] > 100.0 && kick_at(kind(30, true), 119.0)[0] < 1.0);
+        assert_eq!(kick_at(kind(8, false, false), 25.0), [15.0, 12.0]);
+        assert_eq!(kick_at(kind(8, false, true), 50.0), [7.4, 5.4]);
+        assert!(kick_at(kind(6, true, false), 29.0)[0] > 100.0 && kick_at(kind(30, true, false), 119.0)[0] < 1.0);
     }
 
     #[test]

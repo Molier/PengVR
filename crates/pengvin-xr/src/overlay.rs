@@ -254,6 +254,19 @@ impl Overlay {
         layers
     }
 
+    /// The dot in the middle of a scope's picture at `panel`: that is where the title aims through one, and it draws
+    /// no crosshair there. As long as the dot is asked for and the hand aims, as over a 3D picture.
+    pub fn in_scope<'a>(
+        &'a self,
+        space: &'a xr::Space,
+        panel: ([f32; 4], [f32; 3]),
+        away: f32,
+    ) -> Option<xr::CompositionLayerQuad<'a, G>> {
+        marks().dot.filter(|dot| dot.drawn && dot.at.elapsed() < STALE)?;
+        // Smaller than over play: the scope's picture is magnified and the dot is not.
+        Some(self.quad(0, space, panel, [away * DOT_WIDE * 0.5; 2]))
+    }
+
     /// The batteries that are asked for, at the lower corners of the interface's panel at `panel`, `wide` by `high` metres.
     pub fn on_panel<'a>(
         &'a self,

@@ -145,7 +145,14 @@ impl Frames {
         let scene = matches!(shown.backdrop, Backdrop::Views { .. });
         let aim = if scene { overlay::aimed() } else { None };
         let mut layers = shown.panel.as_ref().map_or_else(Vec::new, |panel| panel.layers(place.pose(), &spaces.room, aim));
+        let mut ahead = xr::Posef::IDENTITY;
+        ahead.position.z = -crate::interface::AWAY;
         if let Some(over) = over {
+            if let (Backdrop::Quad { on_panel, .. }, true) = (&shown.backdrop, head::lens_shown()) {
+                let (space, pose) = if *on_panel { (&spaces.room, place.pose()) } else { (&spaces.head, ahead) };
+                let Pose { orientation, position } = Pose::from(pose);
+                layers.extend(over.in_scope(space, (orientation, position), crate::interface::AWAY));
+            }
             if scene {
                 layers.extend(over.layers(&spaces.room, &spaces.head));
             }
@@ -166,8 +173,6 @@ impl Frames {
                 &layers,
             ),
             Backdrop::Quad { chain, extent, size, on_panel } => {
-                let mut ahead = xr::Posef::IDENTITY;
-                ahead.position.z = -crate::interface::AWAY;
                 let (space, pose) = if *on_panel { (&spaces.room, place.pose()) } else { (&spaces.head, ahead) };
                 frame::end_quad(stream, state, blend, space, chain, *extent, pose, *size, &layers)
             }
