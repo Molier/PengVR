@@ -345,6 +345,8 @@ struct Input {
     haptic: xr::Action<xr::Haptic>,
     sides: [Side; 2],
     local: xr::Space,
+    /// Where the eyes look, against the head's own space (`[vr] gaze_log`).
+    gaze: Option<(xr::Action<xr::Posef>, xr::Space, xr::Space)>,
     dpad: bool,
     tell_profile: bool,
     /// The batteries were read then.
@@ -364,6 +366,37 @@ struct Stats {
     last: Raw,
     /// Vibrations sent, and the last one's strength and pitch, by hand.
     buzzes: [(u32, f32, f32); 2],
+    looks: Looks,
+}
+
+/// Where the eyes looked, for the log: how often it was told, and the farthest each way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Looks {
+    /// Asked, with a tracker at work, and with a direction.
+    asked: u32,
+    active: u32,
+    seen: u32,
+    /// Tangents: right and up are positive.
+    least: [f32; 2],
+    most: [f32; 2],
+}
+
+impl Looks {
+    const NONE: Self = Self { asked: 0, active: 0, seen: 0, least: [f32::MAX; 2], most: [f32::MIN; 2] };
+
+    fn add(&mut self, tangent: [f32; 2]) {
+        self.seen += 1;
+        for i in 0..2 {
+            self.least[i] = self.least[i].min(tangent[i]);
+            self.most[i] = self.most[i].max(tangent[i]);
+        }
+    }
+}
+
+/// The gaze's -Z as tangents of the head's space; none for eyes turned beyond what a lens shows.
+fn gaze_tangent(orientation: [f32; 4]) -> Option<[f32; 2]> {
+    let [x, y, z] = vixr_core::fovea::gaze::rotate_quat(orientation, [0.0, 0.0, -1.0]);
+    (z < -0.15 && x.is_finite() && y.is_finite()).then(|| [x / -z, y / -z])
 }
 
 impl Stats {
@@ -377,11 +410,14 @@ impl Stats {
             lost: [0; 2],
             last: Raw::default(),
             buzzes: [(0, 0.0, 0.0); 2],
+            looks: Looks::NONE,
         }
     }
 }
 
 static WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `[vr] gaze_log`; it comes with the controllers, whose action set it is part of.
+static GAZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static INPUT: Mutex<Option<Input>> = Mutex::new(None);
 
 fn lock() -> MutexGuard<'static, Option<Input>> {
@@ -391,6 +427,11 @@ fn lock() -> MutexGuard<'static, Option<Input>> {
 /// Asks for the controllers; before the session is made.
 pub fn want() {
     WANTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Asks for the eyes' direction too, for the log.
+pub fn want_gaze() {
+    GAZE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether controllers are asked for. Without them the picture goes on: a failure is told and that is all.
@@ -542,6 +583,27 @@ impl Input {
         if taken.is_empty() {
             return Err(XrError::Unsupported("no controller profile was taken"));
         }
+        // As larp-vr binds it (egali-larp-vr, crates/larp-gpu/src/vr/openxr.rs, GPL-3.0).
+        let gaze = if GAZE.load(std::sync::atomic::Ordering::Acquire) {
+            let bound = instance.exts().ext_eye_gaze_interaction.ok_or("the runtime has no eye tracking").and_then(|_| {
+                let look = set.create_action::<xr::Posef>("gaze", "Gaze", &[]).map_err(|_| "no action")?;
+                let at = |p| instance.string_to_path(p).map_err(|_| "no path");
+                let binding = [xr::Binding::new(&look, at("/user/eyes_ext/input/gaze_ext/pose")?)];
+                instance
+                    .suggest_interaction_profile_bindings(at("/interaction_profiles/ext/eye_gaze_interaction")?, &binding)
+                    .map_err(|_| "the runtime does not take the binding")?;
+                Ok(look)
+            });
+            match bound {
+                Ok(look) => Some(look),
+                Err(why) => {
+                    tracing::warn!(why, "vr.gaze: none");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // Once a session: a second action set must be named here too.
         session.attach_action_sets(&[&set]).map_err(call("xrAttachSessionActionSets"))?;
         let side = |i: usize| -> Result<Side, XrError> {
@@ -557,7 +619,17 @@ impl Input {
                 battery: None,
             })
         };
-        tracing::info!(profiles = ?taken, "vr.input: controllers bound");
+        let gaze = match gaze {
+            Some(look) => {
+                let at = look
+                    .create_space(session, xr::Path::NULL, xr::Posef::IDENTITY)
+                    .map_err(call("xrCreateActionSpace"))?;
+                let view = session::create_reference_space(session, xr::ReferenceSpaceType::VIEW)?;
+                Some((look, at, view))
+            }
+            None => None,
+        };
+        tracing::info!(profiles = ?taken, gaze = gaze.is_some(), "vr.input: controllers bound");
         Ok(Self {
             sides: [side(LEFT)?, side(RIGHT)?],
             local: session::create_reference_space(session, xr::ReferenceSpaceType::LOCAL)?,
@@ -568,6 +640,7 @@ impl Input {
             squeeze,
             stick,
             haptic,
+            gaze,
             dpad: false,
             tell_profile: true,
             batteries: None,
@@ -621,12 +694,31 @@ impl Input {
         }
         self.stats.active += u32::from(active);
         self.stats.last = raw;
+        self.look();
         if active && std::mem::take(&mut self.tell_profile) {
             self.profile();
             raw.dpad = self.dpad;
         }
         self.report();
         active.then_some(raw)
+    }
+
+    /// Notes where the eyes look at the time of the next frame.
+    fn look(&mut self) {
+        let (Some((action, space, view)), Some(time)) = (&self.gaze, head::target_ns()) else { return };
+        let looks = &mut self.stats.looks;
+        looks.asked += 1;
+        // Without it a runtime may give a pose that is only the head's.
+        if !action.is_active(&self.session, xr::Path::NULL).unwrap_or(false) {
+            return;
+        }
+        looks.active += 1;
+        let Ok(at) = space.locate(view, xr::Time::from_nanos(time)) else { return };
+        if at.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+            && let Some(tangent) = gaze_tangent(Pose::from(at.pose).orientation)
+        {
+            looks.add(tangent);
+        }
     }
 
     fn profile(&mut self) {
@@ -776,6 +868,11 @@ impl Input {
             buttons = format_args!("{:#x}", r.buttons), triggers = ?r.triggers, squeezes = ?r.squeezes, sticks = ?r.sticks,
             touches = format_args!("{:#x}", r.touches), feels = r.feels, buzzes = ?s.buzzes,
             "vr.input: per second");
+        if s.looks.asked > 0 {
+            let l = s.looks;
+            let seen = (l.seen > 0).then_some([l.least, l.most]);
+            tracing::info!(asked = l.asked, active = l.active, seen = l.seen, from_to = ?seen, "vr.gaze: per second, tangents right and up");
+        }
         self.stats = Stats { last: r, ..Stats::new() };
     }
 }
@@ -783,6 +880,26 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gaze_is_told_in_tangents_of_the_head() {
+        let turned = |deg: f32, axis: usize| {
+            let (s, c) = (deg.to_radians() * 0.5).sin_cos();
+            let mut q = [0.0, 0.0, 0.0, c];
+            q[axis] = s;
+            gaze_tangent(q)
+        };
+        // A turn to the left about +Y, and one up about +X.
+        let [x, y] = turned(20.0, 1).unwrap();
+        assert!((x + 20f32.to_radians().tan()).abs() < 1e-5 && y.abs() < 1e-6, "{x} {y}");
+        let [x, y] = turned(10.0, 0).unwrap();
+        assert!(x.abs() < 1e-6 && (y - 10f32.to_radians().tan()).abs() < 1e-5, "{x} {y}");
+        assert_eq!(turned(100.0, 1), None);
+        let mut looks = Looks::NONE;
+        looks.add([0.1, -0.2]);
+        looks.add([-0.3, 0.0]);
+        assert_eq!((looks.seen, looks.least, looks.most), (2, [-0.3, -0.2], [0.1, 0.0]));
+    }
 
     #[test]
     fn the_frames_controllers_have_every_gamepad_button() {

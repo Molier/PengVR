@@ -159,6 +159,9 @@ pub fn install(bound: Bindings) {
     let Some(play) = asked() else { return };
     let _ = BINDINGS.set(bound);
     input::want();
+    if play.gaze_log {
+        input::want_gaze();
+    }
     if play.fine_haptics {
         haptics::tap();
     }

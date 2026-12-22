@@ -77,6 +77,8 @@ pub struct VrPlay {
     pub interface_deg: f32,
     /// The hand aims only with a finger on its trigger; else the head does.
     pub trigger_ready: bool,
+    /// Logs where the eyes look (`XR_EXT_eye_gaze_interaction`).
+    pub gaze_log: bool,
     /// The gun hand's trigger fires at the weapon's own break.
     pub trigger_break: bool,
     /// The title's haptic track and trigger effects on the controllers, not only its two motors.
