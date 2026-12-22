@@ -7,7 +7,7 @@ Run it with [the staged plan](RUN-PLAN-CAMERA.md). The present path is in [XR-PR
 
 | Setting | Default | What |
 |---|---|---|
-| `camera_fov` | `title` | `eyes`: every title camera draws as wide as both eyes see |
+| `camera_fov` | `title` | `eyes`: every title camera draws as wide as both eyes see. `whole`: all they see, see [XR-QUALITY.md](XR-QUALITY.md) |
 | `camera_margin_deg` | 3 | degrees drawn beyond that on each side |
 | `head_pose` | `off` | `rotation`, or `full` with position. Needs `late_split = "sbs"` |
 | `camera_base` | `level` | what the head is added to: heading, `pitch` (heading and pitch), `full` (roll too) |
@@ -82,7 +82,7 @@ symmetric view. Choice: hold the full **width**, and let the output's shape deci
 | 2640x1760 | 4.65 (+26 %) | 104 | 100 % / 87 % |
 | 1600x1200 | 1.92 (-48 %) | 111 | 100 % / 92 % |
 
-2400x1600 is the one to end on. PengVIn's validator (`resolution::supported`) takes any even 3:2
+For `eyes`. The settings to use now are in [XR-QUALITY.md](XR-QUALITY.md). PengVIn's validator (`resolution::supported`) takes any even 3:2
 size from 1280 to 3840 wide and 4:3 only up to 1600x1200. It takes nothing square, which would hold
 everything. That needs work on the title's UI layout and was not attempted.
 Below the picture the wearer sees black. A wider view also draws more objects. That is unmeasured.
@@ -108,7 +108,6 @@ Zoom does nothing in the headset: angles are true, so a narrow view would only b
   the lean. Its fix writes that global. Not ported.
 - Only the scene plane goes to the quad. With frame generation on, the title's UI is separate and
   missing. Keep frame generation off.
-- The warp samples without filtering, so turned pictures can shimmer.
 - The hook calls the OpenXR runtime (`xrLocateSpace`) on one of the title's own threads. Whether that
   thread's stack is large enough for the runtime is unknown. A crash there shows from stage c3 on.
 

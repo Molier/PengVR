@@ -13,7 +13,7 @@ cannot establish that the compositor displayed good stereo.
 | `openxr = "on"`, `late_split = "sbs"` | Centre | X2, one stereo projection per eligible present |
 
 With XR on, `eye2` and `wiggle` also give X1 only. Use those diagnostics with XR off.
-Set `late_split_ipd_mm` to the wearer's IPD (default 63). The shift clamp
+Set `late_split_ipd_mm` to 0 for the headset's own eye distance (default 63). The shift clamp
 `late_split_max_px` is in centre pixels (96, hard limit 256). Use `late_split_holes = "mark"`
 for magenta misses or `"fill"` for the far-side estimate. Keep frame generation off.
 
@@ -69,7 +69,7 @@ The run plan keeps the stock launcher and its default isolation intact.
    Uncovered rays stay black. A narrow title FOV may look like a small floating picture.
    No FOV override, edge stretch or invented peripheral detail. Assumes parallel eye axes.
 4. Decode PQ/BT.2020 or sRGB to linear SDR, then blit each result to an sRGB swapchain.
-   One RGBA16F scratch is reused serially. At the 2048 long-edge cap that costs at most
+   One RGBA16F scratch is reused serially. The cap is 3072 now, see [XR-QUALITY.md](XR-QUALITY.md). At the earlier 2048 it cost at most
    32 MiB for square eyes, plus 16 MiB per square runtime image and, for six R32 depth
    slots at 2.06 MP, about 47 MiB. Runtime image count and transient replacement vary.
    Separate UI and host overlays remain on the mirror. Baked UI can warp.
