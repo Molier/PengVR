@@ -259,7 +259,7 @@ impl Resources {
                 };
                 let known = plate.as_ref().map(|[made, _]| made.view);
                 self.held[slot].extend(plate.into_iter().flatten());
-                let finer = taken.inset.as_ref().and_then(|inset| {
+                let finer = taken.inset.as_ref().filter(|_| in_turn(settings.inset_compare_s)).and_then(|inset| {
                     self.finish(ctx, cmd, slot, scene, source, inset)
                         .inspect_err(|error| {
                             static ONCE: OnceLock<()> = OnceLock::new();
@@ -404,6 +404,20 @@ fn copy(ctx: &VkContext, cmd: VkCommandBuffer, from: VkImage, target: &Target) {
     // SAFETY: a recording command buffer; both images live past its fence and the structures through the call.
     unsafe { (ctx.dev.cmd_copy_image2)(cmd, &info) };
     barrier(ctx, cmd, &[layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)]);
+}
+
+/// Whether the inset is shown now: always, or every other `seconds` to compare.
+fn in_turn(seconds: f32) -> bool {
+    if !(seconds > 0.0) {
+        return true;
+    }
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static SHOWN: AtomicU64 = AtomicU64::new(u64::MAX);
+    let turn = (START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() / seconds) as u64;
+    if SHOWN.swap(turn, Ordering::Relaxed) != turn {
+        tracing::info!(shown = turn.is_multiple_of(2), "vr.inset: compared");
+    }
+    turn.is_multiple_of(2)
 }
 
 impl Frame {

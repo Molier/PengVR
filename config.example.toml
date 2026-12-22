@@ -52,6 +52,7 @@
 # inset_density = 23             # how fine, pixels a degree at the middle, at most three times what the title draws; default: 23
 # inset_blend_deg = 4            # its soft edge, degrees; default: 4
 # inset_gaze = true              # it goes where the eyes look, where the headset shares that; default: false, the middle
+# inset_compare_s = 3            # shows the view with it and without it in turn, seconds each; default: 0, always with it
 # late_split_ipd_mm = 63         # eye distance in millimetres, 0 for the headset's own with openxr; default: 63
 # late_split_max_px = 96         # largest per-eye shift searched, output pixels (max 256); default: 96
 # camera_fov = "eyes"            # with openxr: "title" (its own), "eyes" (as wide as both eyes see), "whole" (all both eyes see; use a 3:2 output and head_pose) or "lens" (all the lenses show; an output like 3072x2560 and head_pose); default: "title"

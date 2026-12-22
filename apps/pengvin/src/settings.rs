@@ -1168,6 +1168,9 @@ pengvin_core::section! {
         #[title = "Sharp part follows the eyes"]
         #[help = "Where the headset tracks the eyes and shares it; else, and while the gaze is lost, the part stays in the middle. Needs controllers."]
         pub inset_gaze: bool = false,
+        #[title = "Compare the sharp part (seconds)"]
+        #[help = "Shows the view with the finer part and without it in turn, this many seconds each; 0 always shows it."]
+        pub inset_compare_s: f32 = 0.0,
         #[title = "Late split eye distance (mm)"]
         #[help = "Distance between the eyes in millimetres; each eye moves half of it from the centre view. 0 takes the headset's own with openxr."]
         pub late_split_ipd_mm: f32 = 63.0,
@@ -2242,6 +2245,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         inset_density: s.vr.inset_density,
         inset_blend_deg: s.vr.inset_blend_deg,
         inset_gaze: s.vr.inset_gaze,
+        inset_compare_s: s.vr.inset_compare_s,
         late_split_ipd_mm: s.vr.late_split_ipd_mm,
         late_split_max_px: s.vr.late_split_max_px,
         camera_fov: s.vr.camera_fov,

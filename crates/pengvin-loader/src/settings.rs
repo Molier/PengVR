@@ -42,6 +42,8 @@ pub struct Settings {
     pub inset_density: f32,
     pub inset_blend_deg: f32,
     pub inset_gaze: bool,
+    /// To compare: with and without it in turn, this many seconds each; 0 always shows it.
+    pub inset_compare_s: f32,
     /// Eye distance, millimetres; 0 means the default.
     pub late_split_ipd_mm: f32,
     /// Search clamp, output pixels; 0 means the default.
