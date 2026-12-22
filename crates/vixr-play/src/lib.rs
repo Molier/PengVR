@@ -33,7 +33,7 @@ use vixr_core::comfort::turn::vignette_amount;
 pub use vixr_core::interact::bindings::{self, Bindings};
 use vixr_core::interact::ads::{self, AdsState, SightType};
 use vixr_core::interact::bindings::{Binder, CONTROLS, LEFT_GRIP, LEFT_TRIGGER, Latch, Mode};
-use vixr_core::interact::gesture::{Crouch, Swing};
+use vixr_core::interact::gesture::{Crouch, Magazine, Swing};
 use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_S};
 use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
 use vixr_core::motion::holster::{BodyFrame, DEFAULT_ZONES, Event, Holsters};
@@ -124,6 +124,7 @@ struct Pad {
     wheel_sent: (f32, f32),
     crouch: Crouch,
     swings: [Swing; 2],
+    magazine: Magazine,
     /// The gun is at an eye.
     sights: AdsState,
     sights_at: f32,
@@ -258,7 +259,7 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
         };
         let aims = ready || s.pad.sights.active || !seated && s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
         let by_hand = hands[gun].filter(|_| aims).and_then(|hand| {
-            let support = hands[other].filter(|_| play.two_handed && s.grips[other]);
+            let support = hands[other].filter(|_| play.two_handed && s.grips[other] && !s.pad.magazine.in_hand());
             let ray = Ray {
                 from: fit.into_title(hand.aim.position),
                 orientation: hand.aim.orientation,
@@ -379,7 +380,7 @@ pub fn pad() -> Option<ControllerState> {
     };
     let wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed);
     let menu = in_menu();
-    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch || play.sight || play.steer_deg > 0.0 { input::hands() } else { [None; 2] };
+    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch || play.sight || play.reload_hand || play.steer_deg > 0.0 { input::hands() } else { [None; 2] };
     let now = clock();
     let mode = match (menu, wheel) {
         (true, _) => Mode::Menu,
@@ -616,7 +617,7 @@ impl State {
     /// The title's buttons for kneeling and for a swing of an empty hand.
     fn gestures(&mut self, play: &VrPlay, hands: &[Option<Hand>; 2], free: bool, recentred: bool, now: f32) -> u32 {
         const PRESS: f32 = 0.10;
-        if !play.kneel && !play.punch {
+        if !play.kneel && !play.punch && !play.reload_hand {
             return 0;
         }
         let head = head::sample(true).map(|sample| sample.recentred.position);
@@ -644,6 +645,22 @@ impl State {
                 tracing::info!(side, speed, "vr.play: a swing hits");
                 self.pad.gesture_until[1] = now + PRESS;
             }
+        }
+        let (gun, other) = sides(play);
+        let gun_out = play.reload_hand && free && self.holds.unwrap_or(self.armed);
+        let pair = hands[gun].zip(hands[other]).filter(|_| gun_out).map(|(gun, other)| {
+            let turn = |v| qrot(gun.aim.orientation, v);
+            (std::array::from_fn(|i| other.grip.position[i] - gun.grip.position[i]), turn([0.0, 0.0, -1.0]), turn([0.0, -1.0, 0.0]))
+        });
+        let had = self.pad.magazine.in_hand();
+        if self.pad.magazine.step(pair, self.grips[other], now) {
+            tracing::info!("vr.play: a magazine goes in");
+            input::pulse(other, 0.7, 160.0, Duration::from_millis(40));
+            input::pulse(gun, 0.5, 120.0, Duration::from_millis(40));
+            // X reloads while a gun is out (jokinclown1's vrprobe.c, larp-vr's window combat), and hits without one.
+            self.pad.gesture_until[1] = now + PRESS;
+        } else if !had && self.pad.magazine.in_hand() {
+            input::pulse(other, 0.4, 200.0, Duration::from_millis(25));
         }
         let [crouch, melee] = self.pad.gesture_until.map(|until| now < until);
         (if crouch { button::B } else { 0 }) | (if melee { button::X } else { 0 })

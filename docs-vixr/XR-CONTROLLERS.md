@@ -64,6 +64,7 @@ All need `controllers = true`. Without them the controllers work as [XR-INPUT.md
 | `sight` | false | the gun held before an eye (its sights within 5.5 cm of the eye's line) presses the title's aim until it leaves; a view narrower than 20 degrees, a scope's, is shown on the flat panel |
 | `steady` | false | shows pairs at an even number of the headset's refreshes, about half its rate: the hands and the world move evenly instead of two refreshes, then one |
 | `reach` | 1.0 | how much longer or shorter the character's reach is than the wearer's; the calibration sets it |
+| `reload_hand` | false | with a gun out: the other hand's grip closed at the belt (30 cm or more below the gun hand) and brought to the gun within 4 s presses X, which reloads |
 | `punch` | false | without a weapon, a swing of a hand ahead at 2.2 m/s or more presses melee, at most every 0.65 s |
 | `gaze_log` | false | writes once a second how far the eyes looked each way, where the runtime tracks them |
 | `trigger_ready` | false | with `aim = "hand"`: the gun follows the hand while a finger rests on its trigger or the title aims, and for 0.7 s after; otherwise the look follows the head |
