@@ -10,7 +10,7 @@ use openxr as xr;
 use vixr_core::stereo::orient::{angle_deg, dst_to_src};
 
 use crate::head::{self, Pose, Rendered};
-use crate::{G, SessionStateMachine, XrError, frame, host::Binding, session, swapchain, views};
+use crate::{G, SessionStateMachine, XrError, frame, input, host::Binding, session, swapchain, views};
 
 /// The longest side of any image drawn into: the headset's recommended 3036 fits.
 pub const MAX_SIDE: u32 = 3072;
@@ -233,6 +233,7 @@ impl Binding {
         let space = session::create_reference_space(&session, xr::ReferenceSpaceType::VIEW)?;
         let local = session::create_reference_space(&session, xr::ReferenceSpaceType::LOCAL)?;
         head::start(&session)?;
+        input::start(&session);
         tracing::info!(?queue, "vr.openxr: session created on host Vulkan device");
         Ok(Display {
             eyes: None,
@@ -264,6 +265,7 @@ impl Display {
     pub fn disable(&mut self, error: impl std::fmt::Display) {
         if !self.disabled {
             crate::host::fallback(error);
+            input::stop();
             head::stop();
             self.disabled = true;
         }
@@ -305,6 +307,7 @@ impl Display {
                     head::space_changed();
                     self.last = None;
                 }
+                xr::Event::InteractionProfileChanged(_) => input::profile_changed(),
                 xr::Event::InstanceLossPending(_) => {
                     return Err(XrError::Unsupported("instance loss pending"));
                 }
@@ -575,7 +578,8 @@ impl Display {
 
 impl Drop for Display {
     fn drop(&mut self) {
-        // Its spaces keep the session, which must go before the host's Vulkan device.
+        // Their spaces keep the session, which must go before the host's Vulkan device.
+        input::stop();
         head::stop();
     }
 }

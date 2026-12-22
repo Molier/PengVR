@@ -11,6 +11,7 @@
 //! Module map:
 //! - [`host`]: optional Vulkan binding and flat fallback.
 //! - [`head`]: the head pose a title frame is drawn with, up to its submission.
+//! - [`input`]: the controllers: buttons, sticks, both hands' poses, haptics.
 //! - [`present`]: host frame lifecycle and eye targets.
 //! - [`error`]: the crate's error type.
 //! - [`instance`]: runtime discovery, extension enumeration, `xrCreateInstance`, system.
@@ -26,6 +27,7 @@ pub mod error;
 pub mod frame;
 pub mod head;
 pub mod host;
+pub mod input;
 pub mod present;
 pub mod instance;
 pub mod refresh;
@@ -57,4 +59,5 @@ pub const WANTED_EXTENSIONS: &[&str] = &[
     "XR_FB_foveation_configuration",
     "XR_FB_swapchain_update_state",
     "XR_META_recommended_layer_resolution",
+    input::FRAME_EXTENSION,
 ];

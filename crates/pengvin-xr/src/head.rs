@@ -200,6 +200,29 @@ pub fn sample(moves: bool) -> Option<Sample> {
     })
 }
 
+/// The time a frame drawn now should be shown, while the headset shows us.
+pub(crate) fn target_ns() -> Option<i64> {
+    let tracker = lock(&TRACKER);
+    let t = tracker.as_ref()?;
+    let (at, display_ns) = t.clock?;
+    let since = at.elapsed();
+    (since <= CLOCK_STALE).then(|| display_ns + since.as_nanos() as i64 + t.lead.0)
+}
+
+/// The recentred origin in LOCAL: its level heading and its place. `None` before the first head pose.
+pub fn center() -> Option<Pose> {
+    let tracker = lock(&TRACKER);
+    let t = tracker.as_ref()?;
+    Some(Pose { orientation: t.center.heading?, position: t.origin })
+}
+
+/// Takes the next head pose as the new centre.
+pub fn recentre() {
+    if let Some(t) = lock(&TRACKER).as_mut() {
+        t.recentre = true;
+    }
+}
+
 /// The last frames' poses, by the near plane each camera was given.
 struct Ring {
     slots: [Option<(u32, Rendered)>; SLOTS],
