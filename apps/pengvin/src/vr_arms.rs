@@ -163,6 +163,8 @@ struct State {
     found: Option<Found>,
     wrists: [Option<Posed>; 2],
     holds: [Hold; 2],
+    /// Things near a hand that stayed where the title has them, told once each.
+    left: Vec<(u32, i16, i16)>,
     two_handed: TwoHandGrip,
     support: Support,
     /// For hands that lose tracking and find it again, and when they were last asked for.
@@ -623,7 +625,8 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
         let known = hold.bound.iter().position(|b| b.key == key);
         if !ours && known.is_none() {
             // The first-person arms can have a handle of their own: near the animated wrist in three poses is held.
-            if own < 0 || parent == u32::MAX || parent == handle || !(posed.wrist.from_animation(as_given.at) < 0.18) {
+            // What hangs on the hand by its own origin (`own` < 0: the phone, a magazine) counts too.
+            if parent == u32::MAX || parent == handle || !(posed.wrist.from_animation(as_given.at) < 0.18) {
                 return None;
             }
             hold.candidates.retain(|(_, at, _)| at.elapsed() < Duration::from_millis(400));
@@ -663,6 +666,15 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
     let placed = placed.or_else(|| (ours && under != [0.0; 3]).then_some(as_given));
     let Some(placed) = placed else {
         HELD_LEFT.fetch_add(1, Ordering::Relaxed);
+        state(|s| {
+            let near = s.wrists.each_ref().map(|w| w.as_ref().map_or(9.0, |w| w.wrist.from_animation(as_given.at)));
+            let key = (handle, key.2, own);
+            if near.iter().any(|&m| m < 0.45) && s.left.len() < 24 && !s.left.contains(&key) {
+                s.left.push(key);
+                let carried = s.wrists.each_ref().map(|w| w.as_ref().is_some_and(|w| w.wrist.carries(bone)));
+                tracing::info!(bone, own, ?near, ?carried, ours, direct = parent == owner, "vr.arms: a thing near a hand is left where it was");
+            }
+        });
         return None;
     };
     HELD_MOVED.fetch_add(1, Ordering::Relaxed);

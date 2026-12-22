@@ -23,6 +23,8 @@ const RECENTRE_S: f32 = 0.7;
 pub const TAP_S: f32 = 0.12;
 /// This far from where it opened the wheel, a hand points at a slot fully, metres.
 const WHEEL_REACH_M: f32 = 0.10;
+/// A stick pushed less than this is back in its middle.
+const REST: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Controls {
@@ -60,6 +62,8 @@ pub struct Shaper {
     menu_since: Option<f32>,
     menu_until: f32,
     wheel_from: Option<[f32; 2]>,
+    /// The right stick pointed at a slot and has not been back near its middle since.
+    spent: bool,
 }
 
 impl Shaper {
@@ -78,9 +82,15 @@ impl Shaper {
             out.sticks[0] = crate::motion::steer::walk(c.sticks[0], left);
         }
         if ctx.wheel {
+            self.spent = true;
             self.point(ctx.hand, &mut out.sticks[1]);
         } else {
             self.wheel_from = None;
+            // The push that chose a slot is not also a turn, a look or the phone.
+            self.spent &= c.sticks[1][0].hypot(c.sticks[1][1]) > REST;
+            if self.spent {
+                out.sticks[1] = [0.0; 2];
+            }
             if ctx.steering {
                 let [x, y] = std::mem::take(&mut out.sticks[1]);
                 if x.abs() >= y.abs() {
@@ -160,6 +170,19 @@ mod tests {
         let up = Controls { sticks: [[0.0; 2], [0.1, 0.9]], ..Controls::default() };
         assert_eq!(s.step(&up, &on, 0.0).buttons, UP);
         assert_eq!(s.step(&Controls { dpad: true, ..up }, &on, 0.0).buttons, 0);
+    }
+
+    #[test]
+    fn the_push_that_chose_a_slot_does_nothing_after_the_wheel() {
+        let mut s = Shaper::default();
+        let foot = Context { steering: true, ..Context::default() };
+        let pushed = |x, y| Controls { sticks: [[0.0; 2], [x, y]], ..Controls::default() };
+        s.step(&pushed(0.0, 1.0), &Context { wheel: true, ..foot }, 0.0);
+        assert_eq!(s.step(&pushed(0.0, 1.0), &foot, 0.1), Shaped::default());
+        assert_eq!(s.step(&pushed(1.0, 0.0), &foot, 0.2), Shaped::default());
+        s.step(&pushed(0.1, 0.1), &foot, 0.3);
+        assert_eq!(s.step(&pushed(1.0, 0.0), &foot, 0.4).turn, 1.0);
+        assert_eq!(s.step(&pushed(0.0, 1.0), &foot, 0.5).buttons, UP);
     }
 
     #[test]

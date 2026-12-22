@@ -26,6 +26,10 @@ pub type Bone = [f32; 12];
 
 /// From the wrist to the controller's grip point, ahead (`grip_target`).
 const GRIP: f32 = 0.07;
+/// A thing that goes further than this in the hand from one frame to the next is being taken out, metres.
+const STILL_M: f32 = 0.0008;
+/// After so many frames it is held whatever it does.
+const DRAWN: u32 = 240;
 /// So many frames a held thing's place is the mean of; then it is kept.
 const LEARN: u32 = 60;
 /// A kept place is learnt anew when the title has the thing this much elsewhere (metres, degrees) for so many frames.
@@ -635,6 +639,9 @@ pub struct Binding {
     off: u32,
     /// It is the aiming pose's, which is the one to keep: carried, the title has the gun elsewhere in the hand.
     aimed: bool,
+    /// The frame's before: while a gun is drawn it goes about in the hand, and no mean of that is a hold.
+    last: Joint,
+    frames: u32,
 }
 
 impl Binding {
@@ -647,7 +654,7 @@ impl Binding {
         let thing = Joint { turn: qfrom_columns(&ahead, &cross3(&right, &ahead), &right), at: posed.at };
         let grip = thing.within(wrist.joint(bone)?);
         let finite = grip.turn.iter().chain(&grip.at).chain(&size).all(|x| x.is_finite());
-        finite.then_some(Self { bone, grip, size, learnt: 1, off: 0, aimed: false })
+        finite.then_some(Self { bone, grip, size, learnt: 1, off: 0, aimed: false, last: grip, frames: 0 })
     }
 
     /// Where `held`, as the animation has it, goes: along with the hand, its axes as the hand was turned for.
@@ -668,6 +675,12 @@ impl Binding {
     }
 
     fn learn(&mut self, now: &Joint, aims: bool) {
+        let before = std::mem::replace(&mut self.last, *now);
+        self.frames = self.frames.saturating_add(1);
+        if self.frames < DRAWN && self.learnt < LEARN && !self.aimed && !aims && length(sub(now.at, before.at)) > STILL_M {
+            (self.grip, self.learnt, self.off) = (*now, 1, 0);
+            return;
+        }
         if self.aimed && !aims {
             self.off = 0;
             return;
@@ -923,7 +936,7 @@ mod tests {
     fn a_kept_place_ignores_a_late_frame_and_is_learnt_anew_when_the_title_moves_the_thing() {
         let (_, gun) = tipped(0.0);
         let there = Joint { turn: [0., 0., 0., 1.], at: gun.at };
-        let mut b = Binding { bone: 34, grip: there, size: [1.; 3], learnt: LEARN, off: 0, aimed: false };
+        let mut b = Binding { bone: 34, grip: there, size: [1.; 3], learnt: LEARN, off: 0, aimed: false, last: there, frames: 0 };
         let moved = Joint { at: add(gun.at, [0.05, 0., 0.]), ..there };
         for frame in 0..200 {
             b.learn(if frame % 3 == 0 { &moved } else { &there }, false);
@@ -943,6 +956,28 @@ mod tests {
             b.learn(&moved, false);
         }
         assert_eq!(b.grip, aimed);
+    }
+
+    #[test]
+    fn the_way_out_of_the_holster_is_no_part_of_the_hold() {
+        let (_, gun) = tipped(0.0);
+        let at = |x: f32| Joint { turn: [0., 0., 0., 1.], at: add(gun.at, [x, 0., 0.]) };
+        let mut b = Binding { bone: 34, grip: at(0.1), size: [1.; 3], learnt: 1, off: 0, aimed: false, last: at(0.1), frames: 0 };
+        for frame in 0..50 {
+            let now = at(0.1 - 0.002 * frame as f32);
+            b.learn(&now, false);
+            assert_eq!(b.grip, now);
+        }
+        for _ in 0..70 {
+            b.learn(&at(0.0), false);
+        }
+        assert!(length(sub(b.grip.at, at(0.0).at)) < 1e-4 && b.learnt == LEARN);
+        // One that never comes to rest is held all the same.
+        let mut b = Binding { learnt: 1, frames: 0, ..b };
+        for frame in 0..400 {
+            b.learn(&at(0.004 * (frame % 2) as f32), false);
+        }
+        assert_eq!(b.learnt, LEARN);
     }
 
     #[test]
