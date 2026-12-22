@@ -35,6 +35,7 @@ use vixr_core::interact::gesture::{Crouch, Swing};
 use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_S};
 use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
 use vixr_core::motion::holster::{BodyFrame, DEFAULT_ZONES, Event, Holsters};
+use vixr_core::motion::wheel::{WheelPoint, WheelSteering, wheel_gamepad_axis};
 use vixr_core::motion::steer::{self, Flick, Lead, Ray, Steer, wrap};
 use vixr_core::stereo::orient::qrot;
 
@@ -109,6 +110,10 @@ struct Pad {
     idle: Option<IdleKeepalive>,
     nudge: f32,
     nudge_until: f32,
+    /// The wheel in the hands: held, and what it sent last with its time.
+    wheel: WheelSteering,
+    wheel_held: bool,
+    wheel_sent: (f32, f32),
     crouch: Crouch,
     swings: [Swing; 2],
     /// The title's crouch and melee are pressed until then.
@@ -333,7 +338,7 @@ pub fn pad() -> Option<ControllerState> {
     };
     let wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed);
     let menu = in_menu();
-    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch { input::hands() } else { [None; 2] };
+    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch || play.steer_deg > 0.0 { input::hands() } else { [None; 2] };
     let now = clock();
     let mode = match (menu, wheel) {
         (true, _) => Mode::Menu,
@@ -396,6 +401,11 @@ pub fn pad() -> Option<ControllerState> {
         shaped.recentre |= bound.recentre;
         if play.holsters && raw.dpad && context.steering {
             shaped.buttons |= s.holster(&raw, hands[gun], gun, now);
+        }
+        if let Some(axis) = s.wheel(&play, &hands, mode == Mode::Vehicle, now)
+            && shaped.sticks[0][0].abs() < 0.3
+        {
+            shaped.sticks[0][0] = axis;
         }
         shaped.buttons |= s.gestures(&play, &hands, mode == Mode::Foot && context.steering, shaped.recentre, now);
         s.turn_body(&play, shaped.turn);
@@ -525,6 +535,37 @@ impl State {
         } else {
             0
         }
+    }
+
+    /// The left stick's sideways value from the hands on a car's wheel: taken by both grips, held while one of them is.
+    fn wheel(&mut self, play: &VrPlay, hands: &[Option<Hand>; 2], vehicle: bool, now: f32) -> Option<f32> {
+        /// The stick's own dead middle, which the title takes no turn from: a guess, not measured.
+        const DEAD: f32 = 0.12;
+        const GAP_S: f32 = 1.0;
+        let grips = self.grips;
+        let pad = &mut self.pad;
+        let held = vehicle && play.steer_deg > 0.0 && (grips == [true; 2] || pad.wheel_held && grips != [false; 2]);
+        if std::mem::replace(&mut pad.wheel_held, held) != held {
+            tracing::info!(held, "vr.play: hands on the wheel");
+        }
+        if !held {
+            pad.wheel.reset();
+            return None;
+        }
+        let missing = (0..2).any(|side| grips[side] && hands[side].is_none());
+        if missing {
+            // A gap in the tracking: the wheel stays where it is, for a while.
+            return (now - pad.wheel_sent.1 < GAP_S).then_some(pad.wheel_sent.0);
+        }
+        let point = |side: usize| hands[side].map_or(WheelPoint::default(), |hand| {
+            let [x, y, _] = hand.grip.position;
+            WheelPoint { x, y }
+        });
+        let which = u8::from(grips[RIGHT]) | u8::from(grips[LEFT]) << 1;
+        let turn = pad.wheel.update(which, point(RIGHT), point(LEFT), 0.19, play.steer_deg, 2.0, f32::NAN, f32::NAN);
+        let axis = wheel_gamepad_axis(turn, DEAD, 1.0);
+        pad.wheel_sent = (axis, now);
+        Some(axis)
     }
 
     /// The title's buttons for kneeling and for a swing of an empty hand.
@@ -725,6 +766,30 @@ mod tests {
         // Looking left, what was ahead is on the right.
         let [x, y] = beside(&hand, std::f32::consts::FRAC_PI_2);
         assert!((x - 1.0).abs() < 1e-5 && (y - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hands_turned_to_the_right_steer_to_the_right_until_let_go() {
+        let mut s = State { grips: [true; 2], ..State::default() };
+        let play = VrPlay { steer_deg: 90.0, ..VrPlay::default() };
+        let at = |deg: f32| {
+            let (sin, cos) = deg.to_radians().sin_cos();
+            [-0.2f32, 0.2].map(|x| {
+                let pose = head::Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [x * cos, -0.3 - x * sin, -0.4] };
+                Some(Hand { aim: pose, grip: pose })
+            })
+        };
+        assert_eq!(s.wheel(&play, &at(0.0), true, 0.0), Some(0.0));
+        let half = s.wheel(&play, &at(45.0), true, 0.01).unwrap();
+        assert!((0.5..0.6).contains(&half), "{half}");
+        assert_eq!(s.wheel(&play, &[None; 2], true, 0.02), Some(half), "a gap");
+        s.grips = [false; 2];
+        assert_eq!(s.wheel(&play, &at(45.0), true, 0.03), None);
+        s.grips = [true, false];
+        assert_eq!(s.wheel(&play, &at(0.0), true, 0.04), None, "one hand does not take it");
+        s.grips = [true; 2];
+        assert_eq!(s.wheel(&play, &at(0.0), false, 0.05), None, "on foot");
+        assert_eq!(s.wheel(&VrPlay::default(), &at(0.0), true, 0.06), None);
     }
 
     #[test]

@@ -1222,6 +1222,9 @@ pengvin_core::section! {
         #[title = "Arms at the hands"]
         #[help = "In first person on foot, the player's own arms and the gun are drawn where the controllers are. Reloads and other hand animations are then not seen. Needs controllers, and aim = hand or head; not with left_handed."]
         pub arms: bool = false,
+        #[title = "Steer by hand (degrees)"]
+        #[help = "In a vehicle, gripping with both hands takes hold of a wheel in the air and turning them steers; this many degrees are full lock, 15 to 180. 0 leaves steering to the left stick, which always wins when pushed. 100 is a start."]
+        pub steer_deg: f32 = 0.0,
         #[title = "Kneel to crouch"]
         #[help = "In first person on foot, going down 30 cm crouches and coming up again stands up; the view goes down only as far as the head. Needs head_pose = full, and aim = hand or head."]
         pub kneel: bool = false,
@@ -2212,6 +2215,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             interface_deg: s.vr.interface_deg,
             trigger_ready: s.vr.trigger_ready,
             arms: s.vr.arms,
+            steer_deg: s.vr.steer_deg,
             kneel: s.vr.kneel,
             punch: s.vr.punch,
             gaze_log: s.vr.gaze_log,
