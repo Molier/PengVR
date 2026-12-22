@@ -79,8 +79,8 @@ impl Second {
         let f = |i: usize| f32::from_bits(settings[i]);
         let (render, picture, fov_y) = (title.render_size, title.upscale_size, f(7));
         let wanted = pengvin_loader::settings::settings();
+        // A scene's narrow lens is fine as it is. The context stays for the picture after it: making one takes a frame.
         let Some(shape) = maths::shape(render, picture, fov_y, wanted.inset_deg, wanted.inset_density) else {
-            retired.extend(self.retire());
             return Ok(None);
         };
         let key = Key { shape, fsr3, generation: models::generation() };

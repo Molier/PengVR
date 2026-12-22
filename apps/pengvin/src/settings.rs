@@ -1155,7 +1155,7 @@ pengvin_core::section! {
         pub look_beside_mm: f32 = 0.0,
         #[title = "Sharp where you look"]
         #[help = "Upscales a part of the view a second time, finer than the rest: the middle, or where the eyes look with inset_gaze. Needs openxr with late_split sbs, and AMD's upscaler."]
-        pub inset: bool = false,
+        pub inset: bool = true,
         #[title = "Sharp part (degrees)"]
         #[help = "How wide the finer part is, 20 to 100. Wider costs more."]
         pub inset_deg: f32 = 50.0,
@@ -3072,7 +3072,7 @@ mod tests {
         assert_eq!(loader.late_split_holes, LateSplitHoles::Fill);
         assert_eq!(loader.late_split_fill, LateSplitFill::Smear);
         assert_eq!(loader.look_beside_mm, 0.0);
-        assert!(!loader.inset && !loader.inset_gaze);
+        assert!(loader.inset && !loader.inset_gaze);
         assert_eq!(loader.late_split_ipd_mm, 63.0);
         assert_eq!(loader.late_split_max_px, 96);
         for (text, want) in [
@@ -3088,7 +3088,7 @@ mod tests {
             assert_eq!(loader_settings(&child).0.late_split, want, "{text}");
         }
         let mut settings = Settings::default();
-        for text in ["vr.late_split_holes=mark", "vr.late_split_fill=mirror", "vr.look_beside_mm=42", "vr.inset=true", "vr.inset_deg=40", "vr.inset_gaze=true", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128"] {
+        for text in ["vr.late_split_holes=mark", "vr.late_split_fill=mirror", "vr.look_beside_mm=42", "vr.inset=false", "vr.inset_deg=40", "vr.inset_gaze=true", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128"] {
             let flag = Flag::set(text).expect("vr.late_split_* flag parses");
             settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
         }
@@ -3096,7 +3096,7 @@ mod tests {
         assert_eq!(loader.late_split_holes, LateSplitHoles::Mark);
         assert_eq!(loader.late_split_fill, LateSplitFill::Mirror);
         assert_eq!(loader.look_beside_mm, 42.0);
-        assert!(loader.inset && loader.inset_gaze && loader.inset_deg == 40.0);
+        assert!(!loader.inset && loader.inset_gaze && loader.inset_deg == 40.0);
         assert_eq!(loader.late_split_ipd_mm, 70.0);
         assert_eq!(loader.late_split_max_px, 128);
     }

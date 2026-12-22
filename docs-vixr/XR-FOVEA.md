@@ -24,12 +24,16 @@ present        inset_post.comp: the finished picture plus the box's extra detail
 - **The eyes.** `inset_gaze` moves the box with `XR_EXT_eye_gaze_interaction`, through the filter of `vixr_core::fovea::gaze`: held
   through a blink, back to the middle when it is lost. No gaze from a worn headset has been seen by this code yet: the default is
   off. `gaze_log` writes what the runtime tells.
+- **Measured in the title** (RX 9070 XT, 3840x2560 performance, head still, one run each): 49.2 pairs/s without it and 49.1 with it, 0.36 GiB
+  more memory. The finest detail in the middle of an eye's picture is 1.5 to 2 times as strong, and no edge of the box is seen. It is still
+  softer than flat play at 4K, which draws about 25 pixels a degree where this view draws 7.6.
+- **A narrow lens** (a scene, a zoom) gets no box where the title's own upscaling is as fine already; the context is kept for after it.
 - Only with AMD's upscaler. With DLSS or XeSS, or where the finished picture has another size than the upscaled one, there is no
   box and one warning in the log.
 
 | Setting | What |
 |---|---|
-| `inset` | on or off |
+| `inset` | on or off; on by default |
 | `inset_deg` | width of the box, degrees at the middle of the view |
 | `inset_density` | pixels a degree at the middle; at most 3 times what the title draws |
 | `inset_blend_deg` | the soft edge |

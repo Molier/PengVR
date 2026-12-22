@@ -47,7 +47,7 @@
 # late_split_holes = "remember"  # "fill" (background beside a hole), "remember" (what earlier frames showed there; with openxr and head_pose), "mark" (magenta, for counting holes) or "mark_unknown"; default: "fill"
 # late_split_fill = "mirror"     # what is made up where nothing is known: "smear" (the background beside it drawn out along the rows) or "mirror" (continued with its own detail); default: "smear"
 # look_beside_mm = 42            # with late_split_holes = "remember" and head_pose: the title's camera steps this far right and left in turn, to see behind near things while standing still; default: 0, off
-# inset = true                   # with openxr, late_split = "sbs" and AMD's upscaler: a part of the view upscaled a second time, finer than the rest; default: false
+# inset = false                  # with openxr, late_split = "sbs" and AMD's upscaler a part of the view is upscaled a second time, finer than the rest; default: true
 # inset_deg = 50                 # how wide that part is, degrees; default: 50
 # inset_density = 23             # how fine, pixels a degree at the middle, at most three times what the title draws; default: 23
 # inset_blend_deg = 4            # its soft edge, degrees; default: 4
