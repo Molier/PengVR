@@ -134,25 +134,69 @@ impl Interface {
         self.pose
     }
 
-    pub fn layer<'a>(&'a self, space: &'a xr::Space) -> Option<xr::CompositionLayerQuad<'a, G>> {
-        let (([width, height], [right, up]), (eye, _)) = (self.shown?, self.chain.as_ref()?);
-        let mut pose = self.pose;
-        // The panel only turns about the vertical.
-        let (y, w) = (pose.orientation.y, pose.orientation.w);
-        pose.position.x += right * (1.0 - 2.0 * y * y);
-        pose.position.z -= right * 2.0 * y * w;
-        pose.position.y += up;
-        // Its colours are already multiplied by its alpha.
-        Some(
+    /// The panel; while the title's aim is elsewhere (`aim`: its place, turned to the eye, and metres away), with the
+    /// middle cut out and hung there, as large as it looked on the panel: the title draws its crosshair in it.
+    pub fn layers<'a>(
+        &'a self,
+        space: &'a xr::Space,
+        aim: Option<(([f32; 4], [f32; 3]), f32)>,
+    ) -> Vec<xr::CompositionLayerQuad<'a, G>> {
+        let (Some((size, at)), Some((eye, _))) = (self.shown, &self.chain) else { return Vec::new() };
+        let quad = |[x, y, w, h]: [u32; 4], pose: xr::Posef, [width, height]: [f32; 2]| {
+            // Its colours are already multiplied by its alpha.
             xr::CompositionLayerQuad::new()
                 .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
                 .space(space)
                 .eye_visibility(xr::EyeVisibility::BOTH)
-                .sub_image(eye.whole())
+                .sub_image(eye.part([x, y, w, h]))
                 .pose(pose)
-                .size(xr::Extent2Df { width, height }),
-        )
+                .size(xr::Extent2Df { width, height })
+        };
+        let [wide, high] = eye.size();
+        let metre = [size[0] / wide as f32, size[1] / high as f32];
+        let on_panel = |rect: [u32; 4]| {
+            let [x, y, w, h] = rect.map(|n| n as f32);
+            let right = at[0] + (x + w * 0.5) * metre[0] - size[0] * 0.5;
+            let up = at[1] + size[1] * 0.5 - (y + h * 0.5) * metre[1];
+            quad(rect, beside(self.pose, right, up), [w * metre[0], h * metre[1]])
+        };
+        // Only the whole screen's picture has the crosshair in its middle.
+        let Some(((orientation, position), away)) = aim.filter(|_| at == [0.0; 2] && wide > high) else {
+            return vec![on_panel([0, 0, wide, high])];
+        };
+        let [around @ .., middle] = cut(wide, high);
+        let mut layers: Vec<_> = around.into_iter().map(on_panel).collect();
+        let [x, y, z, w] = orientation;
+        let pose = xr::Posef {
+            orientation: xr::Quaternionf { x, y, z, w },
+            position: xr::Vector3f { x: position[0], y: position[1], z: position[2] },
+        };
+        let as_seen = away / AWAY;
+        layers.push(quad(middle, pose, [middle[2] as f32 * metre[0] * as_seen, middle[3] as f32 * metre[1] * as_seen]));
+        layers
     }
+}
+
+/// `pose` moved to its right and up; the panel only turns about the vertical.
+fn beside(mut pose: xr::Posef, right: f32, up: f32) -> xr::Posef {
+    let (y, w) = (pose.orientation.y, pose.orientation.w);
+    pose.position.x += right * (1.0 - 2.0 * y * y);
+    pose.position.z -= right * 2.0 * y * w;
+    pose.position.y += up;
+    pose
+}
+
+/// Above, below, left of and right of the middle, and the middle: a square a tenth of the height; x, y, wide, high.
+fn cut(wide: u32, high: u32) -> [[u32; 4]; 5] {
+    let side = high / 10 / 2 * 2;
+    let (x, y) = ((wide - side) / 2, (high - side) / 2);
+    [
+        [0, 0, wide, y],
+        [0, y + side, wide, high - y - side],
+        [0, y, x, side],
+        [x + side, y, wide - x - side, side],
+        [x, y, side, side],
+    ]
 }
 
 #[cfg(test)]
@@ -176,6 +220,17 @@ mod tests {
             assert!((got - want).abs() < 1e-5, "{size:?} {at:?}");
         }
         assert_eq!(on_panel(&Picture { placement: [0.0, 0.0, 1.0, 1.0], ..picture }).1, [0.0; 2]);
+    }
+
+    #[test]
+    fn the_cut_covers_the_picture_once() {
+        let parts = cut(3840, 2560);
+        assert_eq!(parts.iter().map(|[_, _, w, h]| u64::from(w * h)).sum::<u64>(), 3840 * 2560);
+        assert_eq!(parts[4], [1792, 1152, 256, 256]);
+        // To the right of a panel turned left is back towards the wearer's right: away from -z's left.
+        let pose = xr::Posef { orientation: xr::Quaternionf { x: 0.0, y: 0.70710677, z: 0.0, w: 0.70710677 }, position: xr::Vector3f::default() };
+        let moved = beside(pose, 1.0, 0.5).position;
+        assert!(moved.x.abs() < 1e-6 && (moved.y - 0.5).abs() < 1e-6 && (moved.z + 1.0).abs() < 1e-6, "{moved:?}");
     }
 
     #[test]

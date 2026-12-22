@@ -80,7 +80,7 @@ pub fn end_quad<G: openxr::Graphics>(
     extent: openxr::Extent2Di,
     pose: openxr::Posef,
     size: openxr::Extent2Df,
-    over: Option<&openxr::CompositionLayerQuad<'_, G>>,
+    over: &[openxr::CompositionLayerQuad<'_, G>],
 ) -> Result<(), XrError> {
     let image = openxr::SwapchainSubImage::new().swapchain(swapchain).image_array_index(0).image_rect(
         openxr::Rect2Di { offset: openxr::Offset2Di { x: 0, y: 0 }, extent },
@@ -92,7 +92,7 @@ pub fn end_quad<G: openxr::Graphics>(
         .pose(pose)
         .size(size);
     let mut layers: Vec<&openxr::CompositionLayerBase<'_, G>> = vec![&layer];
-    layers.extend(over.map(|quad| -> &openxr::CompositionLayerBase<'_, G> { quad }));
+    layers.extend(over.iter().map(|quad| -> &openxr::CompositionLayerBase<'_, G> { quad }));
     frame_stream
         .end(frame_state.predicted_display_time, blend_mode, &layers)
         .map_err(|r| XrError::from_call("xrEndFrame", r))

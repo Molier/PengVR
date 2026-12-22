@@ -32,6 +32,7 @@ struct Dot {
     look: [f32; 2],
     eye: [f32; 3],
     away: f32,
+    drawn: bool,
     at: Instant,
 }
 
@@ -46,9 +47,21 @@ fn marks() -> std::sync::MutexGuard<'static, Marks> {
     MARKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Shows the dot `away` metres from `eye` along `look` (yaw, pitch; left and up positive), from the recentred origin.
-pub fn aim_dot(look: Option<[f32; 2]>, eye: [f32; 3], away: f32) {
-    marks().dot = look.map(|look| Dot { look, eye, away, at: Instant::now() });
+/// The title aims at what is `away` metres from `eye` along `look` (yaw, pitch; left and up positive), from the
+/// recentred origin. `drawn`: with our dot there. The interface's middle, with the title's crosshair, goes there too.
+pub fn aim(look: [f32; 2], eye: [f32; 3], away: f32, drawn: bool) {
+    marks().dot = Some(Dot { look, eye, away, drawn, at: Instant::now() });
+}
+
+/// The title does not aim apart from the head.
+pub fn no_aim() {
+    marks().dot = None;
+}
+
+/// Where the aim is in LOCAL, turned to the eye, and how far away.
+pub(crate) fn aimed() -> Option<(([f32; 4], [f32; 3]), f32)> {
+    let dot = marks().dot.filter(|dot| dot.at.elapsed() < STALE)?;
+    Some((dot_pose(&dot, &head::center()?), dot.away))
 }
 
 /// How far the edge of the view is darkened, `0..=1`.
@@ -142,7 +155,7 @@ impl Overlay {
     pub fn layers<'a>(&'a self, local: &'a xr::Space, view: &'a xr::Space) -> Vec<xr::CompositionLayerQuad<'a, G>> {
         let (dot, edge) = {
             let marks = marks();
-            (marks.dot.filter(|dot| dot.at.elapsed() < STALE), marks.edge)
+            (marks.dot.filter(|dot| dot.drawn && dot.at.elapsed() < STALE), marks.edge)
         };
         let mut layers = Vec::new();
         if edge > 0.05 {
@@ -271,7 +284,7 @@ mod tests {
 
     #[test]
     fn the_dot_is_on_the_line_of_aim_and_faces_the_eye() {
-        let dot = Dot { look: [0.4, -0.2], eye: [0.0, 0.1, 0.0], away: 12.0, at: Instant::now() };
+        let dot = Dot { look: [0.4, -0.2], eye: [0.0, 0.1, 0.0], away: 12.0, drawn: true, at: Instant::now() };
         let turned = [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2];
         let center = head::Pose { orientation: turned, position: [1.0, 1.6, 2.0] };
         let (q, p) = dot_pose(&dot, &center);

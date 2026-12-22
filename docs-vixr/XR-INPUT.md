@@ -1,0 +1,83 @@
+# Playing with the headset's controllers
+
+The controllers are the title's gamepad, the gun follows the hand, and the title's menus and HUD hang on a panel in
+the headset. Everything is off by default. What was measured is under [Checked](#checked).
+
+## Settings (`[vr]`, all need `openxr = "on"`)
+
+| Setting | Default | What |
+|---|---|---|
+| `controllers` | false | the controllers as the gamepad |
+| `aim` | `title` | `hand`: the gun hand aims in first person. `head`: the head does. `title`: the right stick does |
+| `interface_deg` | 0 | width of the panel with menus and HUD; 0 leaves it out. 64 reads well |
+| `turn_snap_deg` | 0 | turn in steps of this many degrees; 0 turns smoothly |
+| `turn_speed_deg` | 120 | smooth turning at full stick, degrees a second |
+| `turn_shade` | 0 | how dark the edge gets while turning smoothly, 0 to 1 |
+| `walk_by_head` | true | left stick ahead walks where the head looks, not where the gun points |
+| `aim_dot` | false | a dot where the title aims |
+| `aim_pitch_deg` | 0 | tilts the gun against the controller |
+| `two_handed` | false | gripping with the other hand aims along both hands |
+| `wheel_by_hand` | false | with a wheel open, the gun hand moved 10 cm points at a slot |
+| `holsters` | false | gripping at hip or shoulder: short takes the gun out or away, held opens the wheel |
+| `left_handed` | false | the left hand has the gun; triggers and shoulders change sides |
+| `first_person_start` | false | steps View to first person once, when play begins |
+
+`aim = "hand"` or `"head"` also needs `head_pose` and `late_split = "sbs"` ([XR-CAMERA.md](XR-CAMERA.md)), and
+`title.first_person = true` for first person to exist at all. It works on foot in first person. In third person and in
+vehicles the right stick turns the title's camera as on any pad, and the head looks round on top of that.
+
+## Bindings
+
+| Control | Title's pad | Differs when |
+|---|---|---|
+| left stick, press | left stick, press | on foot with `aim`: turned by the head (`walk_by_head`) |
+| right stick | right stick | on foot with `aim`: left and right turn the body |
+| right stick press | the same | |
+| triggers | LT aims, RT fires | left-handed: swapped |
+| shoulders (Frame), else grips | LB, RB | left-handed: swapped |
+| A B X Y | A B X Y | |
+| D-pad (Frame) | D-pad | controllers without one: right stick up and down, on foot with `aim` |
+| View | View (camera, map when held) | |
+| Menu | Menu, when let go | held 0.7 s: recentre |
+| View and Menu, 2 s | ends the title | as with any pad |
+
+Profiles asked for: Steam Frame controllers (through their extension), Touch, Index and the simple controller. The
+runtime picks; `vr.input: controllers in use` names it.
+
+## How the aim works
+
+The title turns the player's look by a small amount each update. PengVIn's mouse look already adds to that amount
+(`rico::turn`); the same hook now asks who leads:
+
+```text
+B            the body's heading in the title's world. Only the stick turns it (and a recentre re-reads the head).
+picture      B + head                 the camera hook draws from B instead of the title's camera
+title's look B + hand                 turn of this update = wanted look - look now
+```
+
+- The hand's line starts at the hand, not at the eye. The look is pointed at where that line is 12 m out.
+- The gun, the bullets, the crosshair and the arms are the title's own and follow its look. Nothing in the title's
+  weapon code is changed. The picture does not turn with the hand.
+- First person has a look state of its own, apart from third person's: the hook leads the one the view uses.
+- A camera more than 0.5 rad from the look is another one (a cut scene, the idle camera): drawn as it is.
+- The title's idle camera cuts in after a minute without the pad. While the head or a hand moves, the pad gives a
+  short right-stick push every 8 s; the hook takes the resulting turn out again.
+
+## The panel
+
+The title presents its interface as a picture of its own. The bytes are copied into a swapchain that names them sRGB,
+and shown as a see-through quad 2 m ahead of where the head was; it glides after the head beyond 29 degrees or 35 cm.
+Menus and loading screens hang in the same place as their background (`flat_quad`).
+
+## Log lines, once a second
+
+- `vr.input`: syncs, `active`, hands `located`, raw buttons, triggers, sticks.
+- `vr.play`: `lead` (Hand, BothHands, Head), `hand_deg` wanted, `look_deg` the title's, `camera_deg` as drawn from,
+  `miss_deg` (look against what was asked the update before), `lag_deg` (camera against look), `body_deg`,
+  `other_cameras`, `wheel`, `nudges`.
+
+## Files
+
+`pengvin-xr`: `input.rs` (action set, profiles, haptics), `interface.rs` (panel), `overlay.rs` (dot, dark edge).
+`vixr-core`: `motion/steer.rs`, `interact/vr_pad.rs`, `comfort/follow.rs`. `vixr-play`: joins them to the title.
+A session takes its action sets once: a second set (gaze) must join the attach in `Input::new` and the sync call.

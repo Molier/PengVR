@@ -73,11 +73,13 @@ impl Eye {
         [self.extent.width as u32, self.extent.height as u32]
     }
 
-    pub(crate) fn whole(&self) -> xr::SwapchainSubImage<'_, G> {
+    /// `rect`: x, y, wide, high.
+    pub(crate) fn part(&self, rect: [u32; 4]) -> xr::SwapchainSubImage<'_, G> {
+        let [x, y, width, height] = rect.map(|n| n as i32);
         xr::SwapchainSubImage::new()
             .swapchain(&self.chain)
             .image_array_index(0)
-            .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 }, extent: self.extent })
+            .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x, y }, extent: xr::Extent2Di { width, height } })
     }
 
     /// `tangents`, `turn` and `ipd_mm` as in [`Target`].
@@ -561,7 +563,7 @@ impl Display {
     /// Ends the frame with the eyes' images as last released.
     fn project(&mut self, state: &xr::FrameState, views: Vec<xr::View>, local: bool) -> Result<(), XrError> {
         let [left, right] = self.eyes.as_ref().unwrap();
-        let mut layers = Vec::from_iter(self.interface.layer(&self.local));
+        let mut layers = self.interface.layers(&self.local, overlay::aimed());
         if let Some(over) = &self.over {
             layers.extend(over.layers(&self.local, &self.space));
         }
@@ -606,7 +608,7 @@ impl Display {
                     quad.extent,
                     pose,
                     xr::Extent2Df { width: wide, height },
-                    self.interface.layer(&self.local).as_ref(),
+                    &self.interface.layers(&self.local, None),
                 )?;
                 self.counts.quads += 1;
             }

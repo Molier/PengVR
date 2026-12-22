@@ -11,6 +11,7 @@
 //! The title's look is led only in first person on foot. Everywhere else the right stick and the title's own camera
 //! work as with any pad, and the head looks round on top of it.
 
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use pengvin_loader::stereo::{Aim, HeadPose, LateSplit};
 use pengvin_loader::{first_person, keyboard_events, turn};
 use pengvin_xr::input::{self, Hand, LEFT, RIGHT, Raw};
 use pengvin_xr::{head, overlay};
+use vixr_core::comfort::idle_keepalive::{IdleKeepalive, KeepaliveConfig, Sample as Moved};
 use vixr_core::comfort::turn::vignette_amount;
 use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_S};
 use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
@@ -38,6 +40,10 @@ const LIVE: Duration = Duration::from_millis(250);
 const HIPS_BELOW: f32 = 0.64;
 const CHEST_BELOW: f32 = 0.28;
 const GRIPPED: f32 = 0.5;
+/// The right stick's value and time that keep the title's idle camera away: 0.4 ended one, 0.2 did not. While the look
+/// is led the title's own turn is taken back out, so nobody sees it.
+const NUDGE: f32 = 0.5;
+const NUDGE_S: f32 = 0.1;
 
 #[derive(Default)]
 struct State {
@@ -48,6 +54,8 @@ struct State {
     look: [f32; 2],
     looked: Option<Instant>,
     head_yaw: f32,
+    /// Head and gun hand, for telling a player from an empty headset.
+    moved: Option<Moved>,
     eye: [f32; 3],
     /// The title's camera was the look's at its last frame.
     ours: bool,
@@ -72,12 +80,16 @@ struct Pad {
     view_steps: u32,
     view_asked: Option<Instant>,
     playing_since: Option<Instant>,
+    idle: Option<IdleKeepalive>,
+    nudge: f32,
+    nudge_until: f32,
 }
 
 #[derive(Default)]
 struct Stats {
     since: Option<Instant>,
     looks: u32,
+    nudges: u32,
     led: u32,
     locked: u32,
     cameras: u32,
@@ -103,6 +115,11 @@ fn state<R>(run: impl FnOnce(&mut State) -> R) -> R {
 fn asked() -> Option<VrPlay> {
     let s = settings();
     (s.openxr && s.vr_play.controllers).then_some(s.vr_play)
+}
+
+fn in_menu() -> bool {
+    use keyboard_events::{IN_MAP, IN_MENU, SETTINGS_MENU_OPEN};
+    IN_MENU.load(Relaxed) || IN_MAP.load(Relaxed) || SETTINGS_MENU_OPEN.load(Relaxed)
 }
 
 fn clock() -> f32 {
@@ -163,6 +180,11 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
         s.head_yaw = seen[0];
         s.eye = if settings().head_pose == HeadPose::Full { [0.0; 3] } else { head.position };
         let (gun, other) = sides(&play);
+        s.moved = Some(Moved {
+            head_q: head.orientation,
+            head_p: head.position,
+            hand_p: hands[gun].map(|hand| hand.grip.position),
+        });
         let aims = armed || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
         let by_hand = hands[gun].filter(|_| aims).and_then(|hand| {
             let support = hands[other].filter(|_| play.two_handed && s.squeezes[other] > GRIPPED);
@@ -187,7 +209,7 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
     });
     if turned.is_none() {
         state(|s| s.stats.asked = None);
-        overlay::aim_dot(None, [0.0; 3], AIM_DIST_M);
+        overlay::no_aim();
     }
     report();
     turned
@@ -206,7 +228,7 @@ pub fn body(forward: [f32; 3]) -> Option<f32> {
         s.stats.camera = camera;
         if !s.ours {
             s.stats.other_cameras += 1;
-            overlay::aim_dot(None, s.eye, AIM_DIST_M);
+            overlay::no_aim();
             return None;
         }
         let lag = off[0].abs().max(off[1].abs()).to_degrees();
@@ -215,8 +237,12 @@ pub fn body(forward: [f32; 3]) -> Option<f32> {
         s.stats.lag_max = s.stats.lag_max.max(lag);
         let by_hand = matches!(s.steer.lead(), Some(Lead::Hand | Lead::BothHands));
         let live = s.looked.is_some_and(|at| at.elapsed() < LIVE);
-        let dot = (play.aim_dot && by_hand && live).then(|| [wrap(camera[0] - body), camera[1]]);
-        overlay::aim_dot(dot, s.eye, AIM_DIST_M);
+        // A wheel or a menu fills the panel's middle: it stays whole.
+        if by_hand && live && !keyboard_events::WHEEL_SHOWN.load(Relaxed) && !in_menu() {
+            overlay::aim([wrap(camera[0] - body), camera[1]], s.eye, AIM_DIST_M, play.aim_dot);
+        } else {
+            overlay::no_aim();
+        }
         Some(body)
     })
 }
@@ -229,10 +255,8 @@ pub fn pad() -> Option<ControllerState> {
         state(|s| (s.triggers, s.squeezes, s.motors) = Default::default());
         return None;
     };
-    let wheel = keyboard_events::WHEEL_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
-    let menu = keyboard_events::IN_MENU.load(std::sync::atomic::Ordering::Relaxed)
-        || keyboard_events::IN_MAP.load(std::sync::atomic::Ordering::Relaxed)
-        || keyboard_events::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+    let wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed);
+    let menu = in_menu();
     let hands = if play.wheel_by_hand && wheel || play.holsters { input::hands() } else { [None; 2] };
     let now = clock();
     let (shaped, motors) = state(|s| {
@@ -255,6 +279,9 @@ pub fn pad() -> Option<ControllerState> {
             shaped.buttons |= s.holster(&raw, hands[gun], gun, now);
         }
         s.turn_body(&play, shaped.turn);
+        if context.steering && shaped.sticks[1] == [0.0; 2] {
+            shaped.sticks[1][0] = s.keep_awake(&raw, now);
+        }
         (shaped, s.motors(&play, &raw))
     });
     if shaped.recentre {
@@ -304,6 +331,24 @@ impl State {
         let rate = steer::turn_rate(push) * play.turn_speed_deg.clamp(0.0, 720.0);
         self.turn -= rate.to_radians() * dt;
         overlay::dark_edge(vignette_amount(play.turn_shade, rate.abs(), false));
+    }
+
+    /// The title's right stick for this poll: now and then a push while only the head and the hands move, or its idle
+    /// camera takes the view after a minute.
+    fn keep_awake(&mut self, raw: &Raw, now: f32) -> f32 {
+        let pressed = raw.buttons != 0
+            || raw.triggers.iter().any(|&t| t > 0.25)
+            || raw.sticks.iter().any(|&[x, y]| x.hypot(y) > 0.4);
+        let moved = self.moved;
+        let idle = self
+            .pad
+            .idle
+            .get_or_insert_with(|| IdleKeepalive::new(KeepaliveConfig { nudge: NUDGE, ..KeepaliveConfig::default() }));
+        if let Some(nudge) = idle.poll((f64::from(now) * 1e3) as u64, moved, pressed) {
+            (self.pad.nudge, self.pad.nudge_until) = (nudge, now + NUDGE_S);
+            self.stats.nudges += 1;
+        }
+        if now < self.pad.nudge_until { self.pad.nudge } else { 0.0 }
     }
 
     /// The weapon button for a grip at a holster.
@@ -393,13 +438,13 @@ fn report() {
     };
     let (stats, steer, look, head_yaw, armed) = line;
     let deg = |a: [f32; 2]| a.map(f32::to_degrees);
-    tracing::info!(looks = stats.looks, led = stats.led, locked = stats.locked, lead = ?steer.lead(), armed,
+    tracing::info!(looks = stats.looks, nudges = stats.nudges, led = stats.led, locked = stats.locked, lead = ?steer.lead(), armed,
         first_person = ?first_person::shown(), vehicle = turn::in_vehicle(), body_deg = ?steer.base().map(f32::to_degrees),
         head_yaw_deg = head_yaw.to_degrees(), hand_deg = ?stats.hand.map(deg), look_deg = ?deg(look),
         camera_deg = ?deg(stats.camera), miss_deg = stats.miss / stats.led.max(1) as f32, miss_max_deg = stats.miss_max,
         cameras = stats.cameras, other_cameras = stats.other_cameras,
         lag_deg = stats.lag / stats.cameras.max(1) as f32, lag_max_deg = stats.lag_max,
-        wheel = keyboard_events::WHEEL_SHOWN.load(std::sync::atomic::Ordering::Relaxed),
+        wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed),
         actions = ?keyboard_events::actions_on(["INPUT_RELOAD", "INPUT_SWITCH_FIRING_MODE", "INPUT_ATTACK", "INPUT_AIM", "INPUT_EMOTE_GREET", "INPUT_OPEN_EMOTE_WHEEL"]),
         "vr.play: per second");
 }
