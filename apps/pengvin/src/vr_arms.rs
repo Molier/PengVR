@@ -117,6 +117,30 @@ static BONES: AtomicU32 = AtomicU32::new(0);
 static HELD_MOVED: AtomicU32 = AtomicU32::new(0);
 static HELD_LEFT: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicU32 = AtomicU32::new(0);
+/// The player's lowest bone below the body's place, metres: how far down the feet are.
+static FEET: AtomicU32 = AtomicU32::new(0);
+
+/// How far the feet are below the body's place; `None` before the arms were found.
+pub fn feet_below() -> Option<f32> {
+    Some(f32::from_bits(FEET.load(Ordering::Relaxed))).filter(|low| (0.5..1.5).contains(low))
+}
+
+/// Tells the calibration the character's size, from the skeleton the title has just posed.
+fn sized(rig: &Rig, poses: &[Bone], map: &[i16]) {
+    let point = |i: usize| {
+        let bone = poses.get(usize::try_from(*map.get(i)?).ok()?)?;
+        Some([bone[4], bone[5], bone[6]]).filter(|at| at.iter().all(|v| v.is_finite()))
+    };
+    let low = (0..map.len()).filter_map(point).fold(0.0f32, |low, at| low.min(at[2]));
+    FEET.store((-low).to_bits(), Ordering::Relaxed);
+    let apart = |a: usize, b: usize| {
+        let (a, b) = (point(a)?, point(b)?);
+        let d: [f32; 3] = std::array::from_fn(|i| a[i] - b[i]);
+        Some(dot3(&d, &d).sqrt())
+    };
+    let [shoulder, elbow, wrist] = rig[input::RIGHT].joints;
+    vixr_play::calibrate::character(None, apart(shoulder, elbow).zip(apart(elbow, wrist)).map(|(a, b)| a + b));
+}
 
 fn state<R>(with: impl FnOnce(&mut State) -> R) -> R {
     with(STATE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(State::default))
@@ -221,7 +245,7 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample) -> Option<Hands>
         // The way the shots go, not the way the handle leans.
         let q = quat_mul(&hand.aim.orientation, &wrist_tilt(s.vr_play.aim_pitch_deg, side == input::RIGHT));
         let grip = GripPose {
-            offset: std::array::from_fn(|i| at[i] - eye[i]),
+            offset: vixr_core::comfort::body::reach(std::array::from_fn(|i| at[i] - eye[i]), s.reach),
             forward: quat_rotate_vec(&q, &[0.0, 0.0, -1.0]),
             up: quat_rotate_vec(&q, &[0.0, 1.0, 0.0]),
         };
@@ -320,6 +344,7 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         let mut wrists = [None, None];
         let changes = arm_rig::plan(rig, &parents, &poses, &map, hands.targets, &mut wrists)?;
         if main {
+            sized(rig, &poses, &map);
             (s.skeleton, s.data) = (skeleton, data);
         }
         if skeleton == s.skeleton {

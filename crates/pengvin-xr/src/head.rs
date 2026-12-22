@@ -102,6 +102,8 @@ impl Tracker {
 struct Tracker {
     view: xr::Space,
     local: xr::Space,
+    /// The room, with its floor; `None` where the runtime has none.
+    stage: Option<xr::Space>,
     /// The last `xrWaitFrame`'s return and the display time it gave.
     clock: Option<(Instant, i64)>,
     /// The shortest period the runtime named: the panel's refresh. It names two of them while it runs an app at half rate.
@@ -136,6 +138,7 @@ pub(crate) fn start(session: &xr::Session<G>) -> Result<(), XrError> {
     let tracker = Tracker {
         view: space(xr::ReferenceSpaceType::VIEW)?,
         local: space(xr::ReferenceSpaceType::LOCAL)?,
+        stage: space(xr::ReferenceSpaceType::STAGE).ok(),
         clock: None,
         refresh_ns: 0,
         lead: Lead(50_000_000),
@@ -250,6 +253,15 @@ pub fn center() -> Option<Pose> {
     let tracker = lock(&TRACKER);
     let t = tracker.as_ref()?;
     Some(Pose { orientation: t.center.heading?, position: t.origin })
+}
+
+/// How far the eyes are over the runtime's floor now, metres. A room that was never set up may have a wrong one.
+pub fn over_floor() -> Option<f32> {
+    let tracker = lock(&TRACKER);
+    let t = tracker.as_ref()?;
+    let [target_ns, _] = t.target(Instant::now())?;
+    let found = t.view.locate(t.stage.as_ref()?, xr::Time::from_nanos(target_ns)).ok()?;
+    found.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID).then_some(found.pose.position.y)
 }
 
 /// Takes the next head pose as the new centre.

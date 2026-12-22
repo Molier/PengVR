@@ -1174,6 +1174,9 @@ pengvin_core::section! {
         #[title = "World scale"]
         #[help = "How large the world seems, 0.5 to 2: above 1 larger. Eye distance and the head's and hands' movements follow. Needs head_pose."]
         pub world_scale: f32 = 1.0,
+        #[title = "Reach"]
+        #[help = "How far the character's hands go for yours, from the shoulder: 0.75 to 1.35. Calibrate in the VR menu sets it. Needs arms."]
+        pub reach: f32 = 1.0,
         #[title = "Fade from black (milliseconds)"]
         #[help = "The view comes back from black this slowly after a cut to another camera and after recentring; 0 never goes black. 250 reads well. Needs controllers and head_pose."]
         pub fade_ms: f32 = 0.0,
@@ -2203,6 +2206,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         flat_quad: s.vr.flat_quad,
         height_m: s.vr.height_m,
         world_scale: s.vr.world_scale,
+        reach: s.vr.reach,
         fade_ms: s.vr.fade_ms,
         vr_play: pengvin_loader::settings::VrPlay {
             controllers: s.vr.controllers,

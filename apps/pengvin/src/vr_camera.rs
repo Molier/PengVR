@@ -200,6 +200,11 @@ fn apply(frame: &mut Frame) {
         if let Some((seen, body)) = turned(frame, keep, &seen) {
             *frame = seen;
             let body = body.filter(|_| !vixr_play::in_vehicle());
+            if body.is_some()
+                && let (Some([z, _]), Some(feet)) = (player(BODY_Z_AT), crate::vr_arms::feet_below())
+            {
+                vixr_play::calibrate::character(Some(title.position[2] - z + feet), None);
+            }
             if body.is_some() && s.vr_play.kneel
                 && let Some([z, _]) = player(BODY_Z_AT)
             {

@@ -121,6 +121,7 @@ const TAB_ADVANCED_ID: u32 = 0x5056_1005;
 const TAB_MODS_ID: u32 = 0x5056_1006;
 const TAB_INPUT_ID: u32 = 0x5056_1009;
 const TAB_OVERLAYS_ID: u32 = 0x5056_100b;
+const TAB_VR_ID: u32 = 0x5056_100d;
 
 // Graphics strings, each base plus an index: the group of a tab and section title, the row of a title and description.
 const H_GFX_GROUP: u32 = 0x5058_0000;
@@ -149,6 +150,7 @@ const H_TAB_GRAPHICS: u32 = 0x5056_0003;
 const H_TAB_ADVANCED: u32 = 0x5056_0005;
 const H_TAB_MODS: u32 = 0x5056_0007;
 const H_TAB_OVERLAYS: u32 = 0x5056_0006;
+const H_TAB_VR: u32 = 0x5056_0008;
 
 const H_SEC_DISPLAY: u32 = 0x5056_0101;
 const H_SEC_CAMERA_HUD: u32 = 0x5056_0102;
@@ -172,6 +174,13 @@ const H_SEC_ADVANCED: u32 = 0x5056_0112;
 const H_SEC_CONTROLS: u32 = 0x5056_0113;
 const H_SEC_MOUSE: u32 = 0x5056_0114;
 const H_SEC_MANGOHUD: u32 = 0x5056_0115;
+const H_SEC_VR_BODY: u32 = 0x5056_0118;
+const H_SEC_VR_HANDS: u32 = 0x5056_0119;
+const H_SEC_VR_COMFORT: u32 = 0x5056_011a;
+const H_OPT_VR_CALIBRATE: u32 = 0x5056_0620;
+const H_DESC_VR_CALIBRATE: u32 = 0x5056_0621;
+const H_OPT_VR_RECENTRE: u32 = 0x5056_0622;
+const H_DESC_VR_RECENTRE: u32 = 0x5056_0623;
 const H_OPT_SHOW_ADVANCED: u32 = 0x5056_043e;
 const H_DESC_SHOW_ADVANCED: u32 = 0x5056_043f;
 
@@ -320,6 +329,8 @@ const H_DIS_NEED_FSR4: u32 = 0x5056_0718;
 pub const ACT_LOG_DIAG: u32 = 0x5056_a003;
 const ACT_CAPTURE: u32 = 0x5056_a006;
 const ACT_RUN_BENCHMARK: u32 = 0x5056_a005;
+const ACT_VR_CALIBRATE: u32 = 0x5056_a007;
+const ACT_VR_RECENTRE: u32 = 0x5056_a008;
 
 const ABOUT: [(u32, u32); 4] = [
     (H_OPT_ABOUT_VER, H_DESC_ABOUT_VER),
@@ -339,6 +350,14 @@ static PENGVIN_STRINGS: &[(u32, &[u8])] = &[
     (H_TAB_MODS, b"MODS\0"),
     (H_TAB_ADVANCED, b"DIAGNOSTICS\0"),
     (H_TAB_OVERLAYS, b"OVERLAYS\0"),
+    (H_TAB_VR, b"VR\0"),
+    (H_SEC_VR_BODY, b"YOUR BODY\0"),
+    (H_SEC_VR_HANDS, b"HANDS\0"),
+    (H_SEC_VR_COMFORT, b"COMFORT\0"),
+    (H_OPT_VR_CALIBRATE, b"Calibrate\0"),
+    (H_DESC_VR_CALIBRATE, b"Select, then stand straight with both arms stretched out to the sides. After four ticks a long buzz means it is done: the floor and your reach then match the character's.\0"),
+    (H_OPT_VR_RECENTRE, b"Recentre\0"),
+    (H_DESC_VR_RECENTRE, b"Makes where you look and stand now the middle. Holding the menu button does the same.\0"),
 
     (0x5056_0801, b"EXIT GAME\0"),
     (0x5056_0802, b"Are you sure you want to exit the game?\0"),
@@ -1997,6 +2016,17 @@ fn handle_action_hash(h: u32) -> bool {
             }
             true
         }
+        ACT_VR_CALIBRATE => {
+            static KEPT: std::sync::Once = std::sync::Once::new();
+            KEPT.call_once(|| vixr_play::calibrate::keep(graphics::keep_fitted));
+            vixr_play::calibrate::start();
+            PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+            true
+        }
+        ACT_VR_RECENTRE => {
+            pengvin_xr::head::recentre();
+            true
+        }
         ACT_CAPTURE => {
             pengvin_gpu::light::toggle();
             true
@@ -3194,6 +3224,7 @@ fn live_text() -> u32 {
         | (u32::from(draft::display_changed() || draft::picked_lod_scale()) << 4)
         | (u32::from(vsync.wayland_mailbox) << 6)
         | (fixed_hz << 7)
+        | (vixr_play::calibrate::said().len() as u32) << 24
 }
 
 unsafe extern "win64" fn hk_settings_update(app: usize) {
@@ -3288,7 +3319,7 @@ fn check_action_page(app: usize) -> Result<(), &'static str> {
 pub(super) fn queue_native_action(hash: u32) -> bool {
     let is_known = matches!(
         hash,
-        ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE | ACT_MOD_NAV_BACK | ACT_MOD_NAV_CONFLICTS
+        ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE | ACT_VR_CALIBRATE | ACT_VR_RECENTRE | ACT_MOD_NAV_BACK | ACT_MOD_NAV_CONFLICTS
     ) || mod_button_config_id(hash).is_some()
         || mod_hotkey_action_id(hash).is_some()
         || mod_nav_open_index(hash).is_some();
@@ -3473,6 +3504,11 @@ fn restore_focused_item(vm: usize, tag: &str) {
 }
 
 /// Shows every row of the open tab as the settings hold it now, after a change made outside its own widget.
+/// The shown tab is made again at the title's next update of it.
+pub(super) fn refresh_soon() {
+    PENDING_UI_REFRESH.store(true, Ordering::SeqCst);
+}
+
 pub(super) fn show_tab_in_place() {
     let snapshot: Vec<(u32, usize, ItemKind)> = ACTIVE_TAB_ITEMS.lock().map(|v| v.clone()).unwrap_or_default();
     for (sid, ptr, kind) in snapshot {
@@ -3707,6 +3743,7 @@ fn live_note(hash: u32) -> Option<String> {
     match hash {
         H_DESC_VSYNC => shared::VsyncAdvice::from_context(pengvin_gpu::vk::swapchain::vsync_advice_context())
             .map(shared::VsyncAdvice::description),
+        H_DESC_VR_CALIBRATE => Some(vixr_play::calibrate::said()).filter(|said| !said.is_empty()),
         _ => None,
     }
 }
@@ -3781,7 +3818,13 @@ unsafe extern "win64" fn hk_uiflow_trigger_event(flow: usize, event_hash: u32) -
 }
 
 /// Each tab's id and title: the launcher's groups that have rows here, then Diagnostics when asked for.
-fn menu_tabs(diagnostics: bool, mods: bool) -> impl Iterator<Item = (u32, u32)> {
+/// The VR tab is there while the headset and its controllers are asked for.
+fn vr_on() -> bool {
+    let s = pengvin_loader::settings::settings();
+    s.openxr && s.vr_play.controllers
+}
+
+fn menu_tabs(diagnostics: bool, mods: bool, vr: bool) -> impl Iterator<Item = (u32, u32)> {
     [
         (TAB_GENERAL_ID, H_TAB_GENERAL),
         (TAB_DISPLAY_ID, H_TAB_DISPLAY),
@@ -3790,6 +3833,7 @@ fn menu_tabs(diagnostics: bool, mods: bool) -> impl Iterator<Item = (u32, u32)> 
         (TAB_OVERLAYS_ID, H_TAB_OVERLAYS),
     ]
         .into_iter()
+        .chain(vr.then_some((TAB_VR_ID, H_TAB_VR)))
         .chain(mods.then_some((TAB_MODS_ID, H_TAB_MODS)))
         .chain(diagnostics.then_some((TAB_ADVANCED_ID, H_TAB_ADVANCED)))
 }
@@ -3831,6 +3875,7 @@ unsafe extern "win64" fn hk_populate_tabs(vm: usize) {
         for (tab_id, title_hash) in menu_tabs(
             crate::settings::get().dev.menu_diagnostics,
             pengvin_loader::mods::has_settings_tab(),
+            vr_on(),
         ) {
             add_tab(vm, &tab_id, title_hash, title_hash, TAB_LAYOUT_LIST);
         }
@@ -3913,6 +3958,22 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                 let shaders = get_sec(items, &SectionKey { hash: H_SEC_SHADERS, sort_order: 90 });
                 push_listed(base, shaders, "run.warm_objects");
                 push_listed(base, shaders, "display.fast_shaders");
+            }
+            TAB_VR_ID => {
+                let body = get_sec(items, &SectionKey { hash: H_SEC_VR_BODY, sort_order: 110 });
+                push_item_to_section(base, body, new_action_item(H_OPT_VR_CALIBRATE, H_DESC_VR_CALIBRATE, ACT_VR_CALIBRATE, None));
+                push_item_to_section(base, body, new_action_item(H_OPT_VR_RECENTRE, H_DESC_VR_RECENTRE, ACT_VR_RECENTRE, None));
+                for key in ["vr.world_scale", "vr.height_m", "vr.reach", "vr.kneel"] {
+                    push_listed(base, body, key);
+                }
+                let hands = get_sec(items, &SectionKey { hash: H_SEC_VR_HANDS, sort_order: 100 });
+                for key in ["vr.trigger_ready", "vr.aim_pitch_deg", "vr.aim_dot", "vr.two_handed", "vr.holsters", "vr.punch", "vr.vehicle_aim", "vr.steer_deg"] {
+                    push_listed(base, hands, key);
+                }
+                let comfort = get_sec(items, &SectionKey { hash: H_SEC_VR_COMFORT, sort_order: 90 });
+                for key in ["vr.turn_snap_deg", "vr.turn_speed_deg", "vr.turn_shade", "vr.walk_by_head", "vr.interface_deg"] {
+                    push_listed(base, comfort, key);
+                }
             }
             TAB_DISPLAY_ID => {
                 let win_val = draft::window_mode().min(1);
@@ -4637,7 +4698,7 @@ mod tests {
 
     #[test]
     fn the_tabs_are_the_launchers_groups_and_diagnostics_only_when_asked_for() {
-        let ids = |diagnostics, mods| menu_tabs(diagnostics, mods).map(|(id, _)| id).collect::<Vec<_>>();
+        let ids = |diagnostics, mods| menu_tabs(diagnostics, mods, false).map(|(id, _)| id).collect::<Vec<_>>();
         assert_eq!(ids(false, false), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID]);
         assert_eq!(ids(true, true), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, TAB_MODS_ID, TAB_ADVANCED_ID]);
     }
@@ -4653,6 +4714,10 @@ mod tests {
             assert!(is_graphics_sid(sid), "{key} must reach the stepper label and change handlers");
             assert!(all.iter().any(|entry| entry.key == *key), "{key} is a setting");
             assert!(!shared::KEYS.contains(key), "{key} already has its own row");
+            if key.starts_with("vr.") {
+                assert!(graphics::follows_at_once(key), "{key} is live");
+                continue;
+            }
             let (row, _) = crate::settings::layout::find(key).expect("placed");
             assert_eq!(row.ui, crate::settings::layout::Ui::Both, "{key}");
         }

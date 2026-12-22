@@ -13,6 +13,7 @@
 //! The title's look is led only in first person on foot. Everywhere else the right stick and the title's own camera
 //! work as with any pad, and the head looks round on top of it.
 
+pub mod calibrate;
 mod feel;
 
 use std::sync::atomic::Ordering::Relaxed;
@@ -358,6 +359,7 @@ pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
 pub fn pad() -> Option<ControllerState> {
     let play = asked()?;
     let raw = input::sync();
+    calibrate::tick();
     let Some(raw) = raw else {
         state(|s| (s.triggers, s.grips, s.ready, s.motors) = Default::default());
         return None;
