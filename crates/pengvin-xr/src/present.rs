@@ -10,12 +10,12 @@ use openxr as xr;
 use vixr_core::stereo::orient::{angle_deg, dst_to_src};
 
 use crate::head::{self, Pose, Rendered};
-use crate::{G, SessionStateMachine, XrError, frame, host::Binding, input, overlay, session, swapchain, views};
+use crate::{G, SessionStateMachine, XrError, frame, host::Binding, input, interface, overlay, session, swapchain, views};
 
 /// The longest side of any image drawn into: the headset's recommended 3036 fits.
 pub const MAX_SIDE: u32 = 3072;
 /// The flat picture: metres ahead, and wide (62 degrees).
-const QUAD_AWAY: f32 = 2.0;
+const QUAD_AWAY: f32 = interface::AWAY;
 const QUAD_WIDE: f32 = 2.4;
 /// Presents without a 3D frame that still show the last one, so that a lone miss is no flash of the quad.
 const HELD_PRESENTS: u32 = 6;
@@ -27,7 +27,7 @@ fn size(width: u32, height: u32) -> [u32; 2] {
         .map(|n| ((u64::from(n) * u64::from(MAX_SIDE)) / u64::from(divisor)).max(1) as u32)
 }
 
-struct Eye {
+pub(crate) struct Eye {
     chain: xr::Swapchain<G>,
     images: Vec<u64>,
     extent: xr::Extent2Di,
@@ -35,7 +35,7 @@ struct Eye {
 }
 
 impl Eye {
-    fn new(
+    pub(crate) fn new(
         session: &xr::Session<G>,
         format: u32,
         [width, height]: [u32; 2],
@@ -69,8 +69,19 @@ impl Eye {
         })
     }
 
+    pub(crate) fn size(&self) -> [u32; 2] {
+        [self.extent.width as u32, self.extent.height as u32]
+    }
+
+    pub(crate) fn whole(&self) -> xr::SwapchainSubImage<'_, G> {
+        xr::SwapchainSubImage::new()
+            .swapchain(&self.chain)
+            .image_array_index(0)
+            .image_rect(xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 }, extent: self.extent })
+    }
+
     /// `tangents`, `turn` and `ipd_mm` as in [`Target`].
-    fn acquire(&mut self, tangents: [f32; 4], turn: [f32; 4], ipd_mm: f32) -> Result<Target, XrError> {
+    pub(crate) fn acquire(&mut self, tangents: [f32; 4], turn: [f32; 4], ipd_mm: f32) -> Result<Target, XrError> {
         let index = self
             .chain
             .acquire_image()
@@ -88,7 +99,7 @@ impl Eye {
         })
     }
 
-    fn release(&mut self) -> Result<(), XrError> {
+    pub(crate) fn release(&mut self) -> Result<(), XrError> {
         if std::mem::take(&mut self.waited) {
             self.chain
                 .release_image()
@@ -150,7 +161,8 @@ pub enum Work {
 
 enum Layer {
     Views { views: Vec<xr::View>, local: bool },
-    Quad { height: f32 },
+    /// Metres; `panel`: where the interface hangs instead of fixed to the head.
+    Quad { wide: f32, height: f32, panel: bool },
 }
 
 #[derive(Default)]
@@ -190,6 +202,7 @@ pub struct Display {
     misses: u32,
     configs: [xr::ViewConfigurationView; 2],
     over: Option<overlay::Overlay>,
+    interface: interface::Interface,
     space: xr::Space,
     local: xr::Space,
     waiter: xr::FrameWaiter,
@@ -205,6 +218,8 @@ pub struct Display {
 
 pub struct Pair {
     pub work: Work,
+    /// Where the title's interface goes, copied as it is.
+    pub interface: Option<Target>,
     layer: Layer,
     state: xr::FrameState,
 }
@@ -258,6 +273,7 @@ impl Binding {
             misses: 0,
             configs,
             over,
+            interface: interface::Interface::new(),
             space,
             local,
             waiter,
@@ -322,6 +338,7 @@ impl Display {
                     if e.reference_space_type() == xr::ReferenceSpaceType::LOCAL =>
                 {
                     head::space_changed();
+                    self.interface.reset();
                     self.last = None;
                 }
                 xr::Event::InteractionProfileChanged(_) => input::profile_changed(),
@@ -408,7 +425,7 @@ impl Display {
         }
         let quad = self.quad.as_mut().unwrap();
         let height = QUAD_WIDE * source[1] as f32 / source[0].max(1) as f32;
-        Ok((Work::Quad(quad.acquire([0.0; 4], AHEAD, 0.0)?), Layer::Quad { height }))
+        Ok((Work::Quad(quad.acquire([0.0; 4], AHEAD, 0.0)?), Layer::Quad { wide: QUAD_WIDE, height, panel: false }))
     }
 
     fn release(&mut self) -> Result<(), XrError> {
@@ -418,7 +435,7 @@ impl Display {
         if let Some(quad) = &mut self.quad {
             quad.release()?;
         }
-        Ok(())
+        self.interface.release()
     }
 
     /// The wait is on the host present worker, outside the queue lock. A returned
@@ -426,6 +443,7 @@ impl Display {
     pub fn start<L>(
         &mut self,
         content: Content,
+        interface: Option<interface::Picture>,
         lock: impl Fn() -> L,
     ) -> Result<Option<Pair>, XrError> {
         if self.disabled {
@@ -460,8 +478,8 @@ impl Display {
         }
         head::waited(state.predicted_display_time.as_nanos());
         if state.should_render {
-            match self.prepare(&state, content) {
-                Ok(Some((work, layer))) => return Ok(Some(Pair { work, layer, state })),
+            match self.prepare(&state, content).and_then(|made| self.with_interface(&state, made, interface)) {
+                Ok(Some((work, layer, interface))) => return Ok(Some(Pair { work, interface, layer, state })),
                 Ok(None) => {}
                 Err(error) => {
                     let _queue = lock();
@@ -510,9 +528,43 @@ impl Display {
         }
     }
 
+    /// The interface's image beside the frame's own, and the panel's place for this frame.
+    #[allow(clippy::type_complexity)]
+    fn with_interface(
+        &mut self,
+        state: &xr::FrameState,
+        made: Option<(Work, Layer)>,
+        picture: Option<interface::Picture>,
+    ) -> Result<Option<(Work, Layer, Option<Target>)>, XrError> {
+        let Some((work, layer)) = made else { return Ok(None) };
+        let Some(picture) = picture else {
+            self.interface.hide();
+            return Ok(Some((work, layer, None)));
+        };
+        if let Some(views) = self.locate(state, &self.local)? {
+            let [left, right] = views.map(|v| Pose::from(v.pose));
+            let position = std::array::from_fn(|i| (left.position[i] + right.position[i]) * 0.5);
+            self.interface.follow(Pose { orientation: left.orientation, position });
+        }
+        let target = self.interface.acquire(&self.session, &picture)?;
+        let layer = match layer {
+            // The flat picture is the interface's background: both hang in the same place.
+            Layer::Quad { height, .. } if target.is_some() => {
+                let wide = interface::metres(picture.wide_deg);
+                Layer::Quad { wide, height: height * wide / QUAD_WIDE, panel: true }
+            }
+            layer => layer,
+        };
+        Ok(Some((work, layer, target)))
+    }
+
     /// Ends the frame with the eyes' images as last released.
     fn project(&mut self, state: &xr::FrameState, views: Vec<xr::View>, local: bool) -> Result<(), XrError> {
         let [left, right] = self.eyes.as_ref().unwrap();
+        let mut layers = Vec::from_iter(self.interface.layer(&self.local));
+        if let Some(over) = &self.over {
+            layers.extend(over.layers(&self.local, &self.space));
+        }
         frame::end_projection(
             &mut self.stream,
             state,
@@ -521,7 +573,7 @@ impl Display {
             &views,
             &[&left.chain, &right.chain],
             &[left.extent, right.extent],
-            &self.over.as_ref().map_or_else(Vec::new, |over| over.layers(&self.local, &self.space)),
+            &layers,
         )?;
         self.last = Some((views, local));
         Ok(())
@@ -540,19 +592,21 @@ impl Display {
                 self.project(&pair.state, views, local)?;
                 self.counts.pairs += 1;
             }
-            Layer::Quad { height } => {
+            Layer::Quad { wide, height, panel } => {
                 let quad = self.quad.as_ref().unwrap();
                 let mut pose = xr::Posef::IDENTITY;
                 pose.position.z = -QUAD_AWAY;
+                let (space, pose) = if panel { (&self.local, self.interface.pose()) } else { (&self.space, pose) };
                 frame::end_quad(
                     &mut self.stream,
                     &pair.state,
                     self.blend,
-                    &self.space,
+                    space,
                     &quad.chain,
                     quad.extent,
                     pose,
-                    xr::Extent2Df { width: QUAD_WIDE, height },
+                    xr::Extent2Df { width: wide, height },
+                    self.interface.layer(&self.local).as_ref(),
                 )?;
                 self.counts.quads += 1;
             }

@@ -1619,7 +1619,7 @@ impl SwapchainPresenter {
             }
         }
 
-        let xr = self.xr.record(self.ctx, cmd, slot, title_frame, planes[0]);
+        let xr = self.xr.record(self.ctx, cmd, slot, title_frame, planes);
         let image = image_index as usize;
         let sdr_output = self.format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
         let presenting = self.framegen.as_mut().map(|fg| fg.configure(self.swapchain));

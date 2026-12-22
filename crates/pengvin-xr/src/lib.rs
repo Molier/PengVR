@@ -29,6 +29,7 @@ pub mod frame;
 pub mod head;
 pub mod host;
 pub mod input;
+pub mod interface;
 pub mod overlay;
 pub mod present;
 pub mod instance;

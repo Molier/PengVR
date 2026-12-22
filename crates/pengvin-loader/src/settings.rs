@@ -61,6 +61,8 @@ pub struct VrPlay {
     pub wheel_by_hand: bool,
     pub turn_shade: f32,
     pub first_person_start: bool,
+    /// The width of the title's interface in the headset, degrees; 0 leaves it out.
+    pub interface_deg: f32,
 }
 
 /// Host session identity and completed export states.

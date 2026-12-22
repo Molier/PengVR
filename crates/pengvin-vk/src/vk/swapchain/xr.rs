@@ -2,11 +2,13 @@
 //! Reuse the host's queue lock and slot fences, including when a window present fails.
 
 use super::{FRAMES_IN_FLIGHT, Plane, VkContext};
+use crate::vk::compose::Space;
 use crate::vk::dlssg::{self, OwnImage, Prepare, barrier, image_barrier, xr_depth};
 use crate::vk::ffi::*;
 use pengvin_loader::stereo::LateSplit;
 use pengvin_probe::MutexGuard;
 pub use pengvin_xr::present::Target;
+use pengvin_xr::interface::Picture;
 use pengvin_xr::present::{Content, Display, Pair, Work};
 use std::sync::{Arc, OnceLock};
 
@@ -57,8 +59,9 @@ impl Resources {
         cmd: VkCommandBuffer,
         slot: usize,
         title_frame: u64,
-        scene: Plane<'_>,
+        planes: &[Plane<'_>],
     ) -> Option<Frame> {
+        let &scene = planes.first()?;
         let mut display = ctx.xr.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
         self.held[slot] = None; // previous use of this slot passed its fence
         if !display.active() {
@@ -80,7 +83,14 @@ impl Resources {
             (None, LateSplit::Sbs) => Content::Flat([0; 2]),
             (None, _) => Content::Nothing,
         };
-        let pair = match display.start(content, || ctx.graphics_queue().lock()) {
+        let shown = settings.vr_play.interface_deg;
+        let over = planes[1..].iter().find(|p| shown > 0.0 && p.space == Space::Srgb);
+        let picture = over.map(|p| Picture {
+            size: [p.image.desc.width, p.image.desc.height],
+            format: p.image.format_info.vk_format as u32,
+            wide_deg: shown,
+        });
+        let pair = match display.start(content, picture, || ctx.graphics_queue().lock()) {
             Ok(pair) => pair?,
             Err(error) => {
                 xr_depth::stop();
@@ -90,6 +100,7 @@ impl Resources {
         };
         let record = record.expect("only a recorder's content gets images");
         let work = pair.work;
+        let interface = over.zip(pair.interface);
         let mut frame = Frame {
             ctx,
             display,
@@ -110,6 +121,9 @@ impl Resources {
             }),
             (Work::Eyes(_), None) => Err("eyes without a 3D picture".to_owned()),
         };
+        if let Some((plane, target)) = interface {
+            copy(ctx, cmd, plane.image.image, &target);
+        }
         match result {
             Ok(()) => frame.recorded = true,
             Err(error) => {
@@ -170,6 +184,40 @@ impl Resources {
         }
         Ok(())
     }
+}
+
+/// The bytes of `from`, which rests in GENERAL, into the runtime's image of the same size.
+fn copy(ctx: &VkContext, cmd: VkCommandBuffer, from: VkImage, target: &Target) {
+    let layout = |old, new| image_barrier(target.image, dlssg::COLOUR, old, new);
+    barrier(ctx, cmd, &[layout(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)]);
+    let layers = VkImageSubresourceLayers {
+        aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+        mipLevel: 0,
+        baseArrayLayer: 0,
+        layerCount: 1,
+    };
+    let region = VkImageCopy2 {
+        sType: VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+        pNext: std::ptr::null(),
+        srcSubresource: layers,
+        srcOffset: VkOffset3D::default(),
+        dstSubresource: layers,
+        dstOffset: VkOffset3D::default(),
+        extent: VkExtent3D { width: target.size[0], height: target.size[1], depth: 1 },
+    };
+    let info = VkCopyImageInfo2 {
+        sType: VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+        pNext: std::ptr::null(),
+        srcImage: from,
+        srcImageLayout: VK_IMAGE_LAYOUT_GENERAL,
+        dstImage: target.image,
+        dstImageLayout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        regionCount: 1,
+        pRegions: &region,
+    };
+    // SAFETY: a recording command buffer; both images live past its fence and the structures through the call.
+    unsafe { (ctx.dev.cmd_copy_image2)(cmd, &info) };
+    barrier(ctx, cmd, &[layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)]);
 }
 
 impl Frame {

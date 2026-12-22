@@ -1168,6 +1168,9 @@ pengvin_core::section! {
         #[title = "Menus as a flat screen"]
         #[help = "With openxr on and late_split sbs, shows frames without a 3D picture as a screen two metres ahead."]
         pub flat_quad: bool = false,
+        #[title = "Interface width in the headset (degrees)"]
+        #[help = "With openxr on, shows the title's menus and HUD on a see-through panel two metres ahead, this wide; 0 leaves them out. 60 to 70 reads well."]
+        pub interface_deg: f32 = 0.0,
         #[title = "Controllers as the gamepad"]
         #[help = "With openxr on, the headset's controllers are the title's pad: sticks, triggers, face buttons and D-pad. Holding Menu recentres."]
         pub controllers: bool = false,
@@ -2106,6 +2109,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             wheel_by_hand: s.vr.wheel_by_hand,
             turn_shade: s.vr.turn_shade,
             first_person_start: s.vr.first_person_start,
+            interface_deg: s.vr.interface_deg,
         },
     };
     (loader, fly)
@@ -2914,7 +2918,7 @@ mod tests {
         use pengvin_loader::stereo::Aim;
         let read = |s: &Settings| loader_settings(s).0.vr_play;
         let off = read(&Settings::default());
-        assert!(!off.controllers && off.aim == Aim::Title && !off.aim_dot && !off.holsters && !off.first_person_start);
+        assert!(!off.controllers && off.aim == Aim::Title && !off.aim_dot && !off.holsters && !off.first_person_start && off.interface_deg == 0.0);
         let mut settings = Settings::default();
         for text in ["vr.controllers=true", "vr.aim=hand", "vr.turn_snap_deg=30", "vr.left_handed=true"] {
             let flag = Flag::set(text).expect("vr play flag parses");

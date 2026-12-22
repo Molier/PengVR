@@ -1,0 +1,163 @@
+//! The title's interface (menus, HUD, prompts), which it presents as a picture of its own over the scene: a
+//! see-through panel two metres ahead that glides after the head ([`Follow`]). The host copies the picture's bytes as
+//! they are; the swapchain names them sRGB.
+
+use std::time::Instant;
+
+use ash::vk;
+use openxr as xr;
+use vixr_core::comfort::follow::Follow;
+use vixr_core::motion::steer;
+use vixr_core::stereo::orient::qrot;
+
+use crate::head::Pose;
+use crate::present::{Eye, Target};
+use crate::{G, XrError, swapchain};
+
+/// Metres ahead.
+pub(crate) const AWAY: f32 = 2.0;
+
+/// The interface of this present: its size, its Vulkan format, and how wide to show it, degrees.
+#[derive(Clone, Copy, Debug)]
+pub struct Picture {
+    pub size: [u32; 2],
+    pub format: u32,
+    pub wide_deg: f32,
+}
+
+pub(crate) struct Interface {
+    chain: Option<(Eye, u32)>,
+    /// Of other sizes; frames in flight may still write them.
+    old: Vec<Eye>,
+    /// The panel's width in metres while the last frame had an interface.
+    shown: Option<f32>,
+    follow: Follow,
+    stepped: Option<Instant>,
+    pose: xr::Posef,
+    refused: bool,
+}
+
+/// The format whose bytes are `format`'s, read as sRGB.
+fn as_srgb(format: u32) -> Option<u32> {
+    let same = match vk::Format::from_raw(format as i32) {
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_SRGB,
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_SRGB,
+        _ => return None,
+    };
+    Some(same.as_raw() as u32)
+}
+
+pub(crate) fn metres(wide_deg: f32) -> f32 {
+    2.0 * AWAY * (wide_deg.clamp(20.0, 110.0).to_radians() * 0.5).tan()
+}
+
+impl Interface {
+    pub fn new() -> Self {
+        Self {
+            chain: None,
+            old: Vec::new(),
+            shown: None,
+            follow: Follow::default(),
+            stepped: None,
+            pose: xr::Posef::IDENTITY,
+            refused: false,
+        }
+    }
+
+    /// An image to copy `picture` into; `None` when its bytes are not ones the headset takes.
+    pub fn acquire(&mut self, session: &xr::Session<G>, picture: &Picture) -> Result<Option<Target>, XrError> {
+        self.shown = None;
+        let format = as_srgb(picture.format).filter(|_| picture.size.iter().all(|&n| n > 0));
+        let Some(format) = format.filter(|_| !self.refused) else {
+            return Ok(None);
+        };
+        if self.chain.as_ref().is_none_or(|(eye, made)| eye.size() != picture.size || *made != format) {
+            if !swapchain::formats(session)?.contains(&format) {
+                tracing::warn!(?picture, "vr.interface: the headset takes no such picture; none is shown");
+                self.refused = true;
+                return Ok(None);
+            }
+            let made = Eye::new(session, format, picture.size)?;
+            self.old.extend(self.chain.replace((made, format)).map(|(eye, _)| eye));
+        }
+        let Some((eye, _)) = &mut self.chain else { return Ok(None) };
+        let target = eye.acquire([0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0)?;
+        self.shown = Some(metres(picture.wide_deg));
+        Ok(Some(target))
+    }
+
+    /// Nothing to show from this frame on.
+    pub fn hide(&mut self) {
+        self.shown = None;
+    }
+
+    pub fn release(&mut self) -> Result<(), XrError> {
+        self.chain.as_mut().map_or(Ok(()), |(eye, _)| eye.release())
+    }
+
+    /// Where the panel is for a head at `head`, in the head's space.
+    pub fn follow(&mut self, head: Pose) {
+        let now = Instant::now();
+        let dt = self.stepped.replace(now).map_or(0.0, |at| now.duration_since(at).as_secs_f32());
+        let Some([yaw, _]) = steer::angles(qrot(head.orientation, [0.0, 0.0, -1.0])) else { return };
+        let (from, yaw) = self.follow.step(head.position, yaw, dt);
+        let ahead = steer::direction([yaw, 0.0]);
+        let (s, c) = (yaw * 0.5).sin_cos();
+        self.pose = xr::Posef {
+            orientation: xr::Quaternionf { x: 0.0, y: s, z: 0.0, w: c },
+            position: xr::Vector3f {
+                x: from[0] + ahead[0] * AWAY,
+                y: from[1] + ahead[1] * AWAY,
+                z: from[2] + ahead[2] * AWAY,
+            },
+        };
+    }
+
+    /// The space jumped or the player asked for a new centre.
+    pub fn reset(&mut self) {
+        self.follow.reset();
+    }
+
+    pub fn pose(&self) -> xr::Posef {
+        self.pose
+    }
+
+    pub fn layer<'a>(&'a self, space: &'a xr::Space) -> Option<xr::CompositionLayerQuad<'a, G>> {
+        let (width, (eye, _)) = (self.shown?, self.chain.as_ref()?);
+        let [w, h] = eye.size();
+        // Its colours are already multiplied by its alpha.
+        Some(
+            xr::CompositionLayerQuad::new()
+                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                .space(space)
+                .eye_visibility(xr::EyeVisibility::BOTH)
+                .sub_image(eye.whole())
+                .pose(self.pose)
+                .size(xr::Extent2Df { width, height: width * h as f32 / w.max(1) as f32 }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_same_bytes_are_named_srgb() {
+        assert_eq!(as_srgb(37), Some(43));
+        assert_eq!(as_srgb(43), Some(43));
+        assert_eq!(as_srgb(44), Some(50));
+        assert_eq!(as_srgb(97), None);
+        assert!((metres(61.93) - 2.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_panel_hangs_level_before_a_tilted_head() {
+        let mut interface = Interface::new();
+        let half = std::f32::consts::FRAC_PI_4;
+        // Looking left.
+        interface.follow(Pose { orientation: [0.0, half.sin(), 0.0, half.cos()], position: [1.0, 1.6, 0.0] });
+        let at = interface.pose().position;
+        assert!((at.x + 1.0).abs() < 1e-5 && (at.y - 1.6).abs() < 1e-6 && at.z.abs() < 1e-5, "{at:?}");
+    }
+}
