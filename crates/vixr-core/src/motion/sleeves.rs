@@ -18,6 +18,8 @@ type Q = [f32; 4];
 const WINDOW: u32 = 90;
 const RIGID: f32 = 0.45;
 const TELLS_M: f32 = 0.04;
+/// So many windows in a row change what is known, or a point of the cloth would jump to and fro.
+const DOUBTS: u8 = 4;
 /// Nearer to the bone's line than this is on it, until it is known; further than the second it cannot be.
 const NEAR_M: f32 = 0.10;
 const FAR_M: f32 = 0.22;
@@ -49,11 +51,13 @@ struct Track {
     low: [V; 3],
     high: [V; 3],
     rides: Option<bool>,
+    /// Windows in a row that said otherwise.
+    doubts: u8,
 }
 
 impl Track {
     fn new() -> Self {
-        Self { low: [[f32::MAX; 3]; 3], high: [[f32::MIN; 3]; 3], rides: None }
+        Self { low: [[f32::MAX; 3]; 3], high: [[f32::MIN; 3]; 3], rides: None, doubts: 0 }
     }
 
     fn span(&self, of: usize) -> f32 {
@@ -92,10 +96,13 @@ impl Sleeve {
             if done {
                 let trunk = track.span(2);
                 if trunk >= TELLS_M {
-                    track.rides = Some(track.span(0).min(track.span(1)) < trunk * RIGID);
+                    let says = track.span(0).min(track.span(1)) < trunk * RIGID;
+                    track.doubts = if track.rides.is_some_and(|rides| rides != says) { track.doubts + 1 } else { 0 };
+                    if track.rides.is_none() || track.doubts >= DOUBTS {
+                        (track.rides, track.doubts) = (Some(says), 0);
+                    }
                 }
-                let rides = track.rides;
-                *track = Track { rides, ..Track::new() };
+                *track = Track { rides: track.rides, doubts: track.doubts, ..Track::new() };
             }
             let near = upper.0.min(fore.0);
             // At the very shoulder the shirt is the trunk's.

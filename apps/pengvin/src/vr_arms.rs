@@ -158,6 +158,8 @@ struct State {
     /// `[vr] arms_calm` too: the drawn body under the view, and how far it goes in the title's world.
     own: (OwnBody, Option<Instant>),
     under: [f32; 3],
+    /// The same of the pose that was drawn last, which `wrists` are of.
+    drawn_under: [f32; 3],
     found: Option<Found>,
     wrists: [Option<Posed>; 2],
     holds: [Hold; 2],
@@ -507,7 +509,8 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
     let first = buffer + 0x30 + model * 48;
     let parents = shorts(pointer(data + 0x40)?, bones)?;
     let as_given = floats::<12>(first, model)?;
-    let under = into(&camera_basis(&rows(&hands.body))?, state(|s| s.under));
+    let goes = state(|s| s.under);
+    let under = into(&camera_basis(&rows(&hands.body))?, goes);
     let mut poses = as_given.clone();
     for bone in poses.iter_mut() {
         for (at, by) in bone[4..7].iter_mut().zip(under) {
@@ -539,6 +542,7 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
             (s.skeleton, s.data) = (skeleton, data);
         }
         if skeleton == s.skeleton {
+            s.drawn_under = goes;
             s.wrists = wrists.map(|w| w.map(|wrist| Posed { wrist, when: hands.when }));
         }
         Some(changes)
@@ -599,7 +603,7 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
     let bone = usize::try_from(bone).ok()?;
     let axes = camera_basis(&rows(&body))?;
     // Where the animated hand of the moved body has it; what hangs on the rest of the body goes with that.
-    let under = into(&axes, state(|s| s.under));
+    let under = into(&axes, state(|s| s.drawn_under));
     let at = into(&axes, reach);
     let as_given = Held { axes: rows(given).map(|v| into(&axes, v)), at: std::array::from_fn(|i| at[i] + under[i]) };
     // The title's own function: not under our lock.
