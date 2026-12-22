@@ -210,7 +210,7 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample) -> Option<Hands>
     let s = settings();
     let fit = Fit::new(s.world_scale, s.height_m);
     let eye = fit.into_title(seen.recentred.position);
-    let hands = input::hands();
+    let hands = input::hands_at(seen);
     let targets = [input::LEFT, input::RIGHT].map(|side| {
         let hand = hands[side]?;
         let real: [f32; 3] = std::array::from_fn(|i| hand.grip.position[i] - seen.recentred.position[i]);

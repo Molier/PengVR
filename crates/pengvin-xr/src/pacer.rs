@@ -413,7 +413,7 @@ fn run(
         let start = Instant::now();
         let state = frame::wait(&mut frames.waiter)?;
         let waited = Instant::now();
-        head::waited(state.predicted_display_time.as_nanos());
+        head::waited(state.predicted_display_time.as_nanos(), state.predicted_display_period.as_nanos());
         lock(&shared.clock).state = Some(state);
         if slack.sleep_us > 0 {
             std::thread::sleep(Duration::from_micros(slack.sleep_us));

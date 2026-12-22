@@ -6,7 +6,7 @@
 //! ```text
 //! present worker   start(): actions, bindings, the session's one xrAttachSessionActionSets
 //! input poll       sync(): xrSyncActions and every state, about 125 times a second -> Raw
-//! title's thread   hands(): grip and aim poses at the time the frame should be shown, from the recentred origin
+//! title's thread   hands_at(): grip and aim poses at the time the frame should be shown, from the recentred origin
 //! input poll       vibrate(): a hand's motor, strength and pitch, or a pulse of our own
 //! ```
 //!
@@ -361,6 +361,9 @@ struct Stats {
     syncs: u32,
     active: u32,
     failed: u32,
+    /// Syncs at which the runtime knew where a hand was, asked for or not.
+    tracked: [u32; 2],
+    /// Poses the title's side asked for: got, and not to be had. Nobody asks in menus and most of the time in vehicles.
     located: [u32; 2],
     lost: [u32; 2],
     last: Raw,
@@ -406,6 +409,7 @@ impl Stats {
             syncs: 0,
             active: 0,
             failed: 0,
+            tracked: [0; 2],
             located: [0; 2],
             lost: [0; 2],
             last: Raw::default(),
@@ -464,7 +468,16 @@ pub fn sync() -> Option<Raw> {
 
 /// Both hands (left, right) at the time a frame drawn now should be shown.
 pub fn hands() -> [Option<Hand>; 2] {
-    let (Some(target_ns), Some(center)) = (head::target_ns(), head::center()) else {
+    head::target_ns().map_or([None; 2], hands_at_ns)
+}
+
+/// Both hands for the very time `seen`'s head is for: the two fit each other however late this is asked.
+pub fn hands_at(seen: &head::Sample) -> [Option<Hand>; 2] {
+    hands_at_ns(seen.rendered.target_ns)
+}
+
+fn hands_at_ns(target_ns: i64) -> [Option<Hand>; 2] {
+    let Some(center) = head::center() else {
         return [None; 2];
     };
     let mut input = lock();
@@ -694,6 +707,12 @@ impl Input {
         }
         self.stats.active += u32::from(active);
         self.stats.last = raw;
+        if let Some(time) = head::target_ns() {
+            for (side, tracked) in self.sides.iter().zip(&mut self.stats.tracked) {
+                let at = side.grip.locate(&self.local, xr::Time::from_nanos(time));
+                *tracked += u32::from(at.is_ok_and(|at| at.location_flags.contains(xr::SpaceLocationFlags::POSITION_TRACKED)));
+            }
+        }
         self.look();
         if active && std::mem::take(&mut self.tell_profile) {
             self.profile();
@@ -864,7 +883,7 @@ impl Input {
             return;
         }
         let r = s.last;
-        tracing::info!(syncs = s.syncs, active = s.active, failed = s.failed, located = ?s.located, lost = ?s.lost,
+        tracing::info!(syncs = s.syncs, active = s.active, failed = s.failed, tracked = ?s.tracked, located = ?s.located, lost = ?s.lost,
             buttons = format_args!("{:#x}", r.buttons), triggers = ?r.triggers, squeezes = ?r.squeezes, sticks = ?r.sticks,
             touches = format_args!("{:#x}", r.touches), feels = r.feels, buzzes = ?s.buzzes,
             "vr.input: per second");
