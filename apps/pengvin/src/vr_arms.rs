@@ -124,6 +124,33 @@ static BONES: AtomicU32 = AtomicU32::new(0);
 static HELD_MOVED: AtomicU32 = AtomicU32::new(0);
 static HELD_LEFT: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicU32 = AtomicU32::new(0);
+/// Between a frame's camera and the main picture's palettes: the longest wait (ms), and how far (m) and by how much
+/// (degrees) the body went meanwhile. The arms are off by that.
+static BEHIND: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
+/// The player's lowest bone below the body's place, metres: how far down the feet are.
+static FEET: AtomicU32 = AtomicU32::new(0);
+
+/// How far the feet are below the body's place; `None` before the arms were found.
+pub fn feet_below() -> Option<f32> {
+    Some(f32::from_bits(FEET.load(Ordering::Relaxed))).filter(|low| (0.5..1.5).contains(low))
+}
+
+/// Tells the calibration the character's size, from the skeleton the title has just posed.
+fn sized(rig: &Rig, poses: &[Bone], map: &[i16]) {
+    let point = |i: usize| {
+        let bone = poses.get(usize::try_from(*map.get(i)?).ok()?)?;
+        Some([bone[4], bone[5], bone[6]]).filter(|at| at.iter().all(|v| v.is_finite()))
+    };
+    let low = (0..map.len()).filter_map(point).fold(0.0f32, |low, at| low.min(at[2]));
+    FEET.store((-low).to_bits(), Ordering::Relaxed);
+    let apart = |a: usize, b: usize| {
+        let (a, b) = (point(a)?, point(b)?);
+        let d: [f32; 3] = std::array::from_fn(|i| a[i] - b[i]);
+        Some(dot3(&d, &d).sqrt())
+    };
+    let [shoulder, elbow, wrist] = rig[input::RIGHT].joints;
+    vixr_play::calibrate::character(None, apart(shoulder, elbow).zip(apart(elbow, wrist)).map(|(a, b)| a + b));
+}
 
 fn state<R>(with: impl FnOnce(&mut State) -> R) -> R {
     with(STATE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(State::default))
@@ -223,7 +250,7 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample, gun: bool) -> Op
     let s = settings();
     let fit = Fit::new(s.world_scale, s.height_m);
     let eye = fit.into_title(seen.recentred.position);
-    let hands = input::hands();
+    let hands = input::hands_at(seen);
     let targets = [input::LEFT, input::RIGHT].map(|side| {
         let hand = hands[side]?;
         let real: [f32; 3] = std::array::from_fn(|i| hand.grip.position[i] - seen.recentred.position[i]);
@@ -234,7 +261,7 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample, gun: bool) -> Op
         // The way the shots go, not the way the handle leans.
         let q = quat_mul(&hand.aim.orientation, &wrist_tilt(s.vr_play.aim_pitch_deg, side == input::RIGHT && !gun));
         let grip = GripPose {
-            offset: std::array::from_fn(|i| at[i] - eye[i]),
+            offset: vixr_core::comfort::body::reach(std::array::from_fn(|i| at[i] - eye[i]), s.reach),
             forward: quat_rotate_vec(&q, &[0.0, 0.0, -1.0]),
             up: quat_rotate_vec(&q, &[0.0, 1.0, 0.0]),
         };
@@ -254,6 +281,7 @@ fn report(led: bool, targets: Option<[Option<WristTarget>; 2]>) {
     let count = |n: &AtomicU32| n.swap(0, Ordering::Relaxed);
     let wrists = targets.map(|t| t.map(|t| t.map(|t| t.wrist)));
     tracing::info!(led, ?wrists, palettes = count(&PALETTES), bones = count(&BONES), busy = count(&BUSY),
+        behind_ms_m_deg = ?std::mem::take(&mut *BEHIND.lock().unwrap_or_else(|e| e.into_inner())),
         held_moved = count(&HELD_MOVED), held_left = count(&HELD_LEFT), "vr.arms: per second");
 }
 
@@ -333,6 +361,7 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         let mut wrists = [None, None];
         let changes = arm_rig::plan(rig, &parents, &poses, &map, hands.targets, &mut wrists)?;
         if main {
+            sized(rig, &poses, &map);
             (s.skeleton, s.data) = (skeleton, data);
         }
         if skeleton == s.skeleton {
@@ -349,6 +378,13 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         moved.before.push((at, poses[*i]));
     }
     PALETTES.fetch_add(1, Ordering::Relaxed);
+    if main && let Some(body) = matrix(hands.player + BODY_AT) {
+        let went = between(hands.body[3], body[3]);
+        let turned = dot3(&rows(&hands.body)[1], &rows(&body)[1]).clamp(-1.0, 1.0).acos().to_degrees();
+        let now = [hands.when.elapsed().as_secs_f32() * 1000.0, dot3(&went, &went).sqrt(), turned];
+        let mut most = BEHIND.lock().unwrap_or_else(|e| e.into_inner());
+        *most = std::array::from_fn(|i| most[i].max(now[i]));
+    }
     BONES.store(changes.len() as u32, Ordering::Relaxed);
     Some(moved)
 }

@@ -51,8 +51,10 @@ pub struct Rendered {
     pub moved: bool,
     /// Which LOCAL space it is in: the runtime can move the space's origin.
     pub epoch: u32,
-    /// The display time it was predicted for.
+    /// The display time it was predicted for: a refresh of the headset's.
     pub target_ns: i64,
+    /// The same before it was put on a refresh, for learning the lead.
+    pub wanted_ns: i64,
     pub sampled: Instant,
     /// The title's camera as drawn, head included: right, forward and up, and the place, in the title's world.
     pub camera: Option<([[f32; 3]; 3], [f32; 3])>,
@@ -76,11 +78,36 @@ impl Lead {
     }
 }
 
+/// `wanted` moved to the nearest refresh. A picture is only ever shown at one, so a pose for the time in between is up to
+/// half a refresh wrong, another way each frame: a hand moving evenly goes in uneven steps. The runtime turns the picture
+/// to the newest head, but the hand is drawn into it. (That its cause is the time and not the tracking is from
+/// cyberpunk-vr-port, src/Runtimes/OpenXRFrameLoop.cpp, MIT.)
+fn on_refresh(display_ns: i64, refresh_ns: i64, wanted_ns: i64) -> i64 {
+    if refresh_ns <= 0 {
+        return wanted_ns;
+    }
+    display_ns + (wanted_ns - display_ns + refresh_ns / 2).div_euclid(refresh_ns) * refresh_ns
+}
+
+impl Tracker {
+    /// When a frame drawn now should be shown: on a refresh, and as reckoned. `None` while the headset does not show us.
+    fn target(&self, now: Instant) -> Option<[i64; 2]> {
+        let (at, display_ns) = self.clock?;
+        let since = now.duration_since(at);
+        let wanted = display_ns + since.as_nanos() as i64 + self.lead.0;
+        (since <= CLOCK_STALE).then(|| [on_refresh(display_ns, self.refresh_ns, wanted), wanted])
+    }
+}
+
 struct Tracker {
     view: xr::Space,
     local: xr::Space,
+    /// The room, with its floor; `None` where the runtime has none.
+    stage: Option<xr::Space>,
     /// The last `xrWaitFrame`'s return and the display time it gave.
     clock: Option<(Instant, i64)>,
+    /// The shortest period the runtime named: the panel's refresh. It names two of them while it runs an app at half rate.
+    refresh_ns: i64,
     lead: Lead,
     center: Center,
     origin: [f32; 3],
@@ -111,7 +138,9 @@ pub(crate) fn start(session: &xr::Session<G>) -> Result<(), XrError> {
     let tracker = Tracker {
         view: space(xr::ReferenceSpaceType::VIEW)?,
         local: space(xr::ReferenceSpaceType::LOCAL)?,
+        stage: space(xr::ReferenceSpaceType::STAGE).ok(),
         clock: None,
+        refresh_ns: 0,
         lead: Lead(50_000_000),
         center: Center::default(),
         origin: [0.0; 3],
@@ -129,8 +158,11 @@ pub(crate) fn stop() {
     lock(&SCREEN).eyes = None;
 }
 
-pub(crate) fn waited(display_ns: i64) {
+pub(crate) fn waited(display_ns: i64, period_ns: i64) {
     if let Some(t) = lock(&TRACKER).as_mut() {
+        if period_ns >= 4_000_000 && (t.refresh_ns == 0 || period_ns < t.refresh_ns) {
+            t.refresh_ns = period_ns;
+        }
         t.clock = Some((Instant::now(), display_ns));
     }
 }
@@ -147,7 +179,7 @@ pub(crate) fn space_changed() {
 /// `rendered` is shown at `display_ns`. False when it belongs to a LOCAL space that is gone.
 pub(crate) fn shown(rendered: &Rendered, display_ns: i64) -> bool {
     lock(&TRACKER).as_mut().is_some_and(|t| {
-        t.lead.shown(display_ns - rendered.target_ns);
+        t.lead.shown(display_ns - rendered.wanted_ns);
         t.epoch == rendered.epoch
     })
 }
@@ -188,12 +220,7 @@ pub fn sample(moves: bool) -> Option<Sample> {
     let mut tracker = lock(&TRACKER);
     let t = tracker.as_mut()?;
     let now = Instant::now();
-    let (at, display_ns) = t.clock?;
-    let since = now.duration_since(at);
-    if since > CLOCK_STALE {
-        return None;
-    }
-    let target_ns = display_ns + since.as_nanos() as i64 + t.lead.0;
+    let [target_ns, wanted_ns] = t.target(now)?;
     let found = t.view.locate(&t.local, xr::Time::from_nanos(target_ns)).ok();
     let valid = found.filter(|l| {
         l.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID)
@@ -209,7 +236,7 @@ pub fn sample(moves: bool) -> Option<Sample> {
     let (head, heading) = (t.last?, t.center.heading?);
     let (orientation, position) = recentred(heading, t.origin, head.orientation, head.position);
     Some(Sample {
-        rendered: Rendered { head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, sampled: now, camera: None },
+        rendered: Rendered { head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, wanted_ns, sampled: now, camera: None },
         recentred: Pose { orientation, position },
     })
 }
@@ -218,9 +245,7 @@ pub fn sample(moves: bool) -> Option<Sample> {
 pub(crate) fn target_ns() -> Option<i64> {
     let tracker = lock(&TRACKER);
     let t = tracker.as_ref()?;
-    let (at, display_ns) = t.clock?;
-    let since = at.elapsed();
-    (since <= CLOCK_STALE).then(|| display_ns + since.as_nanos() as i64 + t.lead.0)
+    t.target(Instant::now()).map(|[target, _]| target)
 }
 
 /// The recentred origin in LOCAL: its level heading and its place. `None` before the first head pose.
@@ -228,6 +253,15 @@ pub fn center() -> Option<Pose> {
     let tracker = lock(&TRACKER);
     let t = tracker.as_ref()?;
     Some(Pose { orientation: t.center.heading?, position: t.origin })
+}
+
+/// How far the eyes are over the runtime's floor now, metres. A room that was never set up may have a wrong one.
+pub fn over_floor() -> Option<f32> {
+    let tracker = lock(&TRACKER);
+    let t = tracker.as_ref()?;
+    let [target_ns, _] = t.target(Instant::now())?;
+    let found = t.view.locate(t.stage.as_ref()?, xr::Time::from_nanos(target_ns)).ok()?;
+    found.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID).then_some(found.pose.position.y)
 }
 
 /// Takes the next head pose as the new centre.
@@ -287,7 +321,7 @@ mod tests {
 
     fn drawn(target_ns: i64) -> Rendered {
         let head = Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] };
-        Rendered { head, drawn: head.orientation, moved: true, epoch: 0, target_ns, sampled: Instant::now(), camera: None }
+        Rendered { head, drawn: head.orientation, moved: true, epoch: 0, target_ns, wanted_ns: target_ns, sampled: Instant::now(), camera: None }
     }
 
     #[test]
@@ -338,6 +372,18 @@ mod tests {
             lead.shown(-1_000_000_000);
         }
         assert_eq!(lead.0, 0);
+    }
+
+    #[test]
+    fn a_hand_moving_evenly_is_drawn_in_even_steps() {
+        const R: i64 = 11_111_111;
+        // Frames 22.2 ms apart, sampled a few ms sooner or later each: all for the refresh they are shown at.
+        for (n, off) in [0i64, 3, -4, 5, -5, 1].into_iter().enumerate() {
+            let shown = 1_000 + n as i64 * 2 * R;
+            assert_eq!(on_refresh(1_000, R, shown + off * 1_000_000), shown);
+        }
+        assert_eq!(on_refresh(1_000, R, 900), 1_000);
+        assert_eq!(on_refresh(1_000, 0, 1_234), 1_234, "before the runtime named a period");
     }
 
     #[test]

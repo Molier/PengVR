@@ -69,7 +69,92 @@ pub(super) const LISTED: &[&str] = &[
     "input.buttons.down",
     "input.buttons.left",
     "input.buttons.right",
+    "vr.height_m",
+    "vr.world_scale",
+    "vr.reach",
+    "vr.trigger_ready",
+    "vr.aim_pitch_deg",
+    "vr.aim_dot",
+    "vr.two_handed",
+    "vr.holsters",
+    "vr.kneel",
+    "vr.punch",
+    "vr.vehicle_aim",
+    "vr.steer_deg",
+    "vr.turn_snap_deg",
+    "vr.turn_speed_deg",
+    "vr.turn_shade",
+    "vr.walk_by_head",
+    "vr.interface_deg",
 ];
+
+/// The place of a `[vr]` row's value in the run's settings: these follow the menu at once.
+enum Live<'a> {
+    Switch(&'a mut bool),
+    Number(&'a mut f32),
+}
+
+fn vr_live<'a>(s: &'a mut pengvin_loader::settings::Settings, key: &str) -> Option<Live<'a>> {
+    use Live::{Number, Switch};
+    let play = &mut s.vr_play;
+    Some(match key.strip_prefix("vr.")? {
+        "height_m" => Number(&mut s.height_m),
+        "world_scale" => Number(&mut s.world_scale),
+        "reach" => Number(&mut s.reach),
+        "trigger_ready" => Switch(&mut play.trigger_ready),
+        "aim_pitch_deg" => Number(&mut play.aim_pitch_deg),
+        "aim_dot" => Switch(&mut play.aim_dot),
+        "two_handed" => Switch(&mut play.two_handed),
+        "holsters" => Switch(&mut play.holsters),
+        "kneel" => Switch(&mut play.kneel),
+        "punch" => Switch(&mut play.punch),
+        "vehicle_aim" => Switch(&mut play.vehicle_aim),
+        "steer_deg" => Number(&mut play.steer_deg),
+        "turn_snap_deg" => Number(&mut play.turn_snap_deg),
+        "turn_speed_deg" => Number(&mut play.turn_speed_deg),
+        "turn_shade" => Number(&mut play.turn_shade),
+        "walk_by_head" => Switch(&mut play.walk_by_head),
+        "interface_deg" => Number(&mut play.interface_deg),
+        _ => return None,
+    })
+}
+
+/// What a `[vr]` row stands at now, whether config.toml or a launch option gave it.
+fn vr_now(key: &str) -> Option<toml::Value> {
+    let mut now = pengvin_loader::settings::settings().clone();
+    pengvin_core::config::shown(&match vr_live(&mut now, key)? {
+        Live::Switch(on) => toml::Value::Boolean(*on),
+        Live::Number(number) => toml::Value::Float(f64::from(*number)),
+    })
+}
+
+#[cfg(test)]
+pub(super) fn follows_at_once(key: &str) -> bool {
+    vr_now(key).is_some()
+}
+
+fn vr_set(key: &str, value: &toml::Value) -> bool {
+    if vr_now(key).is_none() {
+        return false;
+    }
+    pengvin_loader::settings::change(|s| match vr_live(s, key) {
+        Some(Live::Switch(on)) => *on = value.as_bool().unwrap_or(*on),
+        Some(Live::Number(at)) => *at = number(value),
+        None => {}
+    });
+    true
+}
+
+/// Writes what the calibration found to config.toml.
+pub(super) fn keep_fitted(fitted: vixr_core::comfort::body::Fitted) {
+    for (key, value) in [("vr.world_scale", fitted.world_scale), ("vr.reach", fitted.reach), ("vr.height_m", 0.0)] {
+        super::config::queue(key, Some(value));
+    }
+    super::config::mark_dirty();
+    super::config::save_if_dirty();
+    reload();
+    super::page::refresh_soon();
+}
 
 /// The steps a listed number offers; `None` first is the unset value. Labels are percents for the scales.
 const LISTED_STEPS: &[(&str, &[f64], bool)] = &[
@@ -77,6 +162,15 @@ const LISTED_STEPS: &[(&str, &[f64], bool)] = &[
     ("display.hdr_peak", &[400.0, 600.0, 800.0, 1000.0, 1500.0, 2000.0, 4000.0, 10000.0], false),
     ("display.hdr_ui_white", &[100.0, 150.0, 203.0, 250.0, 300.0, 400.0], false),
     ("display.render_scale", &[0.5, 0.6, 0.67, 0.75, 0.8, 0.9, 1.0], true),
+    ("vr.height_m", &[-0.3, -0.25, -0.2, -0.15, -0.1, -0.05, 0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3], false),
+    ("vr.world_scale", &[0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25], true),
+    ("vr.reach", &[0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.35], true),
+    ("vr.aim_pitch_deg", &[-40.0, -35.0, -30.0, -25.0, -20.0, -15.0, -10.0, -5.0, 0.0, 5.0, 10.0, 15.0, 20.0], false),
+    ("vr.steer_deg", &[0.0, 60.0, 80.0, 100.0, 120.0, 150.0], false),
+    ("vr.turn_snap_deg", &[0.0, 15.0, 30.0, 45.0, 60.0, 90.0], false),
+    ("vr.turn_speed_deg", &[60.0, 90.0, 120.0, 150.0, 180.0, 240.0, 300.0], false),
+    ("vr.turn_shade", &[0.0, 0.3, 0.5, 0.7, 1.0], true),
+    ("vr.interface_deg", &[0.0, 40.0, 48.0, 56.0, 64.0, 72.0, 80.0], false),
 ];
 
 /// A row of [`LISTED`].
@@ -96,9 +190,13 @@ fn listed_rows(resolved: &settings::Resolved, pinned: &[String]) -> Vec<Listed> 
     LISTED
         .iter()
         .filter_map(|&key| {
-            let entry = entries.iter().find(|entry| entry.key == key)?.clone();
+            let mut entry = entries.iter().find(|entry| entry.key == key)?.clone();
+            let live = vr_now(key);
+            // A launch option only starts these: the menu changes them all the same.
+            let pinned = live.is_none() && pinned.iter().any(|at| at == key);
+            entry.value = live.or(entry.value);
             let picks = listed_picks(&entry);
-            let mut row = Listed { key, entry, picks, selected: 0, pinned: pinned.iter().any(|at| at == key) };
+            let mut row = Listed { key, entry, picks, selected: 0, pinned };
             row.selected = row.at(row.entry.value.as_ref());
             Some(row)
         })
@@ -337,6 +435,9 @@ fn fill_preset(rows: &mut [Item], index: usize) -> Option<Vec<(&'static str, tom
 }
 
 fn apply_live(key: &str, value: Option<&toml::Value>) {
+    if value.is_some_and(|value| vr_set(key, value)) {
+        return;
+    }
     if let Some((from, to)) = settings::button_pair(key, value) {
         rico::pad::layout::set(from, to);
         pengvin_loader::pad_effects::follow_button_layout();

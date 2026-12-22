@@ -1174,6 +1174,9 @@ pengvin_core::section! {
         #[title = "World scale"]
         #[help = "How large the world seems, 0.5 to 2: above 1 larger. Eye distance and the head's and hands' movements follow. Needs head_pose."]
         pub world_scale: f32 = 1.0,
+        #[title = "Reach"]
+        #[help = "How far the character's hands go for yours, from the shoulder: 0.75 to 1.35. Calibrate in the VR menu sets it. Needs arms."]
+        pub reach: f32 = 1.0,
         #[title = "Fade from black (milliseconds)"]
         #[help = "The view comes back from black this slowly after a cut to another camera and after recentring; 0 never goes black. 250 reads well. Needs controllers and head_pose."]
         pub fade_ms: f32 = 0.0,
@@ -1262,6 +1265,9 @@ pengvin_core::section! {
         #[title = "Headset pacing"]
         #[help = "refresh runs the headset's frames on a thread of their own at its refresh rate, showing the newest pair, so that the title never waits for the headset. title makes every present of the title a frame of the headset."]
         pub pacing: pengvin_loader::stereo::Pacing = pengvin_loader::stereo::Pacing::Title,
+        #[title = "Even pace of pairs"]
+        #[help = "Where the title makes about half the headset's rate, a pair that comes one refresh after the last waits one more, so that movement goes in even steps. Used with pacing title."]
+        pub steady: bool = false,
         #[title = "Trace the headset's frames"]
         #[help = "Logs once a second where every frame's time went: the runtime's calls, our own work, the rest."]
         pub frame_trace: bool = false,
@@ -2204,6 +2210,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         flat_quad: s.vr.flat_quad,
         height_m: s.vr.height_m,
         world_scale: s.vr.world_scale,
+        reach: s.vr.reach,
         fade_ms: s.vr.fade_ms,
         vr_play: pengvin_loader::settings::VrPlay {
             controllers: s.vr.controllers,
@@ -2235,6 +2242,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         lens_mask: s.vr.lens_mask,
         eye_scale: s.vr.eye_scale,
         pacing: s.vr.pacing,
+        steady: s.vr.steady,
         vr_trace: s.vr.frame_trace,
     };
     (loader, fly)

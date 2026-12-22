@@ -4,8 +4,8 @@
 //!
 //! Each frame the title copies its published camera frame to the stack and hands the copy to
 //! `CViewportGame::PropagateFromCamFrame`, which makes the viewport the frame is drawn with. The hook changes that copy
-//! first. The published frame and the camera objects keep the title's values, so aiming and the next frame's camera do
-//! not see the head, and nothing adds up from frame to frame. Every camera passes here, scripted shots too.
+//! first. The camera objects keep the title's values, so the next frame's camera does not see the head. The published frame
+//! gets the head's place, for hair, and the title's own back in the next call, so nothing adds up from frame to frame. Every camera passes here, scripted shots too.
 //!
 //! | camera frame | what                                              |
 //! |--------------|---------------------------------------------------|
@@ -40,6 +40,11 @@ const POSITION_AT: usize = 0x30;
 const STEPS_AT: usize = 0x3C;
 const VFOV_AT: usize = 0x50;
 const NEAR_AT: usize = 0x54;
+
+/// The camera frame the title published last, the one the hook gets a copy of: hair and cloth are drawn from its place.
+/// Address and use from egaliTechnology/larp-vr (GLOBAL_CAM_FRAME_RVA, vrcam.rs at 9ead949, GPL-3.0); vilaherba-design's
+/// vivr and PengVIn's own `mods/villain-wear` (`section_cam.rs`) name the same one.
+const PUBLISHED: usize = 0x0A02_CF40;
 
 /// The player's actor (`vr_arms`): its matrix, whose second row is the way the body faces.
 const PLAYER_SLOT: usize = 0x0AB5_6E38;
@@ -214,6 +219,11 @@ fn apply(frame: &mut Frame) {
         if let Some((seen, body)) = turned(frame, keep, &seen) {
             *frame = seen;
             let body = body.filter(|_| !vixr_play::in_vehicle());
+            if body.is_some()
+                && let (Some([z, _]), Some(feet)) = (player(BODY_Z_AT), crate::vr_arms::feet_below())
+            {
+                vixr_play::calibrate::character(Some(title.position[2] - z + feet), None);
+            }
             if body.is_some() && s.vr_play.kneel
                 && let Some([z, _]) = player(BODY_Z_AT)
             {
@@ -257,6 +267,42 @@ fn apply(frame: &mut Frame) {
         near = frame.near, body_deg = ?faces().map(f32::to_degrees), in_vehicle = vixr_play::in_vehicle(), "vr.camera: per second");
 }
 
+/// The place put into the published frame last, and the title's own that was there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Shifted {
+    ours: [f32; 3],
+    titles: [f32; 3],
+}
+
+static SHIFTED: Mutex<Option<Shifted>> = Mutex::new(None);
+
+impl Shifted {
+    /// The title's own place, when it has not published since and handed ours back.
+    fn undo(last: Option<Self>, place: [f32; 3]) -> [f32; 3] {
+        last.filter(|last| last.ours == place).map_or(place, |last| last.titles)
+    }
+}
+
+/// Puts the head's place into the published frame too, or hair stays where it was seen from without the head: beards float
+/// off faces as soon as the wearer leans. `copied` is the place the title handed on, so the frame it came from holds it.
+///
+/// # Safety
+/// `at` is the published frame's place, readable and writable.
+unsafe fn publish(at: *mut [f32; 3], copied: [f32; 3], last: &mut Option<Shifted>, titles: [f32; 3], ours: [f32; 3]) -> bool {
+    // SAFETY: by contract.
+    unsafe {
+        if at.read_unaligned() != copied || !ours.iter().all(|v| v.is_finite()) {
+            *last = None;
+            return false;
+        }
+        if ours != copied {
+            at.write_unaligned(ours);
+        }
+    }
+    *last = (ours != titles).then_some(Shifted { ours, titles });
+    true
+}
+
 type Propagate = unsafe extern "win64" fn(*mut u8, usize, usize, usize) -> u64;
 
 unsafe extern "win64" fn hook(frame: *mut u8, cam: usize, viewport: usize, d: usize) -> u64 {
@@ -265,22 +311,32 @@ unsafe extern "win64" fn hook(frame: *mut u8, cam: usize, viewport: usize, d: us
         let float = |at: usize| frame.wrapping_add(at).cast::<f32>();
         // SAFETY: the title's own camera frame on its stack, valid for the call, which reads all of these fields.
         unsafe {
+            let mut last = SHIFTED.lock().unwrap_or_else(|e| e.into_inner());
+            let copied = frame.add(POSITION_AT).cast::<[f32; 3]>().read_unaligned();
             let title = Frame {
                 rows: [row(0).read_unaligned(), row(1).read_unaligned(), row(2).read_unaligned()],
-                position: frame.add(POSITION_AT).cast::<[f32; 3]>().read_unaligned(),
+                position: Shifted::undo(*last, copied),
                 steps: frame.add(STEPS_AT).cast::<u32>().read_unaligned(),
                 vfov: float(VFOV_AT).read_unaligned(),
                 near: float(NEAR_AT).read_unaligned(),
             };
             let mut seen = title;
             apply(&mut seen);
-            if seen != title {
+            if seen != title || copied != title.position {
                 for (i, r) in seen.rows.iter().enumerate() {
                     row(i).write_unaligned(*r);
                 }
                 frame.add(POSITION_AT).cast::<[f32; 3]>().write_unaligned(seen.position);
                 float(VFOV_AT).write_unaligned(seen.vfov);
                 float(NEAR_AT).write_unaligned(seen.near);
+            }
+            let published = BASE.load(Ordering::Acquire);
+            if published != 0 {
+                let at = (published + PUBLISHED + POSITION_AT) as *mut [f32; 3];
+                static ONCE: Once = Once::new();
+                if !publish(at, copied, &mut last, title.position, seen.position) {
+                    ONCE.call_once(|| tracing::warn!(?copied, "vr.camera: the published frame is not the one handed on; hair may sit off heads"));
+                }
             }
         }
         static FIRST: Once = Once::new();
@@ -315,7 +371,7 @@ pub unsafe fn install(base: usize, size: usize) {
         tracing::warn!(size, "vr.camera: another build's image; the title's camera is left alone");
         return;
     }
-    if PLAYER_SLOT + 8 <= size {
+    if PLAYER_SLOT + 8 <= size && PUBLISHED + NEAR_AT + 4 <= size {
         BASE.store(base, Ordering::Release);
     }
     // SAFETY: by contract; the detour compares the prologue, which is whole instructions without relative operands.
@@ -329,6 +385,26 @@ pub unsafe fn install(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hair_is_drawn_from_where_the_head_is_and_no_shift_adds_up() {
+        let mut there = [1.0, 2.0, 3.0];
+        let at = &raw mut there;
+        let mut last = None;
+        // SAFETY: a local.
+        let mut frame = |copied: [f32; 3], lean: f32| unsafe {
+            let titles = Shifted::undo(last, copied);
+            let ours = [titles[0] + lean, titles[1], titles[2]];
+            let ok = publish(at, copied, &mut last, titles, ours);
+            (titles, ok, at.read())
+        };
+        assert_eq!(frame([1.0, 2.0, 3.0], 0.25), ([1.0, 2.0, 3.0], true, [1.25, 2.0, 3.0]));
+        // The title did not publish: its place comes back out of ours.
+        assert_eq!(frame([1.25, 2.0, 3.0], 0.5), ([1.0, 2.0, 3.0], true, [1.5, 2.0, 3.0]));
+        assert_eq!(frame([1.5, 2.0, 3.0], 0.0), ([1.0, 2.0, 3.0], true, [1.0, 2.0, 3.0]));
+        // Another camera's frame is not touched.
+        assert_eq!(frame([9.0, 9.0, 9.0], 0.5), ([9.0, 9.0, 9.0], false, [1.0, 2.0, 3.0]));
+    }
 
     const TITLE: Frame = Frame {
         rows: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],

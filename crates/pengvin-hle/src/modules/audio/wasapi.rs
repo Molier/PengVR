@@ -1450,6 +1450,13 @@ extern "win64" fn client_start(this: *mut IAudioClient) -> HRESULT {
     S_OK
 }
 
+/// Whether the client's stream plays.
+fn client_running(this: *mut IAudioClient) -> bool {
+    // SAFETY: `this` is a client its owner still holds.
+    let core = unsafe { &(*this).core };
+    core.stream.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|stream| stream.sink.is_running())
+}
+
 extern "win64" fn client_stop(this: *mut IAudioClient) -> HRESULT {
     let core = unsafe { &(*this).core };
     let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());

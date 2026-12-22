@@ -13,6 +13,7 @@
 //! The title's look is led only in first person on foot. Everywhere else the right stick and the title's own camera
 //! work as with any pad, and the head looks round on top of it.
 
+pub mod calibrate;
 mod feel;
 
 use std::sync::atomic::Ordering::Relaxed;
@@ -214,7 +215,7 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
     });
     let free = first_person && (!seated || ridden.is_some());
     let sample = free.then(|| head::sample(true)).flatten();
-    let hands = if sample.is_some() && play.aim == Aim::Hand { input::hands() } else { [None; 2] };
+    let hands = sample.as_ref().filter(|_| play.aim == Aim::Hand).map_or([None; 2], input::hands_at);
     let armed = !turn::unarmed();
     let turned = state(|s| {
         let now = Instant::now();
@@ -371,6 +372,7 @@ pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
 pub fn pad() -> Option<ControllerState> {
     let play = asked()?;
     let raw = input::sync();
+    calibrate::tick();
     let Some(raw) = raw else {
         state(|s| (s.triggers, s.grips, s.ready, s.motors) = Default::default());
         return None;
