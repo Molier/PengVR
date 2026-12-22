@@ -108,6 +108,13 @@ struct State {
     two_handed: TwoHandGrip,
 }
 
+impl State {
+    /// The thing in the right hand, when one was drawn there lately.
+    fn gun(&self) -> Option<Binding> {
+        self.holds[input::RIGHT].bound.filter(|(_, at, _)| at.elapsed() < HELD_LIVE).map(|(_, _, binding)| binding)
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// One palette at a time moves the bones of a buffer (by its address); two at once would each restore the other's.
 static MOVING: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
@@ -207,7 +214,9 @@ pub fn camera(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
     if !asked() || BASE.load(Ordering::Acquire) == 0 {
         return;
     }
-    let hands = base.and_then(|base| hands_at(base, place, seen));
+    let gun = state(|s| s.gun().is_some());
+    let hands = base.and_then(|base| hands_at(base, place, seen, gun));
+    vixr_play::holds(hands.map(|_| gun));
     let instance = hands.map_or(0, |h| h.instance);
     state(|s| {
         if let (Some(now), Some(before)) = (&hands, &s.hands)
@@ -220,6 +229,9 @@ pub fn camera(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
             let mut pair = h.targets.map(|t| t.map(|t| Target { wrist: t.wrist, rotation: t.rotation }));
             s.two_handed.step(&mut pair, armed);
             h.targets = pair.map(|t| t.map(|t| WristTarget { wrist: t.wrist, rotation: t.rotation }));
+            if let (Some(gun), Some(aim)) = (s.gun(), &mut h.targets[input::RIGHT]) {
+                *aim = gun.gripping(*aim);
+            }
             h
         });
     });
@@ -227,7 +239,8 @@ pub fn camera(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
     report(base.is_some(), hands.map(|h| h.targets));
 }
 
-fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample) -> Option<Hands> {
+/// `gun`: the right hand holds one, whose own barrel is put along the controller; an empty hand has upstream's turn.
+fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample, gun: bool) -> Option<Hands> {
     let player = pointer(BASE.load(Ordering::Acquire) + PLAYER_SLOT)?;
     let instance = pointer(player + INSTANCE_AT)?;
     let body = matrix(player + BODY_AT)?;
@@ -243,7 +256,7 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample) -> Option<Hands>
         }
         let at = fit.into_title(hand.grip.position);
         // The way the shots go, not the way the handle leans.
-        let q = quat_mul(&hand.aim.orientation, &wrist_tilt(s.vr_play.aim_pitch_deg, side == input::RIGHT));
+        let q = quat_mul(&hand.aim.orientation, &wrist_tilt(s.vr_play.aim_pitch_deg, side == input::RIGHT && !gun));
         let grip = GripPose {
             offset: vixr_core::comfort::body::reach(std::array::from_fn(|i| at[i] - eye[i]), s.reach),
             forward: quat_rotate_vec(&q, &[0.0, 0.0, -1.0]),
@@ -424,7 +437,7 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
         }
         let mut slot = hold.bound.map(|(_, _, binding)| binding);
         let first = slot.is_none();
-        let placed = Binding::place(&mut slot, &posed.wrist, &as_given, side == input::RIGHT)?;
+        let placed = Binding::place(&mut slot, &posed.wrist, &as_given)?;
         hold.bound = slot.map(|binding| (key, Instant::now(), binding));
         if first {
             tracing::info!(side, bone, own, direct = parent == owner, ours, "vr.arms: a held thing goes with the hand");
@@ -626,7 +639,7 @@ mod tests {
         given[3] = [0.25, 0.35, 1.15, 0.0];
         let record_at = record.as_ptr() as usize;
         let to = held(gun.as_ptr() as usize, &given, |handle| if handle == 7 { record_at } else { 0 }).expect("held");
-        for (got, want) in to[3].iter().zip([0.08, 0.47, 1.312]) {
+        for (got, want) in to[3].iter().zip([0.1, 0.37, 1.30]) {
             assert!((got - want).abs() < 2e-3, "{to:?}");
         }
         assert!((to[0][1] - 1.0).abs() < 1e-3, "the barrel is along the hand: {to:?}");

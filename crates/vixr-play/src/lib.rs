@@ -31,6 +31,7 @@ use vixr_core::comfort::idle_keepalive::{IdleKeepalive, KeepaliveConfig, Sample 
 use vixr_core::comfort::scale::Fit;
 use vixr_core::comfort::turn::vignette_amount;
 pub use vixr_core::interact::bindings::{self, Bindings};
+use vixr_core::interact::ads::{self, AdsState, SightType};
 use vixr_core::interact::bindings::{Binder, CONTROLS, LEFT_GRIP, LEFT_TRIGGER, Latch, Mode};
 use vixr_core::interact::gesture::{Crouch, Swing};
 use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_S};
@@ -38,7 +39,7 @@ use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
 use vixr_core::motion::holster::{BodyFrame, DEFAULT_ZONES, Event, Holsters};
 use vixr_core::motion::wheel::{WheelPoint, WheelSteering, wheel_gamepad_axis};
 use vixr_core::motion::steer::{self, Flick, Lead, Ray, Ride, Steer, wrap};
-use vixr_core::stereo::orient::qrot;
+use vixr_core::stereo::orient::{qmul, qrot};
 
 /// The controllers among the host's pads.
 pub const PAD_ID: u64 = u64::from_be_bytes(*b"VIXRpad1");
@@ -85,6 +86,8 @@ struct State {
     ready: Option<Instant>,
     feels: bool,
     armed: bool,
+    /// Whether the gun hand is seen to hold something; `armed` also says yes to empty hands.
+    holds: Option<bool>,
     motors: [f32; 2],
     pad: Pad,
     stats: Stats,
@@ -119,6 +122,9 @@ struct Pad {
     wheel_sent: (f32, f32),
     crouch: Crouch,
     swings: [Swing; 2],
+    /// The gun is at an eye.
+    sights: AdsState,
+    sights_at: f32,
     /// The title's crouch and melee are pressed until then.
     gesture_until: [f32; 2],
 }
@@ -248,7 +254,7 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
         } else {
             armed
         };
-        let aims = ready || !seated && s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
+        let aims = ready || s.pad.sights.active || !seated && s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
         let by_hand = hands[gun].filter(|_| aims).and_then(|hand| {
             let support = hands[other].filter(|_| play.two_handed && s.grips[other]);
             let ray = Ray {
@@ -311,6 +317,11 @@ pub fn in_vehicle() -> bool {
     turn::in_vehicle()
 }
 
+/// Whether something is drawn in the gun hand, from who draws it there; `None` when nobody can tell.
+pub fn holds(held: Option<bool>) {
+    state(|s| s.holds = held);
+}
+
 /// Whether the gun is aimed along both hands now.
 pub fn both_hands() -> bool {
     state(|s| s.steer.lead() == Some(Lead::BothHands))
@@ -366,7 +377,7 @@ pub fn pad() -> Option<ControllerState> {
     };
     let wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed);
     let menu = in_menu();
-    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch || play.steer_deg > 0.0 { input::hands() } else { [None; 2] };
+    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch || play.sight || play.steer_deg > 0.0 { input::hands() } else { [None; 2] };
     let now = clock();
     let mode = match (menu, wheel) {
         (true, _) => Mode::Menu,
@@ -437,6 +448,9 @@ pub fn pad() -> Option<ControllerState> {
             shaped.sticks[0][0] = axis;
         }
         shaped.buttons |= s.gestures(&play, &hands, mode == Mode::Foot && context.steering, shaped.recentre, now);
+        if s.at_the_sights(&play, hands[gun], mode == Mode::Foot && context.steering, now) {
+            shaped.triggers[LEFT] = 1.0;
+        }
         s.turn_body(&play, shaped.turn);
         if context.steering && shaped.sticks[1] == [0.0; 2] {
             shaped.sticks[1][0] = s.keep_awake(&raw, now);
@@ -619,7 +633,7 @@ impl State {
         }
         let (s, c) = self.head_yaw.sin_cos();
         for side in [LEFT, RIGHT] {
-            let hand = hands[side].zip(head).filter(|_| play.punch && free && !self.armed && !aims);
+            let hand = hands[side].zip(head).filter(|_| play.punch && free && !self.holds.unwrap_or(self.armed) && !aims);
             let beside = hand.map(|(hand, head)| {
                 let [x, y, z] = std::array::from_fn(|i| hand.grip.position[i] - head[i]);
                 [x * c - z * s, y, -x * s - z * c]
@@ -631,6 +645,27 @@ impl State {
         }
         let [crouch, melee] = self.pad.gesture_until.map(|until| now < until);
         (if crouch { button::B } else { 0 }) | (if melee { button::X } else { 0 })
+    }
+
+    /// Whether the gun is held before an eye: jokinclown1's "raise to aim", at the sights and not from the hip.
+    fn at_the_sights(&mut self, play: &VrPlay, hand: Option<Hand>, free: bool, now: f32) -> bool {
+        let dt = now - std::mem::replace(&mut self.pad.sights_at, now);
+        let head = head::sample(true).map(|sample| sample.recentred);
+        let held = free && play.sight && self.holds.unwrap_or(self.armed);
+        let at = hand.zip(head).filter(|_| held).and_then(|(hand, head)| {
+            let trim = play.aim_pitch_deg.to_radians() * 0.5;
+            let q = qmul(hand.aim.orientation, [trim.sin(), 0.0, 0.0, trim.cos()]);
+            let eyes = (head.position, qrot(head.orientation, [1.0, 0.0, 0.0]));
+            ads::eye_to_sights(eyes, 0.064, hand.aim.position, qrot(q, [0.0, 0.0, -1.0]), qrot(q, [0.0, 1.0, 0.0]))
+        });
+        let was = self.pad.sights.active;
+        let (beside, behind) = at.unwrap_or((f32::INFINITY, f32::INFINITY));
+        let kind = if at.is_some() { SightType::Iron } else { SightType::None };
+        let at_eye = self.pad.sights.update(beside, behind, kind, dt);
+        if at_eye != was {
+            tracing::info!(at_eye, beside, behind, "vr.play: the gun at the eye");
+        }
+        at_eye
     }
 
     /// Both triggers under the title's effects; the gun hand's is the title's right one. Clicks go out at once.

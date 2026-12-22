@@ -61,6 +61,7 @@ All need `controllers = true`. Without them the controllers work as [XR-INPUT.md
 | `vehicle_aim` | false | aims from a vehicle's seat as on foot, in first person: the view is the car's heading with the head on top, the gun follows the hand while one is out and the hand is not on the wheel. In a seat the title's look counts from the car, not from north; nothing is led until its camera has shown that. The right stick does not look around then |
 | `steer_deg` | 0 | in a vehicle, both grips take hold of a wheel in the air; turned this far (15 to 180) it is at full lock. One hand may let go; the stick wins when pushed. Do not bind the grips in a vehicle then |
 | `kneel` | false | going down 30 cm presses crouch, coming up to 20 cm presses it again; the title's own drop is taken out of the view, so it goes down as far as the head |
+| `sight` | false | the gun held before an eye (its sights within 5.5 cm of the eye's line) presses the title's aim until it leaves; a view narrower than 20 degrees, a scope's, is shown on the flat panel |
 | `punch` | false | without a weapon, a swing of a hand ahead at 2.2 m/s or more presses melee, at most every 0.65 s |
 | `gaze_log` | false | writes once a second how far the eyes looked each way, where the runtime tracks them |
 | `trigger_ready` | false | with `aim = "hand"`: the gun follows the hand while a finger rests on its trigger or the title aims, and for 0.7 s after; otherwise the look follows the head |

@@ -1237,6 +1237,10 @@ pengvin_core::section! {
         #[title = "Swing to punch"]
         #[help = "In first person on foot without a weapon, a fast swing of either hand ahead presses melee. Needs aim = hand or head."]
         pub punch: bool = false,
+
+        #[title = "Raise the gun to aim"]
+        #[help = "The gun held before an eye presses the title's aim, for its sights or its scope; a scope is shown on the flat panel."]
+        pub sight: bool = false,
         #[title = "Log the gaze"]
         #[help = "Writes once a second to the log how far the eyes looked each way, where the headset tracks them. Needs the controllers. Changes nothing in the picture."]
         pub gaze_log: bool = false,
@@ -2229,6 +2233,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             steer_deg: s.vr.steer_deg,
             kneel: s.vr.kneel,
             punch: s.vr.punch,
+            sight: s.vr.sight,
             gaze_log: s.vr.gaze_log,
             trigger_break: s.vr.trigger_break,
             fine_haptics: s.vr.fine_haptics,
