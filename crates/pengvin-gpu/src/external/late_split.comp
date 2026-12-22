@@ -393,7 +393,9 @@ void find_reach(vec2 scale, bool again) {
     uint found = 0u;
     vec2 size = vec2(pc.depth_size);
     if (!whole) {
+        // Not known to be even.
         found = most;
+        atomicMin(least_shift, 0u);
         atomicMax(most_shift, 0xffffffffu);
     } else if (all(lessThan(low, size + 1.0)) && all(greaterThan(high, vec2(-1.0)))) {
         low = max(low, vec2(-1.0));
