@@ -678,6 +678,7 @@ dual licence) is reused unchanged at the version the workspace already locks.
 From egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
 `crates/larp-hle/src/vrcam.rs`: the address and prologue of `CViewportGame::PropagateFromCamFrame` in title build
 1.0.2.1, the layout of the camera frame it takes, and yaw from the game with the head on top.
+Also from there: that hair is drawn from the published camera frame, and that frame's address.
 `crates/pengvin-xr/src/head.rs` tags frames through the low bits of the near plane as larp-vr's
 `crates/larp-gpu/src/vr/mod.rs` does. The code is written anew.
 
