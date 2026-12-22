@@ -13,8 +13,9 @@ the right hand.
    shoulder, elbow, wrist and all that hangs from them are moved in the skeleton's model-space bones: a two-bone solve with
    the elbow out and down, the hand's twist shared with the forearm, no bone stretched. When the routine returns, the bones
    are put back. The animation, the game's own aiming and the next frame see nothing of it.
-3. **The gun.** Things in the hand have a matrix of their own. It is moved after the title made it, bound to the wrist the
-   first time, so that the animation's sway does not reach it; a gun's grip always sits at the same place of the right palm.
+3. **The gun.** Things in the hand have a matrix of their own. It is moved with the wrist after the title made it, and so
+   stays in the grip the title's animation has it in, eased so that its sway does not show. The right hand is turned for the
+   gun's barrel, its first axis, to go along the controller; without a gun the fingers do.
 4. **Two hands** (`two_handed`): with both hands on the gun the left hand is put along the barrel.
 
 The arms are found by their fingers and lengths, not by numbers of bones, so other clothes and the other player character
@@ -34,4 +35,5 @@ and `held_left` (attached things nearby that no hand holds).
 ## Checked
 
 By tests on made-up skeletons in memory: the arms go to the targets, no bone stretches, everything is put back bit for bit,
-another person's skeleton is left alone, the gun follows. Not yet seen in the title.
+another person's skeleton is left alone, the gun follows. In the title, on a simulated
+headset: the arms are at the hands in five poses.

@@ -66,7 +66,7 @@ pub fn first_person_origin(origin: V3) -> bool {
 }
 
 /// The turn whose matrix has columns `x y z` (orthonormal). `arm_ik.rs:236-272` (`qfrom_columns`).
-fn qfrom_columns(x: &V3, y: &V3, z: &V3) -> Q {
+pub(super) fn qfrom_columns(x: &V3, y: &V3, z: &V3) -> Q {
     let (m00, m11, m22) = (x[0], y[1], z[2]);
     let trace = m00 + m11 + m22;
     let mut q = if trace > 0.0 {

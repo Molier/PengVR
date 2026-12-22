@@ -84,6 +84,8 @@ struct State {
     ready: Option<Instant>,
     feels: bool,
     armed: bool,
+    /// Whether the gun hand is seen to hold something; `armed` also says yes to empty hands.
+    holds: Option<bool>,
     motors: [f32; 2],
     pad: Pad,
     stats: Stats,
@@ -308,6 +310,11 @@ pub fn crouched(height: f32) -> f32 {
 /// Whether the player is in a vehicle.
 pub fn in_vehicle() -> bool {
     turn::in_vehicle()
+}
+
+/// Whether something is drawn in the gun hand, from who draws it there; `None` when nobody can tell.
+pub fn holds(held: Option<bool>) {
+    state(|s| s.holds = held);
 }
 
 /// Whether the gun is aimed along both hands now.
@@ -617,7 +624,7 @@ impl State {
         }
         let (s, c) = self.head_yaw.sin_cos();
         for side in [LEFT, RIGHT] {
-            let hand = hands[side].zip(head).filter(|_| play.punch && free && !self.armed && !aims);
+            let hand = hands[side].zip(head).filter(|_| play.punch && free && !self.holds.unwrap_or(self.armed) && !aims);
             let beside = hand.map(|(hand, head)| {
                 let [x, y, z] = std::array::from_fn(|i| hand.grip.position[i] - head[i]);
                 [x * c - z * s, y, -x * s - z * c]
