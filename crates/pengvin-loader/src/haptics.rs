@@ -98,6 +98,27 @@ static SPEAKER_RING: Mutex<Option<Ring>> = Mutex::new(None);
 static SPEAKER_ENABLED: AtomicBool = AtomicBool::new(true);
 static SPEAKER_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PLAYING: AtomicBool = AtomicBool::new(false);
+/// A copy of the title's haptic track for controllers other than a wired DualSense, once [`tap`] asks for it.
+static TAP: Mutex<Option<Ring>> = Mutex::new(None);
+static TAPPED: AtomicBool = AtomicBool::new(false);
+/// What the tap keeps while nobody reads it: 21 ms.
+const TAP_BACKLOG: usize = 1024;
+pub const TAP_RATE: u32 = RATE;
+
+/// Asks for a copy of the title's haptic track, read with [`tapped`].
+pub fn tap() {
+    *TAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ring::new(RING));
+    TAPPED.store(true, Ordering::Release);
+}
+
+/// The oldest unread samples (left, right) of the track, as many as fit in `out`; what is too old is skipped.
+pub fn tapped(out: &mut [[f32; 2]]) -> usize {
+    let mut ring = TAP.lock().unwrap_or_else(|e| e.into_inner());
+    ring.as_mut().map_or(0, |ring| {
+        ring.trim(TAP_BACKLOG);
+        ring.pop_into(out)
+    })
+}
 
 fn speaker_active() -> bool {
     SPEAKER_INSTALLED.load(Ordering::Acquire) && SPEAKER_ENABLED.load(Ordering::Acquire)
@@ -181,11 +202,14 @@ unsafe extern "win64" fn output_step(group: usize) {
     let base = IMAGE.load(Ordering::Relaxed);
     // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
     unsafe {
+        if TAPPED.load(Ordering::Acquire) && pad_haptics_group(base) == Some(group) {
+            take(group, &TAP, &TAPPED);
+        }
         if PLAYING.load(Ordering::Acquire) {
             if pad_haptics_group(base) == Some(group) {
-                take(group, &RING_STATE);
+                take(group, &RING_STATE, &PLAYING);
             } else if speaker_active() && crate::pad_speaker::group() == Some(group) {
-                take(group, &SPEAKER_RING);
+                take(group, &SPEAKER_RING, &PLAYING);
             }
         }
         let original = TRAMPOLINE.load(Ordering::Relaxed);
@@ -195,7 +219,7 @@ unsafe extern "win64" fn output_step(group: usize) {
 
 /// # Safety
 /// `group` is the title's `PadHaptics` or "Pad" group, during its output step.
-unsafe fn take(group: usize, ring: &Mutex<Option<Ring>>) {
+unsafe fn take(group: usize, ring: &Mutex<Option<Ring>>, wanted: &AtomicBool) {
     // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
@@ -211,7 +235,7 @@ unsafe fn take(group: usize, ring: &Mutex<Option<Ring>>) {
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
         let mut ring = ring.lock().unwrap_or_else(|e| e.into_inner());
-        if PLAYING.load(Ordering::Acquire)
+        if wanted.load(Ordering::Acquire)
             && let Some(ring) = ring.as_mut()
         {
             ring.push(left, right);
@@ -371,6 +395,20 @@ fn drain(ring: Option<&mut Ring>, out: &mut [[f32; 2]]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tap_gives_the_newest_samples_in_order() {
+        let mut out = [[0.0; 2]; 4];
+        assert_eq!(tapped(&mut out), 0, "nobody asked");
+        tap();
+        let track: Vec<f32> = (0..2000).map(|n| n as f32).collect();
+        TAP.lock().unwrap().as_mut().unwrap().push(&track, &track);
+        assert_eq!(
+            (tapped(&mut out), out[0], out[3]),
+            (4, [976.0; 2], [979.0; 2])
+        );
+        *TAP.lock().unwrap() = None;
+    }
 
     #[test]
     fn controller_speaker_toggles_output_active_and_clears_ring() {

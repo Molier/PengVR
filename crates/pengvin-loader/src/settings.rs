@@ -63,6 +63,14 @@ pub struct VrPlay {
     pub first_person_start: bool,
     /// The width of the title's interface in the headset, degrees; 0 leaves it out.
     pub interface_deg: f32,
+    /// The hand aims only with a finger on its trigger; else the head does.
+    pub trigger_ready: bool,
+    /// The gun hand's trigger fires at the weapon's own break.
+    pub trigger_break: bool,
+    /// The title's haptic track and trigger effects on the controllers, not only its two motors.
+    pub fine_haptics: bool,
+    /// The controllers' batteries at the panel's lower corners.
+    pub battery: bool,
 }
 
 /// Host session identity and completed export states.

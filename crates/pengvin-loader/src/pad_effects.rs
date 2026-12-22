@@ -447,6 +447,15 @@ pub fn trigger_strength() -> TriggerStrength {
     TriggerStrength::new(raw).unwrap_or_default()
 }
 
+/// The title's latest effects for its left and right trigger, as it made them: what the thing in hand feels like.
+pub fn title_triggers() -> [Trigger; 2] {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .records
+        .map(|record| record.unwrap_or(Trigger::Off))
+}
+
 /// Scales DualSense adaptive trigger strengths live without losing the title's latest effects.
 pub fn set_trigger_strength(strength: TriggerStrength) {
     let level = strength.get();
