@@ -1,7 +1,8 @@
 # Playing with the headset's controllers
 
 The controllers are the title's gamepad, the gun follows the hand, and the title's menus and HUD hang on a panel in
-the headset. Everything is off by default. What was measured is under [Checked](#checked).
+the headset. All the controllers have, the full binding table and how to change it: [XR-CONTROLLERS.md](XR-CONTROLLERS.md).
+Everything is off by default. What was measured is under [Checked](#checked).
 
 ## Settings (`[vr]`, all need `openxr = "on"`)
 
@@ -34,7 +35,7 @@ vehicles the right stick turns the title's camera as on any pad, and the head lo
 | right stick | right stick | on foot with `aim`: left and right turn the body |
 | right stick press | the same | |
 | triggers | LT aims, RT fires | left-handed: swapped |
-| shoulders (Frame), else grips | LB, RB | left-handed: swapped |
+| bumpers (Frame), else grips | LB, RB | left-handed: swapped |
 | A B X Y | A B X Y | |
 | D-pad (Frame) | D-pad | controllers without one: right stick up and down, on foot with `aim` |
 | View | View (camera, map when held) | |
@@ -89,14 +90,15 @@ With scripted controllers and head on the real runtime and headset, nobody weari
 - Walking goes where the head looks. Smooth turning; steps of 30 degrees, one a push. 100 s without a button: the idle camera stayed away.
 
 Not checked: a person holding real controllers, the grip's angle in the hand (`aim_pitch_deg`), two-handed aiming beyond
-its taking over, driving off (the car tried had no key), the title's crosshair on the line of aim (none was drawn).
+its taking over, the title's crosshair on the line of aim (none was drawn).
 
 ## Known gaps
 
 - After loading, the title shows the player from outside until the first input; the stick turns that camera, not the body.
 - The arms are the title's: they aim with the hand but do not sit where the hand is, and an unaimed gun is held as the
   title holds it. A shot starts at the title's muzzle.
-- What the title picks to interact with (a car door, a person) goes by its look, so by the hand, not by the head.
+- What the title picks to interact with (a car door, a person) goes by its look, so by the hand; with `trigger_ready` by
+  the head while no finger is on the trigger.
 - Vehicles: no aiming by hand; the right stick looks round as on a pad.
 - The title fades to black on its interface: in the headset that is a black panel, not a black view.
 - Translucent parts of the panel blend in linear light, a little darker than on the monitor.

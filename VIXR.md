@@ -28,6 +28,7 @@ one commit per call site, so a rebase shows conflicts per seam.
 | `seam(vrs):` | `crates/pengvin-gpu/src/d3d12x/list.rs` shading rate | not started |
 | `seam(stereo):` | loader: second pass per simulation tick | not started |
 | `seam(camera):` | `apps/pengvin/src/vr_camera.rs` (title hook), one line each in `title.rs` and `pengvin_menu/gameplay_fov.rs`: field of view and head pose on the title camera ([design](docs-vixr/XR-CAMERA.md)) | in, not run against the title |
+| `seam(haptics):` | `crates/pengvin-loader/src/{haptics,pad_effects}.rs`: the title's haptic track and trigger effects read for the headset's controllers ([design](docs-vixr/XR-CONTROLLERS.md)) | in |
 | `seam(settings):` | `[vr]` settings table, sandbox binds for the OpenXR runtime | not started |
 
 ## Build and test
