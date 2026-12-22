@@ -67,7 +67,8 @@ title's look B + hand                 turn of this update = wanted look - look n
 
 The title presents its interface as a picture of its own. The bytes are copied into a swapchain that names them sRGB,
 and shown as a see-through quad 2 m ahead of where the head was; it glides after the head beyond 29 degrees or 35 cm.
-Menus and loading screens hang in the same place as their background (`flat_quad`).
+Menus and loading screens hang in the same place as their background (`flat_quad`). While the hand aims, the middle of
+the picture (a square a tenth of its height, where the title draws its crosshair) hangs on the line of aim instead.
 
 ## Log lines, once a second
 
@@ -75,6 +76,28 @@ Menus and loading screens hang in the same place as their background (`flat_quad
 - `vr.play`: `lead` (Hand, BothHands, Head), `hand_deg` wanted, `look_deg` the title's, `camera_deg` as drawn from,
   `miss_deg` (look against what was asked the update before), `lag_deg` (camera against look), `body_deg`,
   `other_cameras`, `wheel`, `nudges`.
+
+## Checked
+
+With scripted controllers and head on the real runtime and headset, nobody wearing it, 40 title frames a second:
+
+- Look and drawn camera against the wanted look: under 0.001 degrees, at six hand angles. Turning the head 40 degrees
+  leaves the aim alone; turning the hand leaves the picture alone.
+- Three pistol shots at the ground: marks around the dot, their middle about 0.5 degrees from it.
+- By buttons alone: out of the main menu, pause menu, map, wheel with the stick, phone, reload, getting into a car and out.
+- Walking goes where the head looks. Smooth turning. 100 s without a button: the idle camera stayed away.
+
+## Known gaps
+
+- The arms are the title's: they aim with the hand but do not sit where the hand is, and an unaimed gun is held as the
+  title holds it. A shot starts at the title's muzzle.
+- What the title picks to interact with (a car door, a person) goes by its look, so by the hand, not by the head.
+- Vehicles: no aiming by hand; the right stick looks round as on a pad.
+- The title fades to black on its interface: in the headset that is a black panel, not a black view.
+- Translucent parts of the panel blend in linear light, a little darker than on the monitor.
+- The view turns about the title's eye, not about the wearer's place in the room.
+- No height setting; `head_pose = "full"` keeps the real changes in height.
+- `holsters`: the places are those of a generic adult and take any weapon.
 
 ## Files
 
