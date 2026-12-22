@@ -96,6 +96,12 @@ pub struct VrPlay {
     pub reload_hand: bool,
     /// The gun raised to an eye aims down the title's sights, and a scope's picture is shown flat.
     pub sight: bool,
+    /// The arms do not take the animation's unrest.
+    pub arms_calm: bool,
+    /// The view stays over the body while the character moves its head.
+    pub steady_view: bool,
+    /// The character walks after the wearer's own steps in the room.
+    pub roomscale: bool,
     /// Logs where the eyes look (`XR_EXT_eye_gaze_interaction`).
     pub gaze_log: bool,
     /// The gun hand's trigger fires at the weapon's own break.

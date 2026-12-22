@@ -20,6 +20,7 @@ use pengvin_loader::settings::settings;
 use pengvin_loader::title_read;
 use pengvin_xr::{head, input};
 use vixr_core::comfort::scale::Fit;
+use vixr_core::motion::arm_calm::{Calm, Torso, Votes};
 use vixr_core::motion::arm_rig::{self, Binding, Bone, Held, Rig, Wrist};
 use vixr_core::motion::grip_target::{GripPose, WristTarget, camera_basis, grip_offset_valid, grip_target, wrist_tilt};
 use vixr_core::motion::qmath::{dot3, quat_mul, quat_rotate_vec};
@@ -54,7 +55,7 @@ const HELD_LIVE: Duration = Duration::from_millis(300);
 const BOUND: Duration = Duration::from_secs(2);
 
 /// Three rows and a place; the fourth numbers are the title's, the last one two 16-bit steps of 32 m.
-type Matrix = [[f32; 4]; 4];
+pub(crate) type Matrix = [[f32; 4]; 4];
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static BUILD: AtomicUsize = AtomicUsize::new(0);
@@ -102,6 +103,10 @@ struct State {
     /// The skeleton and its definition the main picture's palettes are built from.
     skeleton: usize,
     data: usize,
+    /// `[vr] arms_calm`: the torso, and where the shoulders are to be in the player's model space.
+    torso: (Torso, Option<Instant>),
+    shoulders: Option<[[f32; 3]; 2]>,
+    worn: Votes,
     found: Option<Found>,
     wrists: [Option<Posed>; 2],
     holds: [Hold; 2],
@@ -184,7 +189,7 @@ fn shorts(at: usize, count: usize) -> Option<Vec<i16>> {
     title_read::read(at as u64, &mut raw)
         .then(|| raw.chunks_exact(2).map(|two| i16::from_le_bytes([two[0], two[1]])).collect())
 }
-fn matrix(at: usize) -> Option<Matrix> {
+pub(crate) fn matrix(at: usize) -> Option<Matrix> {
     floats::<4>(at, 4)?.try_into().ok()
 }
 
@@ -199,7 +204,7 @@ fn steps(row: [f32; 4]) -> [f32; 2] {
     [f32::from(packed as i16), f32::from((packed >> 16) as i16)]
 }
 /// From one place to another, both with their 32 m steps: exact wherever on the map they are.
-fn between(from: [f32; 4], to: [f32; 4]) -> [f32; 3] {
+pub(crate) fn between(from: [f32; 4], to: [f32; 4]) -> [f32; 3] {
     let (a, b) = (steps(from), steps(to));
     [to[0] - from[0] + 32.0 * (b[0] - a[0]), to[1] - from[1] + 32.0 * (b[1] - a[1]), to[2] - from[2]]
 }
@@ -240,6 +245,26 @@ pub fn camera(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
     });
     INSTANCE.store(instance, Ordering::Release);
     report(base.is_some(), hands.map(|h| h.targets));
+}
+
+/// Where the shoulders hang under the headset, for `[vr] arms_calm`; after [`camera`], with what it was given.
+pub fn shoulders(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
+    if !asked() || BASE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let body = || matrix(pointer(BASE.load(Ordering::Acquire) + PLAYER_SLOT)?.checked_add(BODY_AT)?);
+    let stand = base.filter(|_| settings().vr_play.arms_calm).zip(body());
+    state(|s| {
+        s.shoulders = stand.and_then(|(base, body)| {
+            let now = Instant::now();
+            let dt = s.torso.1.replace(now).map_or(0.0, |at| now.duration_since(at).as_secs_f32());
+            s.torso.0.step(seen.recentred.orientation, if dt < 0.2 { dt } else { 0.0 });
+            let (axes, eye) = (camera_basis(&rows(&body))?, between(body[3], place));
+            Some(s.torso.0.shoulders().map(|[right, ahead, up]| {
+                into(&axes, std::array::from_fn(|i| eye[i] + base[0][i] * right + base[1][i] * ahead + base[2][i] * up))
+            }))
+        });
+    });
 }
 
 /// `gun`: the right hand holds one, whose own barrel is put along the controller; an empty hand has upstream's turn.
@@ -355,11 +380,13 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         if !known {
             let rig = arm_rig::discover(&parents, &poses, &map);
             tracing::info!(bones, model, joints = ?rig.as_ref().map(|r| r.each_ref().map(|arm| arm.joints)), "vr.arms: the player's arms");
+            s.worn = Votes::default();
             s.found = Some(Found { data, parents: parents.clone(), rig: rig.ok_or_else(Instant::now) });
         }
         let rig = s.found.as_ref()?.rig.as_ref().ok()?;
         let mut wrists = [None, None];
-        let changes = arm_rig::plan(rig, &parents, &poses, &map, hands.targets, &mut wrists)?;
+        let calm = s.shoulders.map(|shoulders| Calm { shoulders, votes: &mut s.worn });
+        let changes = arm_rig::plan_with(rig, &parents, &poses, &map, hands.targets, &mut wrists, calm)?;
         if main {
             sized(rig, &poses, &map);
             (s.skeleton, s.data) = (skeleton, data);

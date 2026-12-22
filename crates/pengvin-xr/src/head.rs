@@ -264,6 +264,21 @@ pub fn over_floor() -> Option<f32> {
     found.location_flags.contains(xr::SpaceLocationFlags::POSITION_VALID).then_some(found.pose.position.y)
 }
 
+/// Moves the recentred origin by `by` metres in its own level axes: right, up, back. Heads and hands count from there.
+pub fn move_centre(by: [f32; 3]) {
+    if let Some(t) = lock(&TRACKER).as_mut()
+        && let Some(heading) = t.center.heading
+        && by.iter().all(|v| v.is_finite())
+    {
+        t.origin = moved(t.origin, heading, by);
+    }
+}
+
+fn moved(origin: [f32; 3], heading: [f32; 4], by: [f32; 3]) -> [f32; 3] {
+    let by = vixr_core::stereo::orient::qrot(heading, by);
+    std::array::from_fn(|i| origin[i] + by[i])
+}
+
 /// Takes the next head pose as the new centre.
 pub fn recentre() {
     if let Some(t) = lock(&TRACKER).as_mut() {
@@ -318,6 +333,18 @@ pub fn rendered(near: f32, far: f32) -> Option<(Rendered, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_centre_moved_along_its_own_axes_takes_that_much_off_the_head() {
+        // Recentred facing 90 degrees left, the head half a metre to the right of there and a little ahead.
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        let heading = [0.0, k, 0.0, k];
+        let (origin, head) = ([1.0, 1.6, -2.0], [0.9, 1.6, -2.5]);
+        let before = vixr_core::stereo::camera::recentred(heading, origin, heading, head).1;
+        let after = vixr_core::stereo::camera::recentred(heading, moved(origin, heading, [0.2, 0.0, -0.05]), heading, head).1;
+        assert!(before.iter().zip([0.5, 0.0, -0.1]).all(|(a, b)| (a - b).abs() < 1e-5), "{before:?}");
+        assert!(after.iter().zip([0.3, 0.0, -0.05]).all(|(a, b)| (a - b).abs() < 1e-5), "{after:?}");
+    }
 
     fn drawn(target_ns: i64) -> Rendered {
         let head = Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] };

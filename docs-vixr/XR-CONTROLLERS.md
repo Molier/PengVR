@@ -65,6 +65,9 @@ All need `controllers = true`. Without them the controllers work as [XR-INPUT.md
 | `steady` | false | shows pairs at an even number of the headset's refreshes, about half its rate: the hands and the world move evenly instead of two refreshes, then one |
 | `reach` | 1.0 | how much longer or shorter the character's reach is than the wearer's; the calibration sets it |
 | `reload_hand` | false | with a gun out: the other hand's grip closed at the belt (30 cm or more below the gun hand) and brought to the gun within 4 s presses X, which reloads |
+| `arms_calm` | false | with `arms`: the shoulders hang under the headset, the elbows do not flip, only what is worn on a wrist goes with it: `XR-PORTS.md` |
+| `steady_view` | false | in first person on foot, the view stays over the body while the character bends and bobs: `XR-PORTS.md` |
+| `roomscale` | false | in first person on foot, a step of more than 30 cm in the room walks the character there: `XR-PORTS.md` |
 | `punch` | false | without a weapon, a swing of a hand ahead at 2.2 m/s or more presses melee, at most every 0.65 s |
 | `gaze_log` | false | writes once a second how far the eyes looked each way, where the runtime tracks them |
 | `trigger_ready` | false | with `aim = "hand"`: the gun follows the hand while a finger rests on its trigger or the title aims, and for 0.7 s after; otherwise the look follows the head |

@@ -41,6 +41,7 @@ mod tree_lod;
 mod vignette;
 mod vr_arms;
 mod vr_camera;
+mod vr_place;
 
 use std::os::fd::RawFd;
 use std::path::PathBuf;

@@ -66,6 +66,15 @@ fn player(at: usize) -> Option<[f32; 2]> {
     Some([0, 4].map(|i| f32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]])))
 }
 
+/// The player's body: its matrix, as the arms are placed in.
+fn body_matrix() -> Option<crate::vr_arms::Matrix> {
+    let slot = BASE.load(Ordering::Acquire);
+    let mut raw = [0; 8];
+    let at = slot.checked_add(PLAYER_SLOT).filter(|_| slot != 0)?;
+    pengvin_loader::title_read::read(at as u64, &mut raw).then_some(())?;
+    crate::vr_arms::matrix(usize::from_le_bytes(raw).checked_add(FACES_AT - 0x10)?)
+}
+
 /// The heading (radians, left positive) the player's body faces, in a car the car's: aiming from one needs it.
 fn faces() -> Option<f32> {
     let [x, y] = player(FACES_AT)?;
@@ -203,6 +212,8 @@ fn apply(frame: &mut Frame) {
     let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
     stats.frames += 1;
     let moves = s.head_pose == pengvin_loader::stereo::HeadPose::Full;
+    let stands = body_matrix().filter(|_| head_on(s));
+    crate::vr_place::body_moved(stands.as_ref());
     let sample = head_on(s).then(|| head::sample(moves)).flatten();
     if let Some(sample) = &sample {
         let keep = match s.camera_base {
@@ -224,13 +235,19 @@ fn apply(frame: &mut Frame) {
             {
                 vixr_play::calibrate::character(Some(title.position[2] - z + feet), None);
             }
+            let mut raised = 0.0;
             if body.is_some() && s.vr_play.kneel
                 && let Some([z, _]) = player(BODY_Z_AT)
             {
-                frame.position[2] += vixr_play::crouched(title.position[2] - z);
+                raised = vixr_play::crouched(title.position[2] - z);
+                frame.position[2] += raised;
             }
+            let [x, y, z] = title.position;
+            let by = crate::vr_place::steady(stands.as_ref(), [x, y, z, f32::from_bits(frame.steps)], raised, body.as_ref(), place);
+            frame.position = std::array::from_fn(|i| frame.position[i] + by[i]);
             let [x, y, z] = frame.position;
             crate::vr_arms::camera(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
+            crate::vr_arms::shoulders(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
             if frame.near.is_finite() && frame.near > 0.0 {
                 let drawn = looks(sample.rendered.head.orientation);
                 let camera = Some((frame.rows, frame.position));

@@ -15,6 +15,7 @@
 
 pub mod calibrate;
 mod feel;
+pub mod place;
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -315,6 +316,11 @@ pub fn crouched(height: f32) -> f32 {
     state(|s| s.pad.crouch.camera(height, clock()))
 }
 
+/// Whether the title is made to aim: a trigger half pulled, or the gun at an eye.
+fn aims() -> bool {
+    state(|s| s.pad.sights.active || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD))
+}
+
 /// Whether the player is in a vehicle.
 pub fn in_vehicle() -> bool {
     turn::in_vehicle()
@@ -453,6 +459,12 @@ pub fn pad() -> Option<ControllerState> {
         shaped.buttons |= s.gestures(&play, &hands, mode == Mode::Foot && context.steering, shaped.recentre, now);
         if s.at_the_sights(&play, hands[gun], mode == Mode::Foot && context.steering, now) {
             shaped.triggers[LEFT] = 1.0;
+        }
+        let own = raw.sticks[0];
+        if let Some((base, Mode::Foot)) = steering.filter(|_| context.steering && !wheel) {
+            if let Some(stick) = place::stick(own, wrap(base - s.look[0])) {
+                shaped.sticks[0] = stick;
+            }
         }
         s.turn_body(&play, shaped.turn);
         if context.steering && shaped.sticks[1] == [0.0; 2] {

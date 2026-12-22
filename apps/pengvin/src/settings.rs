@@ -1245,6 +1245,15 @@ pengvin_core::section! {
         #[title = "Raise the gun to aim"]
         #[help = "The gun held before an eye presses the title's aim, for its sights or its scope; a scope is shown on the flat panel."]
         pub sight: bool = false,
+        #[title = "Calm arms"]
+        #[help = "With arms: the shoulders hang under the headset and not where the walking character swings them, the elbows do not flip, and only what is really worn on a wrist goes with the hand."]
+        pub arms_calm: bool = false,
+        #[title = "Steady view"]
+        #[help = "In first person on foot, the view stays over the body while the character bends to its aim and bobs with its steps: the world does not float behind the hands. Needs head_pose, and aim = hand or head."]
+        pub steady_view: bool = false,
+        #[title = "Walk in the room"]
+        #[help = "In first person on foot, stepping more than 30 cm away from where the character stands walks it there, walls and stairs included; the left stick always wins. Needs head_pose = full, and aim = hand or head."]
+        pub roomscale: bool = false,
         #[title = "Log the gaze"]
         #[help = "Writes once a second to the log how far the eyes looked each way, where the headset tracks them. Needs the controllers. Changes nothing in the picture."]
         pub gaze_log: bool = false,
@@ -2239,6 +2248,9 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             punch: s.vr.punch,
             reload_hand: s.vr.reload_hand,
             sight: s.vr.sight,
+            arms_calm: s.vr.arms_calm,
+            steady_view: s.vr.steady_view,
+            roomscale: s.vr.roomscale,
             gaze_log: s.vr.gaze_log,
             trigger_break: s.vr.trigger_break,
             fine_haptics: s.vr.fine_haptics,
