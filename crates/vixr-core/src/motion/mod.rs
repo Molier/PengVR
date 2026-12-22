@@ -30,11 +30,13 @@
 //! * [`grip_target`]: controller grip sample to the arm IK's wrist target and aim rotation, wrist pitch trim.
 //! * [`two_hand_grip`]: two-handed gun stabilisation along the barrel with hysteresis and a foregrip blend.
 //! * [`model_ik`]: model-space two-bone solve (shoulder excursion/retreat) and wrist twist sharing.
+//! * [`arm_rig`]: the arms among the title's bones, the whole change for a pair of wrists, and held things with them.
 //! * [`gun_aim`]: decoupled gun aim loop, head-view anchor, red-dot projection, aiming-eye shift.
 
 // The ported modules keep upstream's spelling of their arithmetic; lints on style alone are allowed there.
 pub mod aim;
 pub mod aim_check;
+pub mod arm_rig;
 #[allow(
     clippy::excessive_precision,
     clippy::approx_constant,

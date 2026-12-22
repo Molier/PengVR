@@ -668,6 +668,8 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
     }
     // SAFETY: the image stays mapped and nothing of it has run yet.
     unsafe { crate::vr_camera::install(base, size) };
+    // SAFETY: as above.
+    unsafe { crate::vr_arms::install(base, size) };
     unsafe { pengvin_loader::watchdog::apply_asked(base, size) };
     unsafe { pengvin_loader::weather::apply(base, size) };
     // SAFETY: the image stays mapped and nothing of it has run yet.

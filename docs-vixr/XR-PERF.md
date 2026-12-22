@@ -94,4 +94,5 @@ A title that dies while a thread of its own is inside the runtime can take the c
 aborted two seconds after a run ended ("pthreads futex robust_list is corrupt"). Two things were wrong here. The title
 got the end signal twice, from outside and passed on by its launcher, and took the second as "die at once"; signals
 within half a second now count as one. And the session was never ended; now whoever runs the frame loop ends it before
-the process goes. That this cures the abort is likely, not proven: no title has run with both.
+the process goes. One run with both ended with the session left in order and the compositor alive. That is one run: that it
+cures the abort is likely, not proven.

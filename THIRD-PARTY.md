@@ -639,9 +639,10 @@ CC-BY-SA-4.0, copyright Fluxer Platform AB).
 `crates/vixr-core` is the host-independent part of the VI-XR virtual-reality layer (GPL-3.0-or-later).
 These files in it are adapted from egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>,
 commit `9ead949`, GPL-3.0); each names its source file and lines in its header:
-`src/motion/grip_target.rs`, `src/motion/two_hand_grip.rs`, `src/motion/model_ik.rs`, `src/motion/gun_aim.rs`,
+`src/motion/grip_target.rs`, `src/motion/two_hand_grip.rs`, `src/motion/model_ik.rs`, `src/motion/arm_rig.rs`,
+`src/motion/gun_aim.rs`,
 `src/pacing/cadence.rs`, `src/pacing/prediction.rs`, `src/comfort/recenter.rs`, `src/fovea/upscale_box.rs`.
-The arm solve in `model_ik.rs` and `two_hand_grip.rs` came to larp-vr from kestrel-next (GPL-3.0-or-later).
+The arm solve in `model_ik.rs`, `two_hand_grip.rs` and `arm_rig.rs` came to larp-vr from kestrel-next (GPL-3.0-or-later).
 `src/frame.rs`'s controller metadata and input-path table were checked against larp-vr's
 `crates/larp-gpu/src/vr/pad.rs` at commit `69cf12b` (GPL-3.0); no code is taken from it.
 
@@ -696,10 +697,20 @@ Nothing is copied; methods and facts are from:
 - bvrmods' larp-vr (GPL-3.0), `crates/larp-gpu/src/vr/pad.rs`: the Steam Frame controllers' interaction profile, how
   its extension is asked for, and the layout as a gamepad (`crates/pengvin-xr/src/input.rs`,
   `crates/vixr-core/src/interact/vr_pad.rs`).
+- egaliTechnology/larp-vr at the same commit, `crates/larp-gpu/src/vr/openxr.rs`: that the headset's
+  runtime gives the eyes' direction through `XR_EXT_eye_gaze_interaction` as a pose action (`input.rs`, `[vr] gaze_log`).
 - Valve's OpenXR utilities (`SteamFrameControllerProfile.cs`, BSD-3-Clause): the profile's component names, read to
   check the ones above.
 
 The hook on the title's look is PengVIn's own (`crates/rico/src/turn.rs`).
+
+## VI-XR arms at the hands (`apps/pengvin/src/vr_arms.rs`, `crates/vixr-core/src/motion/arm_rig.rs`)
+
+Adapted from egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
+`crates/larp-hle/src/arm_ik.rs`, `crates/larp-game/src/hooks.rs` and `apps/larp/src/hooks.rs`, which took them from
+kestrel-next (`021b70bb`, GPL-3.0-or-later): the title's two palette routines and the held things' matrix routine in build
+1.0.2.1 with their first bytes and signatures, the layouts of the skeleton and of an attachment's record, finding the arms
+from the bones, the change to them, and how a held thing is told and bound.
 
 ## VI-XR background plate (`crates/pengvin-gpu/src/external/plate.comp`, `crates/vixr-core/src/stereo/plate.rs`)
 

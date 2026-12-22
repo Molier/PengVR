@@ -265,6 +265,16 @@ pub fn leads() -> bool {
     asked().is_some() && state(|s| s.steer.base().is_some())
 }
 
+/// Whether the player is in a vehicle.
+pub fn in_vehicle() -> bool {
+    turn::in_vehicle()
+}
+
+/// Whether the gun is aimed along both hands now.
+pub fn both_hands() -> bool {
+    state(|s| s.steer.lead() == Some(Lead::BothHands))
+}
+
 /// The heading to draw a camera of the title from, when it is the one the look leads: `forward` is the way it looks,
 /// in the title's world. `None`: draw from the camera itself.
 pub fn body(forward: [f32; 3]) -> Option<f32> {

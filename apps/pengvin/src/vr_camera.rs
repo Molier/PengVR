@@ -11,6 +11,7 @@
 //! |--------------|---------------------------------------------------|
 //! | +0x00        | right, forward, up: unit f32x3, 16 bytes apart    |
 //! | +0x30        | position, f32x3, world metres, Z up               |
+//! | +0x3c        | two 16-bit steps of 32 m to add to x and y        |
 //! | +0x50        | vertical field of view, degrees                   |
 //! | +0x54        | near plane, metres                                |
 //!
@@ -36,16 +37,36 @@ const PROPAGATE: usize = 0x04A2_47E0;
 /// `push r14; push rsi; push rdi; push rbx; sub rsp, 48h`.
 const PROLOGUE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48];
 const POSITION_AT: usize = 0x30;
+const STEPS_AT: usize = 0x3C;
 const VFOV_AT: usize = 0x50;
 const NEAR_AT: usize = 0x54;
 
+/// The player's actor (`vr_arms`): its matrix, whose second row is the way the body faces.
+const PLAYER_SLOT: usize = 0x0AB5_6E38;
+const FACES_AT: usize = 0x50;
+
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// The heading (degrees, left positive) the player's body faces, in a car the car's. For the log: aiming from a vehicle
+/// will need it.
+fn body_deg() -> Option<f32> {
+    let read = |at: usize| {
+        let mut raw = [0; 8];
+        (at >= 0x1_0000 && pengvin_loader::title_read::read(at as u64, &mut raw)).then_some(raw)
+    };
+    let player = usize::from_le_bytes(read(BASE.load(Ordering::Acquire).checked_add(PLAYER_SLOT)?)?);
+    let row = read(player.checked_add(FACES_AT)?)?;
+    let [x, y] = [0, 4].map(|i| f32::from_le_bytes([row[i], row[i + 1], row[i + 2], row[i + 3]]));
+    (x.hypot(y) > 0.1).then(|| (-x).atan2(y).to_degrees())
+}
 
 /// The fields of a camera frame the headset changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Frame {
     rows: Basis,
     position: [f32; 3],
+    steps: u32,
     vfov: f32,
     near: f32,
 }
@@ -82,15 +103,17 @@ fn head_on(s: &pengvin_loader::settings::Settings) -> bool {
     s.openxr && s.late_split == LateSplit::Sbs && s.head_pose.any()
 }
 
-/// `frame` seen from the recentred `head`, whose place is the title's metres; `None` when its rows are no camera.
-fn turned(frame: &Frame, keep: Base, head: &head::Pose) -> Option<Frame> {
-    let base = match vixr_play::body(frame.rows[1]) {
+/// `frame` seen from the recentred `head`, whose place is the title's metres, and the body it is on when the title's
+/// look is led by us; `None` when its rows are no camera.
+fn turned(frame: &Frame, keep: Base, head: &head::Pose) -> Option<(Frame, Option<Basis>)> {
+    let body = vixr_play::body(frame.rows[1]).map(camera::level);
+    let base = match body {
         // The title's look is led by a hand or the head: the picture is drawn from the body's heading.
-        Some(heading) => camera::level(heading),
+        Some(body) => body,
         None => camera::base(&frame.rows, keep)?,
     };
     let (rows, by) = camera::compose(&base, head.orientation, head.position);
-    Some(Frame { rows, position: std::array::from_fn(|i| frame.position[i] + by[i]), ..*frame })
+    Some((Frame { rows, position: std::array::from_fn(|i| frame.position[i] + by[i]), ..*frame }, body))
 }
 
 #[derive(Default)]
@@ -168,8 +191,10 @@ fn apply(frame: &mut Frame) {
         let place = fit.into_title(if moves { sample.recentred.position } else { [0.0; 3] });
         let seen = head::Pose { orientation: looks(sample.recentred.orientation), position: place };
         cut(&title);
-        if let Some(seen) = turned(frame, keep, &seen) {
+        if let Some((seen, body)) = turned(frame, keep, &seen) {
             *frame = seen;
+            let [x, y, z] = frame.position;
+            crate::vr_arms::camera(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
             if frame.near.is_finite() && frame.near > 0.0 {
                 let drawn = looks(sample.rendered.head.orientation);
                 let camera = Some((frame.rows, frame.position));
@@ -199,7 +224,7 @@ fn apply(frame: &mut Frame) {
         camera_pitch_deg = wide.map_or(0.0, |wide| wide.pitch_deg),
         held_up_down = ?held, head_yaw = yaw, head_pitch = pitch, head_roll = roll,
         head_at = ?at.map(|at| at.position), title_forward = ?title.rows[1], forward = ?frame.rows[1],
-        near = frame.near, "vr.camera: per second");
+        near = frame.near, body_deg = ?body_deg(), in_vehicle = vixr_play::in_vehicle(), "vr.camera: per second");
 }
 
 type Propagate = unsafe extern "win64" fn(*mut u8, usize, usize, usize) -> u64;
@@ -213,6 +238,7 @@ unsafe extern "win64" fn hook(frame: *mut u8, cam: usize, viewport: usize, d: us
             let title = Frame {
                 rows: [row(0).read_unaligned(), row(1).read_unaligned(), row(2).read_unaligned()],
                 position: frame.add(POSITION_AT).cast::<[f32; 3]>().read_unaligned(),
+                steps: frame.add(STEPS_AT).cast::<u32>().read_unaligned(),
                 vfov: float(VFOV_AT).read_unaligned(),
                 near: float(NEAR_AT).read_unaligned(),
             };
@@ -259,6 +285,9 @@ pub unsafe fn install(base: usize, size: usize) {
         tracing::warn!(size, "vr.camera: another build's image; the title's camera is left alone");
         return;
     }
+    if PLAYER_SLOT + 8 <= size {
+        BASE.store(base, Ordering::Release);
+    }
     // SAFETY: by contract; the detour compares the prologue, which is whole instructions without relative operands.
     match unsafe { pengvin_loader::detour::detour(base + PROPAGATE, &PROLOGUE, &[], hook as *const () as usize, &ORIGINAL) } {
         Ok(()) => tracing::info!(at = format_args!("title+{PROPAGATE:#x}"), fov = ?s.camera_fov, head = ?s.head_pose,
@@ -274,6 +303,7 @@ mod tests {
     const TITLE: Frame = Frame {
         rows: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
         position: [100.0, -200.0, 30.0],
+        steps: 0,
         vfov: 49.55,
         near: 0.15,
     };
@@ -282,14 +312,15 @@ mod tests {
     fn a_head_turned_left_and_leaning_ahead_does_so_on_the_titles_camera() {
         let (s, c) = 45f32.to_radians().sin_cos();
         let head = head::Pose { orientation: [0.0, s, 0.0, c], position: [0.0, 0.0, -0.2] };
-        let seen = turned(&TITLE, Base::Level, &head).unwrap();
+        let (seen, led) = turned(&TITLE, Base::Level, &head).unwrap();
+        assert_eq!(led, None);
         // Facing east, a quarter turn left is north; ahead stays east.
         for (got, want) in [(seen.rows[1], [0.0, 1.0, 0.0]), (seen.position, [100.2, -200.0, 30.0])] {
             assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{got:?}");
         }
         assert_eq!((seen.vfov, seen.near), (TITLE.vfov, TITLE.near));
         let still = head::Pose { position: Fit::new(1.0, 0.1).into_title([0.0; 3]), ..head };
-        assert_eq!(turned(&TITLE, Base::Level, &still).unwrap().position, [100.0, -200.0, 30.1]);
+        assert_eq!(turned(&TITLE, Base::Level, &still).unwrap().0.position, [100.0, -200.0, 30.1]);
         assert_eq!(turned(&Frame { rows: [[0.0; 3]; 3], ..TITLE }, Base::Level, &head), None);
     }
 

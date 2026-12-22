@@ -1,0 +1,614 @@
+// The hooked routines, their addresses, prologues and signatures, the player's slot, the skeleton's and the held
+// thing's layouts, and when a thing counts as held are from egaliTechnology/larp-vr at 9ead949 (GPL-3.0):
+// crates/larp-hle/src/arm_ik.rs, crates/larp-game/src/hooks.rs and apps/larp/src/hooks.rs, themselves from
+// kestrel-next 021b70bb (GPL-3.0-or-later). See THIRD-PARTY.md and docs-vixr/XR-ARMS.md.
+//! The player's own arms at the controllers, `[vr] arms`: only in what is drawn.
+//!
+//! Before the title builds the skinning matrices of the player's skeleton, the bones of both arms are moved so that
+//! the wrists are where the hands are; when the routine returns they are put back, so the animation, the game and the
+//! next frame never see it. What the hand holds is drawn by its own matrix, which is moved after the title made it.
+//!
+//! Only in first person, on foot, while the title's look is led by the hand or the head.
+
+#![allow(unsafe_code)]
+
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use pengvin_loader::settings::settings;
+use pengvin_loader::title_read;
+use pengvin_xr::{head, input};
+use vixr_core::comfort::scale::Fit;
+use vixr_core::motion::arm_rig::{self, Binding, Bone, Held, Rig, Wrist};
+use vixr_core::motion::grip_target::{GripPose, WristTarget, camera_basis, grip_offset_valid, grip_target, wrist_tilt};
+use vixr_core::motion::qmath::{dot3, quat_mul, quat_rotate_vec};
+use vixr_core::motion::two_hand_grip::{Target, TwoHandGrip};
+use vixr_core::stereo::camera::Basis;
+
+/// `(skeleton, out, flags, remap, count, a, b)`.
+const PALETTE: usize = 0x04E3_32B0;
+const PALETTE_ENTRY: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+/// `(out, skeleton, remap, count, flag)`.
+const PALETTE_ALT: usize = 0x0534_D620;
+const PALETTE_ALT_ENTRY: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54];
+/// `(entity, out, flag)`: where a thing attached to another is drawn.
+const HELD: usize = 0x04FA_A1D0;
+const HELD_ENTRY: [u8; 6] = [0x48, 0x89, 0xC8, 0x48, 0x89, 0xD1];
+/// `(handle)`: the attachment's record. Called, not hooked.
+const RECORD: usize = 0x050E_D6C0;
+const RECORD_ENTRY: [u8; 8] = [0xB8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8D, 0x15];
+/// The player's actor; PengVIn's own tables have it too (`rico::look_lift`).
+const PLAYER_SLOT: usize = 0x0AB5_6E38;
+
+const INSTANCE_AT: usize = 0x28;
+const BODY_AT: usize = 0x40;
+const HANDLE_AT: usize = 0x9C;
+/// The main picture's palettes in the player's instance.
+const MAIN_PALETTES: [usize; 2] = [0x268, 0x2A8];
+
+/// Older hands than this move nothing: the title is not drawing play.
+const LIVE: Duration = Duration::from_millis(100);
+const HELD_LIVE: Duration = Duration::from_millis(300);
+/// A binding outlives short pauses, so that a gun is not bound again in the middle of a move.
+const BOUND: Duration = Duration::from_secs(2);
+
+/// Three rows and a place; the fourth numbers are the title's, the last one two 16-bit steps of 32 m.
+type Matrix = [[f32; 4]; 4];
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static BUILD: AtomicUsize = AtomicUsize::new(0);
+static BUILD_ALT: AtomicUsize = AtomicUsize::new(0);
+static HELD_MATRIX: AtomicUsize = AtomicUsize::new(0);
+/// The player's instance while the arms are to be moved, else 0: what most calls end at.
+static INSTANCE: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+struct Hands {
+    when: Instant,
+    player: usize,
+    instance: usize,
+    body: Matrix,
+    /// Left, right, in the player's model space.
+    targets: [Option<WristTarget>; 2],
+}
+
+struct Posed {
+    wrist: Wrist,
+    body: Matrix,
+    when: Instant,
+}
+
+/// What a held thing is bound by: its parent, itself, and the bones of both.
+type HeldKey = (u32, u32, i16, i16);
+
+#[derive(Default)]
+struct Hold {
+    bound: Option<(HeldKey, Instant, Binding)>,
+    /// A thing seen near the hand under another parent than the player, in how many poses.
+    candidate: Option<(HeldKey, Instant, u8)>,
+}
+
+struct Found {
+    data: usize,
+    parents: Vec<i16>,
+    /// `None`: no arms in it at that time.
+    rig: Result<Rig, Instant>,
+}
+
+#[derive(Default)]
+struct State {
+    hands: Option<Hands>,
+    /// The skeleton and its definition the main picture's palettes are built from.
+    skeleton: usize,
+    data: usize,
+    found: Option<Found>,
+    wrists: [Option<Posed>; 2],
+    holds: [Hold; 2],
+    two_handed: TwoHandGrip,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// One palette at a time moves the bones of a buffer; two at once would each restore the other's.
+static MOVING: Mutex<()> = Mutex::new(());
+
+static PALETTES: AtomicU32 = AtomicU32::new(0);
+static BONES: AtomicU32 = AtomicU32::new(0);
+static HELD_MOVED: AtomicU32 = AtomicU32::new(0);
+static HELD_LEFT: AtomicU32 = AtomicU32::new(0);
+static BUSY: AtomicU32 = AtomicU32::new(0);
+
+fn state<R>(with: impl FnOnce(&mut State) -> R) -> R {
+    with(STATE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(State::default))
+}
+
+fn asked() -> bool {
+    let s = settings();
+    s.openxr && s.vr_play.controllers && s.vr_play.arms
+}
+
+fn bytes<const N: usize>(at: usize) -> Option<[u8; N]> {
+    let mut out = [0; N];
+    title_read::read(at as u64, &mut out).then_some(out)
+}
+fn pointer(at: usize) -> Option<usize> {
+    bytes(at).map(usize::from_le_bytes).filter(|&p| p >= 0x1_0000)
+}
+fn number(at: usize) -> Option<u32> {
+    bytes(at).map(u32::from_le_bytes)
+}
+fn floats<const N: usize>(at: usize, count: usize) -> Option<Vec<[f32; N]>> {
+    let mut raw = vec![0; count * N * 4];
+    title_read::read(at as u64, &mut raw).then(|| {
+        raw.chunks_exact(N * 4)
+            .map(|one| std::array::from_fn(|i| f32::from_le_bytes([one[4 * i], one[4 * i + 1], one[4 * i + 2], one[4 * i + 3]])))
+            .collect()
+    })
+}
+fn shorts(at: usize, count: usize) -> Option<Vec<i16>> {
+    let mut raw = vec![0; count * 2];
+    title_read::read(at as u64, &mut raw)
+        .then(|| raw.chunks_exact(2).map(|two| i16::from_le_bytes([two[0], two[1]])).collect())
+}
+fn matrix(at: usize) -> Option<Matrix> {
+    floats::<4>(at, 4)?.try_into().ok()
+}
+
+fn xyz(row: [f32; 4]) -> [f32; 3] {
+    [row[0], row[1], row[2]]
+}
+fn rows(m: &Matrix) -> [[f32; 3]; 3] {
+    [xyz(m[0]), xyz(m[1]), xyz(m[2])]
+}
+fn steps(row: [f32; 4]) -> [f32; 2] {
+    let packed = row[3].to_bits();
+    [f32::from(packed as i16), f32::from((packed >> 16) as i16)]
+}
+/// From one place to another, both with their 32 m steps: exact wherever on the map they are.
+fn between(from: [f32; 4], to: [f32; 4]) -> [f32; 3] {
+    let (a, b) = (steps(from), steps(to));
+    [to[0] - from[0] + 32.0 * (b[0] - a[0]), to[1] - from[1] + 32.0 * (b[1] - a[1]), to[2] - from[2]]
+}
+/// World directions in the player's axes, and back.
+fn into(axes: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    axes.map(|axis| dot3(&axis, &v))
+}
+fn out_of(axes: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| axes[0][i] * v[0] + axes[1][i] * v[1] + axes[2][i] * v[2])
+}
+
+/// The camera of the frame about to be drawn: `base` is the body's level heading, `place` where the drawn camera is
+/// (with the title's own fourth number), `seen` the head it was drawn with.
+pub fn camera(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
+    if !asked() || BASE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let hands = base.and_then(|base| hands_at(base, place, seen));
+    let instance = hands.map_or(0, |h| h.instance);
+    state(|s| {
+        if let (Some(now), Some(before)) = (&hands, &s.hands)
+            && (now.player, now.instance) != (before.player, before.instance)
+        {
+            *s = State::default();
+        }
+        s.hands = hands.map(|mut h| {
+            let armed = settings().vr_play.two_handed && vixr_play::both_hands();
+            let mut pair = h.targets.map(|t| t.map(|t| Target { wrist: t.wrist, rotation: t.rotation }));
+            s.two_handed.step(&mut pair, armed);
+            h.targets = pair.map(|t| t.map(|t| WristTarget { wrist: t.wrist, rotation: t.rotation }));
+            h
+        });
+    });
+    INSTANCE.store(instance, Ordering::Release);
+    report(base.is_some(), hands.map(|h| h.targets));
+}
+
+fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample) -> Option<Hands> {
+    let player = pointer(BASE.load(Ordering::Acquire) + PLAYER_SLOT)?;
+    let instance = pointer(player + INSTANCE_AT)?;
+    let body = matrix(player + BODY_AT)?;
+    let s = settings();
+    let fit = Fit::new(s.world_scale, s.height_m);
+    let eye = fit.into_title(seen.recentred.position);
+    let hands = input::hands();
+    let targets = [input::LEFT, input::RIGHT].map(|side| {
+        let hand = hands[side]?;
+        let real: [f32; 3] = std::array::from_fn(|i| hand.grip.position[i] - seen.recentred.position[i]);
+        if !grip_offset_valid(real) {
+            return None;
+        }
+        let at = fit.into_title(hand.grip.position);
+        // The way the shots go, not the way the handle leans.
+        let q = quat_mul(&hand.aim.orientation, &wrist_tilt(s.vr_play.aim_pitch_deg, side == input::RIGHT));
+        let grip = GripPose {
+            offset: std::array::from_fn(|i| at[i] - eye[i]),
+            forward: quat_rotate_vec(&q, &[0.0, 0.0, -1.0]),
+            up: quat_rotate_vec(&q, &[0.0, 1.0, 0.0]),
+        };
+        grip_target(base, &rows(&body), between(body[3], place), [0.0; 3], &grip)
+    });
+    targets.iter().any(Option::is_some).then_some(Hands { when: Instant::now(), player, instance, body, targets })
+}
+
+fn report(led: bool, targets: Option<[Option<WristTarget>; 2]>) {
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if since.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1) {
+        return;
+    }
+    *since = Some(Instant::now());
+    drop(since);
+    let count = |n: &AtomicU32| n.swap(0, Ordering::Relaxed);
+    let wrists = targets.map(|t| t.map(|t| t.map(|t| t.wrist)));
+    tracing::info!(led, ?wrists, palettes = count(&PALETTES), bones = count(&BONES), busy = count(&BUSY),
+        held_moved = count(&HELD_MOVED), held_left = count(&HELD_LEFT), "vr.arms: per second");
+}
+
+/// Puts the title's bones back when the routine they were moved for has returned.
+struct Moved {
+    before: Vec<(usize, Bone)>,
+    _alone: MutexGuard<'static, ()>,
+}
+
+impl Drop for Moved {
+    fn drop(&mut self) {
+        for (at, bone) in &self.before {
+            write(*at, bone);
+        }
+    }
+}
+
+fn write(at: usize, bone: &Bone) -> bool {
+    let mut raw = [0; 48];
+    for (to, from) in raw.chunks_exact_mut(4).zip(bone) {
+        to.copy_from_slice(&from.to_le_bytes());
+    }
+    title_read::write(at, &raw)
+}
+
+/// Whether the palette at `out` from `skeleton` is the player's, and whether it is the main picture's.
+fn players(skeleton: usize, out: usize, hands: &Hands, s: &State) -> Option<bool> {
+    if out.checked_sub(hands.instance).is_some_and(|at| MAIN_PALETTES.contains(&at)) {
+        return Some(true);
+    }
+    let data = pointer(skeleton + 0x18)?;
+    if skeleton == s.skeleton {
+        return (s.data == data).then_some(false);
+    }
+    // Another model of the player's: by the actor's own matrix, never by a definition other people share.
+    let own = pointer(skeleton + 8)? == hands.player + BODY_AT;
+    (own && (s.data == 0 || s.data == data)).then_some(s.data == 0)
+}
+
+/// Moves the arms in `skeleton` for the palette about to be built at `out`, when it is the player's.
+fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
+    let instance = INSTANCE.load(Ordering::Acquire);
+    if instance == 0 || skeleton < 0x1_0000 {
+        return None;
+    }
+    let (hands, main) = state(|s| {
+        let hands = s.hands.filter(|h| h.instance == instance && h.when.elapsed() < LIVE)?;
+        players(skeleton, out, &hands, s).map(|main| (hands, main))
+    })?;
+    if pointer(BASE.load(Ordering::Acquire) + PLAYER_SLOT)? != hands.player || pointer(hands.player + INSTANCE_AT)? != instance {
+        return None;
+    }
+    let buffer = pointer(skeleton)?;
+    let data = pointer(skeleton + 0x18)?;
+    let (bones, model) = (number(skeleton + 0x1D0)? as usize, number(skeleton + 0x1D8)? as usize);
+    if !(32..4096).contains(&bones) || !(bones..4096).contains(&model) || !buffer.is_multiple_of(4) {
+        return None;
+    }
+    let Ok(alone) = MOVING.try_lock() else {
+        BUSY.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let first = buffer + 0x30 + model * 48;
+    let parents = shorts(pointer(data + 0x40)?, bones)?;
+    let poses = floats::<12>(first, model)?;
+    let map = shorts(first + model * 48, bones)?;
+    let changes = state(|s| {
+        let known = s.found.as_ref().is_some_and(|f| {
+            f.data == data && f.parents == parents && f.rig.as_ref().err().is_none_or(|at| at.elapsed() < Duration::from_secs(1))
+        });
+        if !known {
+            let rig = arm_rig::discover(&parents, &poses, &map);
+            tracing::info!(bones, model, joints = ?rig.as_ref().map(|r| r.each_ref().map(|arm| arm.joints)), "vr.arms: the player's arms");
+            s.found = Some(Found { data, parents: parents.clone(), rig: rig.ok_or_else(Instant::now) });
+        }
+        let rig = s.found.as_ref()?.rig.as_ref().ok()?;
+        let mut wrists = [None, None];
+        let changes = arm_rig::plan(rig, &parents, &poses, &map, hands.targets, &mut wrists)?;
+        if main {
+            (s.skeleton, s.data) = (skeleton, data);
+        }
+        if skeleton == s.skeleton {
+            s.wrists = wrists.map(|w| w.map(|wrist| Posed { wrist, body: hands.body, when: hands.when }));
+        }
+        Some(changes)
+    })?;
+    let mut moved = Moved { before: Vec::with_capacity(changes.len()), _alone: alone };
+    for (i, bone) in &changes {
+        let at = first + i * 48;
+        if !write(at, bone) {
+            return None;
+        }
+        moved.before.push((at, poses[*i]));
+    }
+    PALETTES.fetch_add(1, Ordering::Relaxed);
+    BONES.store(changes.len() as u32, Ordering::Relaxed);
+    Some(moved)
+}
+
+/// Where a thing attached to the player's moved hand is drawn, for the matrix the title gave it.
+fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Option<Matrix> {
+    let instance = INSTANCE.load(Ordering::Acquire);
+    if instance == 0 || entity < 0x1_0000 {
+        return None;
+    }
+    let hands = state(|s| s.hands).filter(|h| h.instance == instance && h.when.elapsed() < HELD_LIVE)?;
+    let reach = between(hands.body[3], given[3]);
+    if !(dot3(&reach, &reach) < 9.0) {
+        return None;
+    }
+    let owner = number(hands.player + HANDLE_AT)?;
+    let handle = number(entity + HANDLE_AT)?;
+    let record = Some(record_of(handle)).filter(|&r| r >= 0x1_0000)?;
+    let parent = number(record + 0xA0)?;
+    let pair = number(record + 0x148)?;
+    let (bone, own) = (pair as i16, (pair >> 16) as i16);
+    let key = (parent, handle, bone, own);
+    let bone = usize::try_from(bone).ok()?;
+    let axes = camera_basis(&rows(&hands.body))?;
+    let as_given = Held { axes: rows(given).map(|v| into(&axes, v)), at: into(&axes, reach) };
+    // The title's own function: not under our lock.
+    let through = || {
+        let link = record_of(parent);
+        link >= 0x1_0000 && link != record && number(link + 0xA0) == Some(owner)
+    };
+    let ours = owner != u32::MAX && (parent == owner || (parent != u32::MAX && parent != handle && through()));
+    let placed = state(|s| {
+        let (side, posed) = s.wrists.iter().enumerate().find_map(|(side, posed)| {
+            let posed = posed.as_ref()?;
+            let live = posed.when.elapsed() < HELD_LIVE && hands.targets[side].is_some();
+            (live && posed.wrist.carries(bone)).then_some((side, posed))
+        })?;
+        let hold = &mut s.holds[side];
+        if hold.bound.is_some_and(|(k, at, _)| k != key || at.elapsed() >= BOUND) {
+            hold.bound = None;
+        }
+        if !ours && hold.bound.is_none() {
+            // The first-person arms can have a handle of their own: near the animated wrist in three poses is held.
+            let was = into(&camera_basis(&rows(&posed.body))?, between(posed.body[3], given[3]));
+            if own < 0 || parent == u32::MAX || parent == handle || !(posed.wrist.from_animation(was) < 0.18) {
+                return None;
+            }
+            let seen = match hold.candidate {
+                Some((k, at, n)) if k == key && at.elapsed() < Duration::from_millis(400) => {
+                    if posed.when > at { n.saturating_add(1) } else { n }
+                }
+                _ => 1,
+            };
+            hold.candidate = Some((key, posed.when, seen));
+            if seen < 3 {
+                return None;
+            }
+        }
+        if own < 0 {
+            return posed.wrist.moved(&as_given);
+        }
+        let mut slot = hold.bound.map(|(_, _, binding)| binding);
+        let first = slot.is_none();
+        let placed = Binding::place(&mut slot, &posed.wrist, &as_given, side == input::RIGHT)?;
+        hold.bound = slot.map(|binding| (key, Instant::now(), binding));
+        if first {
+            tracing::info!(side, bone, own, direct = parent == owner, ours, "vr.arms: a held thing goes with the hand");
+        }
+        Some(placed)
+    });
+    let Some(placed) = placed else {
+        HELD_LEFT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    HELD_MOVED.fetch_add(1, Ordering::Relaxed);
+    let mut to = *given;
+    for (row, axis) in to.iter_mut().zip(placed.axes) {
+        row[..3].copy_from_slice(&out_of(&axes, axis));
+    }
+    let by = out_of(&axes, std::array::from_fn(|i| placed.at[i] - as_given.at[i]));
+    for (at, by) in to[3].iter_mut().zip(by) {
+        *at += by;
+    }
+    Some(to)
+}
+
+type Build = unsafe extern "win64" fn(usize, usize, u32, usize, u16, u8, u8) -> usize;
+type BuildAlt = unsafe extern "win64" fn(usize, usize, usize, u32, u8) -> usize;
+type HeldMatrix = unsafe extern "win64" fn(usize, *mut Matrix, u8) -> u8;
+type RecordOf = unsafe extern "win64" fn(u32) -> usize;
+
+unsafe extern "win64" fn build(skeleton: usize, out: usize, flags: u32, remap: usize, count: u16, a: u8, b: u8) -> usize {
+    let _moved = move_arms(skeleton, out);
+    // SAFETY: set by the detour before the hook can be reached; the title's arguments, passed on.
+    unsafe {
+        let original: Build = std::mem::transmute(BUILD.load(Ordering::Acquire));
+        original(skeleton, out, flags, remap, count, a, b)
+    }
+}
+
+unsafe extern "win64" fn build_alt(out: usize, skeleton: usize, remap: usize, count: u32, flag: u8) -> usize {
+    let _moved = move_arms(skeleton, out);
+    // SAFETY: as in `build`.
+    unsafe {
+        let original: BuildAlt = std::mem::transmute(BUILD_ALT.load(Ordering::Acquire));
+        original(out, skeleton, remap, count, flag)
+    }
+}
+
+unsafe extern "win64" fn held_matrix(entity: usize, out: *mut Matrix, flag: u8) -> u8 {
+    // SAFETY: as in `build`.
+    let made = unsafe {
+        let original: HeldMatrix = std::mem::transmute(HELD_MATRIX.load(Ordering::Acquire));
+        original(entity, out, flag)
+    };
+    if made != 0 && !out.is_null() && INSTANCE.load(Ordering::Acquire) != 0 {
+        let record_of = |handle| {
+            // SAFETY: the title's own lookup, whose entry was checked, on the thread it calls it from.
+            unsafe {
+                let lookup: RecordOf = std::mem::transmute(BASE.load(Ordering::Acquire) + RECORD);
+                lookup(handle)
+            }
+        };
+        // SAFETY: the title's own matrix, which it has just filled.
+        unsafe {
+            if let Some(moved) = held(entity, &out.read_unaligned(), record_of) {
+                out.write_unaligned(moved);
+            }
+        }
+    }
+    made
+}
+
+/// Puts the hooks in, when `[vr] arms` asks for them.
+///
+/// # Safety
+/// `base` is the title's image, `size` bytes, mapped, and none of its code has run yet.
+pub unsafe fn install(base: usize, size: usize) {
+    if !asked() {
+        return;
+    }
+    if settings().vr_play.left_handed {
+        tracing::warn!("vr.arms: the title holds guns in the right hand; with left_handed the arms stay the animation's");
+        return;
+    }
+    let hooks: [(usize, &[u8], usize, &AtomicUsize); 3] = [
+        (PALETTE, &PALETTE_ENTRY, build as *const () as usize, &BUILD),
+        (PALETTE_ALT, &PALETTE_ALT_ENTRY, build_alt as *const () as usize, &BUILD_ALT),
+        (HELD, &HELD_ENTRY, held_matrix as *const () as usize, &HELD_MATRIX),
+    ];
+    // All or none: arms without their gun, or a gun without its arm, are worse than the animation.
+    let known = PLAYER_SLOT + 8 <= size
+        && hooks.iter().map(|h| (h.0, h.1)).chain([(RECORD, &RECORD_ENTRY[..])]).all(|(at, entry)| {
+            // SAFETY: inside the mapped image, by contract.
+            at + entry.len() <= size && unsafe { std::slice::from_raw_parts((base + at) as *const u8, entry.len()) } == entry
+        });
+    if !known {
+        tracing::warn!(size, "vr.arms: another build's image; the arms stay the animation's");
+        return;
+    }
+    for (at, entry, hook, original) in hooks {
+        // SAFETY: by contract; whole instructions without relative operands, compared above and by the detour.
+        if let Err(why) = unsafe { pengvin_loader::detour::detour(base + at, entry, &[], hook, original) } {
+            tracing::warn!(%why, at = format_args!("title+{at:#x}"), "vr.arms: not hooked; the arms stay the animation's");
+            return;
+        }
+    }
+    BASE.store(base, Ordering::Release);
+    tracing::info!("vr.arms: hooked");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_far_from_the_maps_origin_are_told_apart_to_the_millimetre() {
+        let step = |x: i16, y: i16| f32::from_bits(u32::from(x as u16) | u32::from(y as u16) << 16);
+        let body = [15.999, -3.0, 40.0, step(200, -150)];
+        let gun = [-15.999, -2.75, 41.5, step(201, -150)];
+        let by = between(body, gun);
+        for (got, want) in by.iter().zip([0.002, 0.25, 1.5]) {
+            assert!((got - want).abs() < 1e-4, "{by:?}");
+        }
+    }
+
+    #[test]
+    fn directions_go_into_the_players_axes_and_back() {
+        let axes = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        assert_eq!(into(&axes, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+        assert_eq!(out_of(&axes, into(&axes, [0.3, -0.4, 0.5])), [0.3, -0.4, 0.5]);
+    }
+
+    /// A player with a skeleton of `arm_rig`'s test shape in our own memory.
+    #[test]
+    fn the_arms_move_for_the_players_palette_only_and_go_back() {
+        const N: usize = 61;
+        let mut parents = vec![-1i16; N];
+        let mut poses = vec![[0f32; 12]; N];
+        poses.iter_mut().for_each(|b| b[3] = 1.0);
+        for (s, sign) in [(1usize, -1.0f32), (31, 1.0)] {
+            (parents[s], parents[s + 1], parents[s + 2]) = (0, s as i16, s as i16 + 1);
+            poses[s][4..7].copy_from_slice(&[0.20 * sign, 0.0, 1.3]);
+            poses[s + 1][4..7].copy_from_slice(&[0.30 * sign, 0.0, 1.0]);
+            poses[s + 2][4..7].copy_from_slice(&[0.25 * sign, 0.3, 1.15]);
+            for i in 0..15 {
+                let bone = s + 3 + i;
+                parents[bone] = if i % 3 == 0 { s as i16 + 2 } else { bone as i16 - 1 };
+                poses[bone][4..7].copy_from_slice(&[0.25 * sign + 0.02 * (i % 3 + 1) as f32, 0.3, 1.15]);
+            }
+        }
+        // Local poses, then model poses, then each bone's place among them.
+        let mut buffer = vec![0f32; 12 + N * 12];
+        buffer.extend(poses.as_flattened());
+        buffer.extend((0..N as u32).step_by(2).map(|i| f32::from_bits(i | (i + 1) << 16)));
+        let untouched: Vec<u32> = buffer.iter().map(|f| f.to_bits()).collect();
+        let bits = |buffer: &[f32]| -> Vec<u32> { buffer.iter().map(|f| f.to_bits()).collect() };
+        let mut data = [0usize; 16];
+        data[8] = parents.as_ptr() as usize;
+        let player = [0usize; 64];
+        let player_at = player.as_ptr() as usize;
+        let mut skeleton = [0usize; 64];
+        skeleton[0] = buffer.as_ptr() as usize;
+        skeleton[1] = player_at + BODY_AT;
+        skeleton[3] = data.as_ptr() as usize;
+        skeleton[0x1D0 / 8] = N;
+        skeleton[0x1D8 / 8] = N;
+        let at = skeleton.as_ptr() as usize;
+        // The player's slot and instance.
+        let slot = Box::new(player_at);
+        let instance = 0x7654_3210usize;
+        assert!(title_read::write(player_at + INSTANCE_AT, &instance.to_le_bytes()));
+        BASE.store((&raw const *slot as usize).wrapping_sub(PLAYER_SLOT), Ordering::Release);
+        let ahead = |x: f32| Some(WristTarget { wrist: [x, 0.37, 1.25], rotation: [0.5; 4] });
+        let mut body = [[0f32; 4]; 4];
+        (body[0][0], body[1][1], body[2][2]) = (1.0, 1.0, 1.0);
+        let hands = Hands { when: Instant::now(), player: player_at, instance, body, targets: [ahead(-0.1), ahead(0.1)] };
+        state(|s| s.hands = Some(hands));
+        assert!(move_arms(at, instance + 0x268).is_none(), "no hands are out yet");
+        INSTANCE.store(instance, Ordering::Release);
+        let moved = move_arms(at, instance + 0x268).expect("the player's arms");
+        assert_eq!(moved.before.len(), 36);
+        let wrist = 12 + N * 12 + 33 * 12 + 4;
+        // SAFETY: our own buffer, just written through its address.
+        let got: [f32; 3] = std::array::from_fn(|i| unsafe { buffer.as_ptr().add(wrist + i).read_volatile() });
+        assert!(got.iter().zip([0.1, 0.37, 1.25]).all(|(a, b)| (a - b).abs() < 1e-3), "{got:?}");
+        assert!(move_arms(at, instance + 0x268).is_none(), "one at a time");
+        drop(moved);
+        assert_eq!(bits(std::hint::black_box(&buffer)), untouched);
+        // Someone else's skeleton.
+        let mut other = skeleton;
+        other[1] = 0;
+        assert!(move_arms(other.as_ptr() as usize, 0x11_1111).is_none());
+
+        // The gun in the right hand: bone 40 of the player, at the animated wrist.
+        let mut gun = [0usize; 32];
+        gun[0x9C / 8] = 7 << 32;
+        let mut record = [0usize; 64];
+        record[0x148 / 8] = 40;
+        assert!(title_read::write(player_at + HANDLE_AT, &5u32.to_le_bytes()));
+        record[0xA0 / 8] = 5;
+        let mut given = body;
+        given[3] = [0.25, 0.35, 1.15, 0.0];
+        let record_at = record.as_ptr() as usize;
+        let to = held(gun.as_ptr() as usize, &given, |handle| if handle == 7 { record_at } else { 0 }).expect("held");
+        for (got, want) in to[3].iter().zip([0.08, 0.47, 1.312]) {
+            assert!((got - want).abs() < 2e-3, "{to:?}");
+        }
+        assert!((to[0][1] - 1.0).abs() < 1e-3, "the barrel is along the hand: {to:?}");
+        assert!(held(gun.as_ptr() as usize, &given, |_| 0).is_none());
+        INSTANCE.store(0, Ordering::Release);
+        assert!(held(gun.as_ptr() as usize, &given, |_| record_at).is_none());
+        BASE.store(0, Ordering::Release);
+        state(|s| *s = State::default());
+    }
+}

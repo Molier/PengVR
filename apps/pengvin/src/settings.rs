@@ -1219,6 +1219,9 @@ pengvin_core::section! {
         #[title = "Start in first person"]
         #[help = "Steps the camera to first person once, when play begins. Needs title.first_person."]
         pub first_person_start: bool = false,
+        #[title = "Arms at the hands"]
+        #[help = "In first person on foot, the player's own arms and the gun are drawn where the controllers are. Reloads and other hand animations are then not seen. Needs controllers, and aim = hand or head; not with left_handed."]
+        pub arms: bool = false,
         #[title = "Log the gaze"]
         #[help = "Writes once a second to the log how far the eyes looked each way, where the headset tracks them. Needs the controllers. Changes nothing in the picture."]
         pub gaze_log: bool = false,
@@ -2202,6 +2205,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             first_person_start: s.vr.first_person_start,
             interface_deg: s.vr.interface_deg,
             trigger_ready: s.vr.trigger_ready,
+            arms: s.vr.arms,
             gaze_log: s.vr.gaze_log,
             trigger_break: s.vr.trigger_break,
             fine_haptics: s.vr.fine_haptics,
