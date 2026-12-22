@@ -8,6 +8,7 @@
 //! Reused as is (cyberpunk-vr-port):
 //! * [`cmath`], [`xr`], [`qmath`]: the C-exact scalar helpers, OpenXR vector/quaternion math, the solver's arrays.
 //! * [`filter`]: velocity-adaptive One-Euro hand pose filter and the two-hand "focus" rotation filter.
+//! * [`reacquire`]: a hand that lost tracking glides back to where it is (lifted from its C layout).
 //! * [`recoil`]: the rendered hand's damped recoil spring, frame-rate independent.
 //! * [`fingers`]: finger curl targets from grip, trigger and thumb (and from tracked hands).
 //! * [`swipe`]: the grip-held downward swipe that summons a menu.
@@ -107,6 +108,7 @@ mod ladder_tests;
 pub mod model_ik;
 pub mod pointer;
 pub mod qmath;
+pub mod reacquire;
 pub mod recoil;
 pub mod steer;
 pub mod swipe;

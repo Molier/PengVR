@@ -15,8 +15,11 @@ the right hand.
    are put back. The animation, the game's own aiming and the next frame see nothing of it.
 3. **The gun.** Things in the hand have a matrix of their own. It is moved with the wrist after the title made it, and so
    stays in the grip the title's animation has it in, eased so that its sway does not show. The right hand is turned for the
-   gun's barrel, its first axis, to go along the controller; without a gun the fingers do.
-4. **Two hands** (`two_handed`): with both hands on the gun the left hand is put along the barrel.
+   gun's barrel, its first axis, to go along the controller; without a gun the fingers do. The title places held things up
+   to three times a frame, once after the body's next step and before the next camera; so they go by the body as it is at
+   that moment, as the arms are drawn, and not by the camera's.
+4. **A lost hand** stays where it was for up to a second and glides to where it is when tracking is back.
+5. **Two hands** (`two_handed`): with both hands on the gun the left hand is put along the barrel.
 
 The arms are found by their fingers and lengths, not by numbers of bones, so other clothes and the other player character
 need nothing. The three routines' first bytes are compared before anything is hooked; in another build of the title nothing is.
