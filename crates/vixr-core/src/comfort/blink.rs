@@ -98,6 +98,11 @@ impl Blink {
         self.fade
     }
 
+    /// Meant to be shut now (the fade may still be on its way).
+    pub fn closed(&self) -> bool {
+        self.closed_for.is_some()
+    }
+
     /// The camera's smoothed speed over the ground, m/s.
     pub fn ground_speed(&self) -> f32 {
         self.rates[2]
@@ -250,6 +255,7 @@ mod tests {
         let mut b = settled(&standing());
         let seated = BlinkSample { in_vehicle: true, ..standing() };
         assert_eq!(run(&mut b, seated, 0.3, |_| {}), 1.0);
+        assert!(b.closed());
         run(&mut b, seated, SEAT_HOLD_S - 0.35, |_| {});
         assert_eq!(b.fade(), 1.0);
         run(&mut b, seated, 1.0, |_| {});
