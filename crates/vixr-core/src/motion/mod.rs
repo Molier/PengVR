@@ -139,3 +139,7 @@ pub mod vec64;
 pub mod wheel;
 pub mod wheel_range;
 pub mod xr;
+/// Swimming by the arms.
+pub mod swim;
+/// Healing by hand, from behind the shoulder.
+pub mod heal;

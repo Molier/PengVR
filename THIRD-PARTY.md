@@ -768,3 +768,6 @@ From vivr (GTA6 VR, commit `6abf540`, GPL-3.0-or-later), `vivr/src/body.rs`: `co
 
 From reqlay's fp-drivecam (commit `648513e`, MIT License, Copyright (c) 2026 reqlay), `src/physics.rs`, `src/config.rs`,
 `src/game.rs`: `comfort/vehicle_horizon.rs`.
+
+From cyberpunk-vr-port (commit `f5a2684`, MIT License, Copyright (c) 2026 dariulone): `motion/swim.rs`
+(`rust/crates/cvr-body/src/swim.rs`), `motion/heal.rs` (`rust/crates/cvr-ffi/src/mechanics/vr_healing.rs`).
