@@ -85,10 +85,15 @@ With scripted controllers and head on the real runtime and headset, nobody weari
   leaves the aim alone; turning the hand leaves the picture alone.
 - Three pistol shots at the ground: marks around the dot, their middle about 0.5 degrees from it.
 - By buttons alone: out of the main menu, pause menu, map, wheel with the stick, phone, reload, getting into a car and out.
-- Walking goes where the head looks. Smooth turning. 100 s without a button: the idle camera stayed away.
+- Holster: a tap draws, a hold opens the wheel; the hand moved right picked the slot on the right. Left-handed aiming.
+- Walking goes where the head looks. Smooth turning; steps of 30 degrees, one a push. 100 s without a button: the idle camera stayed away.
+
+Not checked: a person holding real controllers, the grip's angle in the hand (`aim_pitch_deg`), two-handed aiming beyond
+its taking over, driving off (the car tried had no key), the title's crosshair on the line of aim (none was drawn).
 
 ## Known gaps
 
+- After loading, the title shows the player from outside until the first input; the stick turns that camera, not the body.
 - The arms are the title's: they aim with the hand but do not sit where the hand is, and an unaimed gun is held as the
   title holds it. A shot starts at the title's muzzle.
 - What the title picks to interact with (a car door, a person) goes by its look, so by the hand, not by the head.
