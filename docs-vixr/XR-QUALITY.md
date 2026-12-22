@@ -290,5 +290,10 @@ pictures, error in hidden pixels (mean over both eyes and the last four frames):
 **Cost** on an RTX 4070 SUPER, 3036x3036 an eye: `mirror` 1.90 ms against 1.89. With a step of 42 mm the two eyes take
 3.1 and 1.4 ms together, against 3.8. Not timed on the card of the test machine.
 
+**Not taken: AMDNR's Native Frame Warp** (0.3.5.8.32, GPL-3.0), which keeps a cube of the world from frame to frame. Its cache in place of our
+plate, same warp and scenes, error in hidden pixels: strafe 32.2 (as the smear; `remember` 6.0), turn 4.8 (5.3), still 36.3 (36.3), a door post
+at 1 m 27.7 (11.8), still with a 42 mm step 5.3 (3.5). It looks up a hidden direction in the same direction of the last cube first and gives up
+when that is empty, which behind an arm that moves with the camera it always is; and only things nearer than 0.75 m stay out of it.
+
 **A defect found on the way:** in the flat modes (`eye2`, `sbs`, `wiggle` without `openxr`) no hole was filled or marked since the
 faster warp: a group of unknown reach counted as even. Fixed. The headset path was not affected.
