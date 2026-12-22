@@ -253,7 +253,7 @@ fn extra_stock_blocks(backed: usize, cap: usize, available: usize, ledger: bool)
 /// The pool maker: a thread of ours that, while the title loads, makes and shows whole the blocks
 /// the first stops will commit to (CPU blocks from the bottom of the window, GPU blocks from the
 /// top), then keeps the stock of ready pools topped up, so that no pool is made on a title thread.
-/// One block per hold of the owner's lock, never the title's.
+/// One block per hold of the owner's lock, never the title's, and its pool made outside the hold.
 fn start_pool_maker() {
     let spawned = std::thread::Builder::new()
         .name("pengvin-pager-pools".into())
@@ -285,6 +285,11 @@ fn start_pool_maker() {
                             stopped[i] = true;
                             break;
                         }
+                        // Made before the hold: with the driver's allocation inside it, this loop
+                        // took the lock again before a waiting title thread woke, and the loader
+                        // got no chunk until the whole growth was done (9.8 s with RAM scarce,
+                        // which ran into the title's 30 s hang watchdog).
+                        super::backing::ready_block();
                         let mut owner = super::held::hold(Holder::Grow, &runtime.owner);
                         let Some(owner) = owner.as_mut() else { break };
                         if owner.pager.host_mut().pregrow(kind) {

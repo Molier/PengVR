@@ -126,14 +126,30 @@ impl StockPlan {
         let target = self.refill_target(have);
         for (slot, len, extra) in [(0, PAGE, 0), (1, GRAIN, extra_blocks)] {
             for _ in have[slot]..target[slot] + extra {
-                let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
+                if !stock_one(slot, len) {
                     break;
-                };
-                STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].push(id);
+                }
                 made += 1;
             }
         }
         made
+    }
+}
+
+/// Makes one pool of `len` bytes into the stock; false when the driver gives none.
+fn stock_one(slot: usize, len: usize) -> bool {
+    let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
+        return false;
+    };
+    STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].push(id);
+    true
+}
+
+/// Puts a block's pool in the stock if it has none, for the next [`ProviderBacking::pregrow`] to
+/// take. Called with no lock held: the driver's allocation is the slow part of growing a block.
+pub(super) fn ready_block() {
+    if stock_levels()[1] == 0 {
+        stock_one(1, GRAIN);
     }
 }
 
