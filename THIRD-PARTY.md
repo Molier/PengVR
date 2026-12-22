@@ -693,7 +693,8 @@ Nothing is copied; methods and facts are from:
   `crates/larp-gpu/src/vr/mod.rs` and `crates/larp-hle/src/mouselook.rs`: the title's look led by the hand
   while the picture stays with the head, and walking relative to the head.
 - jokinclown1's `vrprobe.c`: keeping the hand's share of the title's turn out of the picture's heading, and holding
-  the body's heading apart from the look (`crates/vixr-core/src/motion/steer.rs`). Method only.
+  the body's heading apart from the look (`crates/vixr-core/src/motion/steer.rs`); and that the same lever aims from a
+  vehicle. Method only.
 - bvrmods' larp-vr (GPL-3.0), `crates/larp-gpu/src/vr/pad.rs`: the Steam Frame controllers' interaction profile, how
   its extension is asked for, and the layout as a gamepad (`crates/pengvin-xr/src/input.rs`,
   `crates/vixr-core/src/interact/vr_pad.rs`).

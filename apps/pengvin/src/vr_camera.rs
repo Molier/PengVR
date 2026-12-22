@@ -61,11 +61,10 @@ fn player(at: usize) -> Option<[f32; 2]> {
     Some([0, 4].map(|i| f32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]])))
 }
 
-/// The heading (degrees, left positive) the player's body faces, in a car the car's. For the log: aiming from a vehicle
-/// will need it.
-fn body_deg() -> Option<f32> {
+/// The heading (radians, left positive) the player's body faces, in a car the car's: aiming from one needs it.
+fn faces() -> Option<f32> {
     let [x, y] = player(FACES_AT)?;
-    (x.hypot(y) > 0.1).then(|| (-x).atan2(y).to_degrees())
+    (x.hypot(y) > 0.1).then(|| (-x).atan2(y))
 }
 
 /// The fields of a camera frame the headset changes.
@@ -113,7 +112,7 @@ fn head_on(s: &pengvin_loader::settings::Settings) -> bool {
 /// `frame` seen from the recentred `head`, whose place is the title's metres, and the body it is on when the title's
 /// look is led by us; `None` when its rows are no camera.
 fn turned(frame: &Frame, keep: Base, head: &head::Pose) -> Option<(Frame, Option<Basis>)> {
-    let body = vixr_play::body(frame.rows[1]).map(camera::level);
+    let body = vixr_play::body(frame.rows[1], faces()).map(camera::level);
     let base = match body {
         // The title's look is led by a hand or the head: the picture is drawn from the body's heading.
         Some(body) => body,
@@ -200,6 +199,7 @@ fn apply(frame: &mut Frame) {
         cut(&title);
         if let Some((seen, body)) = turned(frame, keep, &seen) {
             *frame = seen;
+            let body = body.filter(|_| !vixr_play::in_vehicle());
             if body.is_some() && s.vr_play.kneel
                 && let Some([z, _]) = player(BODY_Z_AT)
             {
@@ -236,7 +236,7 @@ fn apply(frame: &mut Frame) {
         camera_pitch_deg = wide.map_or(0.0, |wide| wide.pitch_deg),
         held_up_down = ?held, head_yaw = yaw, head_pitch = pitch, head_roll = roll,
         head_at = ?at.map(|at| at.position), title_forward = ?title.rows[1], forward = ?frame.rows[1],
-        near = frame.near, body_deg = ?body_deg(), in_vehicle = vixr_play::in_vehicle(), "vr.camera: per second");
+        near = frame.near, body_deg = ?faces().map(f32::to_degrees), in_vehicle = vixr_play::in_vehicle(), "vr.camera: per second");
 }
 
 type Propagate = unsafe extern "win64" fn(*mut u8, usize, usize, usize) -> u64;

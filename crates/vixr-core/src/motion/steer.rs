@@ -91,6 +91,11 @@ impl Steer {
         Self { base: None, lead: None, asked: [0.0; 2], ease: [0.0; 2] }
     }
 
+    /// Takes over a look `have` with the body facing `base`, whatever the title looked at.
+    pub fn facing(base: f32, have: [f32; 2]) -> Self {
+        Self { base: Some(base), asked: [wrap(have[0] - base), have[1]], ..Self::new() }
+    }
+
     /// The body's heading, while steering.
     pub fn base(&self) -> Option<f32> {
         self.base
@@ -124,6 +129,47 @@ impl Steer {
         }
         self.asked = [wrap(look[0] + self.ease[0]), (look[1] + self.ease[1]).clamp(-PITCH_MAX, PITCH_MAX)];
         Some([wrap(base + self.asked[0] - have[0]), self.asked[1] - have[1]])
+    }
+}
+
+/// The title's look from a vehicle's seat. There it counts from the vehicle, not from north: seen in runs, where it stayed at
+/// 0 while a car turned and its camera with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ride {
+    /// The vehicle's heading.
+    faces: f32,
+    /// What the title's camera has besides the look and the heading: the slope, the seat's own tilt.
+    trim: [f32; 2],
+    seen: Option<f32>,
+    fits: Option<f32>,
+}
+
+/// A camera within this of the look belongs to it; and how long one without keeps the lead.
+const RIDE_NEAR: f32 = 0.5;
+const RIDE_GAP_S: f32 = 0.3;
+
+impl Ride {
+    /// A frame of the title at `now`: its `camera` in the world, its `look`, and the way the body in the seat faces.
+    pub fn camera(&mut self, camera: [f32; 2], look: [f32; 2], faces: f32, now: f32) {
+        let dt = self.seen.replace(now).map_or(0.0, |at| (now - at).clamp(0.0, 0.1));
+        self.faces = faces;
+        let off = [wrap(camera[0] - look[0] - faces), camera[1] - look[1]];
+        if !off.iter().all(|a| a.abs() < RIDE_NEAR) {
+            return;
+        }
+        let part = if self.fits.is_none() { 1.0 } else { 1.0 - (-dt / 0.3).exp() };
+        self.trim = std::array::from_fn(|i| self.trim[i] + (off[i] - self.trim[i]) * part);
+        self.fits = Some(now);
+    }
+
+    /// The vehicle's heading while its camera is the look's.
+    pub fn faces(&self, now: f32) -> Option<f32> {
+        self.fits.filter(|at| now - at < RIDE_GAP_S).map(|_| self.faces)
+    }
+
+    /// The title's look whose camera points at `want`, which counts from the vehicle's heading.
+    pub fn look(&self, want: [f32; 2]) -> [f32; 2] {
+        [wrap(want[0] - self.trim[0]), want[1] - self.trim[1]]
     }
 }
 
@@ -264,6 +310,35 @@ mod tests {
         let both = |at| hand_look(&Ray { support: Some(at), ..ray }, [0.0; 3], 12.0, 0.0).unwrap().1;
         assert_eq!(both([0.2, -0.28, -0.75]), Lead::BothHands);
         assert_eq!(both([-0.3, -0.5, 0.1]), Lead::Hand);
+    }
+
+    #[test]
+    fn from_a_car_the_camera_meets_the_hand_while_the_car_turns() {
+        // The title: the camera is the car's heading and slope with the look on top.
+        let (slope, mut car, mut now) = (-0.07, 0.6f32, 0.0);
+        let mut have = [-0.38f32, 0.0];
+        let mut ride = Ride::default();
+        assert_eq!(ride.faces(0.0), None);
+        ride.camera([wrap(car + have[0]), have[1] + slope], have, car, now);
+        assert_eq!(ride.faces(now), Some(car));
+        let mut steer = Steer::facing(0.0, have);
+        let hand = [0.5, 0.1];
+        for _ in 0..180 {
+            now += 1.0 / 60.0;
+            car = wrap(car + 0.03);
+            let turn = steer.step(have, ride.look(hand), Lead::Hand, 0.0, 1.0 / 60.0).unwrap();
+            have = [wrap(have[0] + turn[0]), have[1] + turn[1]];
+            ride.camera([wrap(car + have[0]), have[1] + slope], have, car, now);
+        }
+        assert_eq!(steer.base(), Some(0.0));
+        assert!(near(wrap(car + have[0]), wrap(car + 0.5)) && near(have[1] + slope, 0.1), "{have:?}");
+        // On foot the look counts from north: that is not a car's.
+        let mut foot = Ride::default();
+        foot.camera([1.7, 0.0], [1.7, 0.0], 1.6, 0.0);
+        assert_eq!(foot.faces(0.0), None);
+        // Another camera for longer than a moment gives the look back.
+        ride.camera([wrap(car + 3.0), 0.0], have, car, now + 0.2);
+        assert!(ride.faces(now + 0.2).is_some() && ride.faces(now + 0.4).is_none());
     }
 
     #[test]

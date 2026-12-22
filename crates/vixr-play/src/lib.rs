@@ -36,7 +36,7 @@ use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_
 use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
 use vixr_core::motion::holster::{BodyFrame, DEFAULT_ZONES, Event, Holsters};
 use vixr_core::motion::wheel::{WheelPoint, WheelSteering, wheel_gamepad_axis};
-use vixr_core::motion::steer::{self, Flick, Lead, Ray, Steer, wrap};
+use vixr_core::motion::steer::{self, Flick, Lead, Ray, Ride, Steer, wrap};
 use vixr_core::stereo::orient::qrot;
 
 /// The controllers among the host's pads.
@@ -64,6 +64,8 @@ const NUDGE_S: f32 = 0.1;
 #[derive(Default)]
 struct State {
     steer: Steer,
+    /// In a vehicle's seat: how its look counts.
+    ride: Option<Ride>,
     /// The stick's turn not yet given to the title, radians, left positive.
     turn: f32,
     /// The title's look as led last (yaw, pitch), and when.
@@ -194,7 +196,15 @@ fn sides(play: &VrPlay) -> (usize, usize) {
 fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
     let play = asked()?;
     let first_person = first_person::shown() == Some(true);
-    let free = first_person && !turn::in_vehicle();
+    let seated = turn::in_vehicle();
+    let ridden = state(|s| {
+        if s.ride.is_some() != seated {
+            s.ride = seated.then(Ride::default);
+            s.steer.stop();
+        }
+        s.ride.filter(|ride| play.vehicle_aim && ride.faces(clock()).is_some())
+    });
+    let free = first_person && (!seated || ridden.is_some());
     let sample = free.then(|| head::sample(true)).flatten();
     let hands = if sample.is_some() && play.aim == Aim::Hand { input::hands() } else { [None; 2] };
     let armed = !turn::unarmed();
@@ -229,12 +239,15 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
             head_p: head.position,
             hand_p: hands[gun].map(|hand| hand.grip.position),
         });
-        let ready = if play.trigger_ready && s.feels {
+        let ready = if seated {
+            // The trigger is the car's; a hand on the wheel does not aim.
+            armed && !s.pad.wheel_held
+        } else if play.trigger_ready && s.feels {
             s.ready.is_some_and(|at| at.elapsed() < READY)
         } else {
             armed
         };
-        let aims = ready || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
+        let aims = ready || !seated && s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD);
         let by_hand = hands[gun].filter(|_| aims).and_then(|hand| {
             let support = hands[other].filter(|_| play.two_handed && s.grips[other]);
             let ray = Ray {
@@ -245,7 +258,15 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
             steer::hand_look(&ray, s.eye, AIM_DIST_M, play.aim_pitch_deg.to_radians())
         });
         s.stats.hand = by_hand.map(|(look, _)| look);
-        let (look, by) = by_hand.unwrap_or((seen, Lead::Head));
+        let (mut look, by) = by_hand.unwrap_or((seen, Lead::Head));
+        let mut turn = turn;
+        if let Some(ride) = ridden {
+            // From the vehicle: ahead is its front, and only the head looks around.
+            (look, turn) = (ride.look(look), 0.0);
+            if s.steer.base().is_none() {
+                s.steer = Steer::facing(0.0, have);
+            }
+        }
         let was = s.steer.lead();
         let turn = s.steer.step(have, look, by, turn, dt)?;
         if was != Some(by) {
@@ -295,14 +316,19 @@ pub fn both_hands() -> bool {
 }
 
 /// The heading to draw a camera of the title from, when it is the one the look leads: `forward` is the way it looks,
-/// in the title's world. `None`: draw from the camera itself.
-pub fn body(forward: [f32; 3]) -> Option<f32> {
+/// in the title's world, and `faces` the heading of the player's body there. `None`: draw from the camera itself.
+pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
     let play = asked()?;
     state(|s| {
-        let body = s.steer.base()?;
         let level = forward[0].hypot(forward[1]);
         let camera = [(-forward[0]).atan2(forward[1]), forward[2].atan2(level)];
-        let off = [wrap(camera[0] - s.look[0]), camera[1] - s.look[1]];
+        let mut from = 0.0;
+        if let (Some(ride), Some(faces)) = (&mut s.ride, faces) {
+            ride.camera(camera, s.look, faces, clock());
+            from = faces;
+        }
+        let body = wrap(s.steer.base()? + from);
+        let off = [wrap(camera[0] - s.look[0] - from), camera[1] - s.look[1]];
         s.ours = off.iter().all(|a| a.abs() < SAME_CAMERA);
         s.stats.camera = camera;
         if !s.ours {
@@ -379,6 +405,7 @@ pub fn pad() -> Option<ControllerState> {
             .steer
             .base()
             .filter(|_| live && s.ours && !menu)
+            .map(|base| (base, mode))
             // A minigame's right stick is its own.
             .filter(|_| !keyboard_events::IN_MINIGAME.load(Relaxed));
         let hand = hands[gun]
@@ -388,7 +415,7 @@ pub fn pad() -> Option<ControllerState> {
             steering: steering.is_some(),
             wheel,
             left_handed: play.left_handed,
-            walk: steering.filter(|_| play.walk_by_head).map(|body| wrap(body + s.head_yaw - s.look[0])),
+            walk: steering.filter(|&(_, mode)| play.walk_by_head && mode != Mode::Vehicle).map(|(body, _)| wrap(body + s.head_yaw - s.look[0])),
             hand,
         };
         let controls = Controls {
@@ -717,7 +744,7 @@ mod tests {
     #[test]
     fn without_controllers_nothing_changes() {
         assert_eq!(pad(), None);
-        assert_eq!(body([0.0, 1.0, 0.0]), None);
+        assert_eq!(body([0.0, 1.0, 0.0], None), None);
         assert_eq!(lead([0.0; 2], false), None);
     }
 

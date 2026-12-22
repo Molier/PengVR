@@ -79,6 +79,8 @@ pub struct VrPlay {
     pub trigger_ready: bool,
     /// The player's own arms are drawn at the controllers, in first person on foot.
     pub arms: bool,
+    /// The look is led in a vehicle's seat too.
+    pub vehicle_aim: bool,
     /// How far the hands turn a car's wheel for full lock, degrees; 0 leaves steering to the stick.
     pub steer_deg: f32,
     /// Kneeling presses the title's crouch.
