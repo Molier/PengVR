@@ -1047,6 +1047,14 @@ pub struct AudioSink {
 const INITIAL_REOPEN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_REOPEN_BACKOFF: Duration = Duration::from_secs(5);
 
+/// A stream stopped for this long gives its output back.
+const PARK_AFTER: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
+
+/// Only with the headset: a flat run keeps its outputs as before.
+fn parks_stopped() -> bool {
+    cfg!(test) || pengvin_loader::settings::settings().openxr
+}
+
 type BackendFactory = Box<dyn FnMut() -> Option<Box<dyn AudioBackend>> + Send>;
 
 impl pengvin_loader::mods::audio::Clip for AudioSink {
@@ -1390,6 +1398,7 @@ impl AudioSink {
             0,
             move || {
                 pengvin_linux::thread::prefer_latency();
+                let park_after = parks_stopped().then_some(PARK_AFTER);
                 let mut backoff = initial_backoff;
                 let mut next_reopen: Option<Instant> = None;
                 let mut backend = match backend {
@@ -1434,10 +1443,26 @@ impl AudioSink {
                                 backend.flush();
                                 was_running = false;
                             }
-                            ctrl = thread_shared
+                            let parks = park_after.filter(|_| reopen.is_some() && backend.kind() != SinkBackend::Null);
+                            let Some(after) = parks else {
+                                ctrl = thread_shared
+                                    .ctrl_cv
+                                    .wait(ctrl)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            };
+                            let (held, waited) = thread_shared
                                 .ctrl_cv
-                                .wait(ctrl)
+                                .wait_timeout_while(ctrl, after, |ctrl| !ctrl.running && !ctrl.shutdown)
                                 .unwrap_or_else(|e| e.into_inner());
+                            ctrl = held;
+                            if waited.timed_out() {
+                                // The title stops a stream it has done with and keeps it: each save load would leave
+                                // one more silent stream on the output.
+                                tracing::info!(id = thread_shared.id, "audio sink: stopped, its output is closed until it starts again");
+                                backend = Box::new(NullBackend::new(spec));
+                                next_reopen = Some(Instant::now());
+                            }
                         }
                         if ctrl.shutdown {
                             backend.flush();
@@ -1452,7 +1477,7 @@ impl AudioSink {
                         if let Some(factory) = reopen.as_mut() {
                             if let Some(recovered) = factory() {
                                 let kind = recovered.kind();
-                                tracing::info!(?kind, "audio sink: recovered backend after error");
+                                tracing::info!(?kind, "audio sink: opened again");
                                 backend = recovered;
                                 *thread_shared
                                     .backend_kind
@@ -2021,5 +2046,55 @@ mod tests {
         assert_eq!(flushed_period, vec![0.0; 4]);
         sink.stop();
         drop(gate_tx);
+    }
+
+    /// The title stops a stream at a save load, keeps it and opens another: the old one must not stay on the output.
+    #[test]
+    fn a_stopped_stream_gives_its_output_back_and_gets_it_again() {
+        use std::sync::atomic::AtomicI32;
+        static OPEN: AtomicI32 = AtomicI32::new(0);
+        struct Counted;
+        impl Counted {
+            fn new() -> Box<dyn AudioBackend> {
+                OPEN.fetch_add(1, Ordering::SeqCst);
+                Box::new(Self)
+            }
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                OPEN.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl AudioBackend for Counted {
+            fn kind(&self) -> SinkBackend {
+                SinkBackend::PipeWirePulse
+            }
+            fn write_period(&mut self, _: &[f32], _: usize) -> Result<(), String> {
+                thread::sleep(Duration::from_millis(1));
+                Ok(())
+            }
+            fn flush(&mut self) {}
+        }
+        let becomes = |open: i32| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while OPEN.load(Ordering::SeqCst) != open {
+                assert!(Instant::now() < end, "never {open} outputs");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let spec = AudioSpec::default();
+        let again: BackendFactory = Box::new(|| Some(Counted::new()));
+        let sink = AudioSink::from_backend(spec, || Ok(Counted::new()), Some(again), INITIAL_REOPEN_BACKOFF, false, "test").unwrap();
+        sink.start();
+        thread::sleep(PARK_AFTER * 3);
+        assert_eq!(OPEN.load(Ordering::SeqCst), 1);
+        for _ in 0..2 {
+            sink.stop();
+            becomes(0);
+            sink.start();
+            becomes(1);
+        }
+        drop(sink);
+        assert_eq!(OPEN.load(Ordering::SeqCst), 0);
     }
 }
