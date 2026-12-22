@@ -723,7 +723,10 @@ kestrel-next (`021b70bb`, GPL-3.0-or-later): the title's two palette routines an
 from the bones, the change to them, and how a held thing is told and bound. The gun as the title's animation holds it, with
 the hand turned for its barrel to go along the controller, is the rule of bvrmods/larp-vr
 (<https://github.com/BVRMods/larp-vr>, commit `69cf12bb`, GPL-3.0), `crates/larp-hle/src/arms.rs` and `aimtarget.rs`,
-written anew.
+written anew; so is that a held thing goes by the player's body at the moment it is placed.
+
+A hand that loses tracking and finds it again (`crates/vixr-core/src/motion/reacquire.rs`) is adapted from
+cyberpunk-vr-port at `f5a2684` (MIT), `rust/crates/cvr-body/src/reacquire.rs`.
 
 ## VI-XR gameplay ports (`docs-vixr/XR-PORTS.md`)
 
