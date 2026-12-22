@@ -45,6 +45,7 @@
 # two_pass_clock = "adaptive"    # with "freeze": "off" logs the title clock's ratio to wall time, "adaptive" steers it to 1; default: "off"
 # late_split = "sbs"             # VI-XR E1, flat: after the upscaler show "eye2" (right eye), "sbs" (both eyes) or "wiggle" (alternating), made by a depth warp of the centre view; default: "off"
 # late_split_holes = "remember"  # "fill" (background beside a hole), "remember" (what earlier frames showed there; with openxr and head_pose), "mark" (magenta, for counting holes) or "mark_unknown"; default: "fill"
+# late_split_fill = "mirror"     # what is made up where nothing is known: "smear" (the background beside it drawn out along the rows) or "mirror" (continued with its own detail); default: "smear"
 # late_split_ipd_mm = 63         # eye distance in millimetres, 0 for the headset's own with openxr; default: 63
 # late_split_max_px = 96         # largest per-eye shift searched, output pixels (max 256); default: 96
 # camera_fov = "eyes"            # with openxr: "title" (its own), "eyes" (as wide as both eyes see), "whole" (all both eyes see; use a 3:2 output and head_pose) or "lens" (all the lenses show; an output like 3072x2560 and head_pose); default: "title"

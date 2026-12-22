@@ -29,6 +29,14 @@ pub const SLIVER: i32 = 3;
 /// Rows a hole's colour is spread over, each way, for each texel of depth into the hole; and at most.
 pub const SPREAD: f32 = 0.75;
 pub const SPREAD_MOST: f32 = 10.0;
+/// A hole filled with its background mirrored ([`Shifts::mirror`]): the mirror stands so many texels past the near
+/// surface's edge, because up to there the picture's colour is mixed with the near one's (an upscaler's edge, a moving
+/// hand's blur). Seen background nearer to the edge is taken from beyond the mirror too ([`Shifts::rim`]).
+pub const RIM: f32 = 4.0;
+/// Only an edge that opens a hole wider than this many texels has a rim taken away.
+pub const RIM_STEP: f32 = 4.0;
+/// Places looked at between the mirror and what it shows.
+pub const LOOKS: i32 = 8;
 
 /// The shift of every depth texel, at least 0; asked inside the picture only.
 pub struct Shifts<'a> {
@@ -116,6 +124,44 @@ impl Shifts<'_> {
         let taps: Vec<_> = taps.collect();
         let sum: f32 = taps.iter().map(|t| t[2]).sum();
         taps.iter().map(|&[x, y, w]| [x, y, w / sum]).collect()
+    }
+
+    /// Whether all of a place is a surface of this shift, a sloping one too, inside the picture.
+    fn lies(&self, x: f32, y: f32, shift: f32) -> bool {
+        let apart = (0.25 * shift).max(STEP);
+        (0.5..=self.size[0] as f32 - 0.5).contains(&x) && self.four(x, y).0.iter().all(|s| (s - shift).abs() <= apart)
+    }
+
+    /// The column a spread part takes its colour from when holes show the background beside them mirrored: as far from
+    /// the edge as the pixel is into the hole, back and forth over what there is of that background. And how far to
+    /// trust it: 0 where there is too little, which [`Shifts::taps`] fills.
+    ///
+    /// The background's own detail in the hole is wrong in its place and right in its kind. A smear is nearer to the
+    /// truth on average, but it is seen: nothing else in the picture is drawn along the rows.
+    pub fn mirror(&self, part: &Part, y: f32) -> (f32, f32) {
+        let from = part.place + part.away * (2.0 * RIM - 4.0);
+        // The background's own: further out may be another near thing.
+        let shift = self.own(part.place.floor() as i32, y.floor() as i32);
+        let looks = (0..=LOOKS).map(|n| part.spread * n as f32 / LOOKS as f32);
+        let clear = looks.take_while(|d| self.lies(from + part.away * d, y, shift)).last();
+        let clear = clear.unwrap_or(0.0);
+        if clear >= part.spread && self.lies(from, y, shift) {
+            return (from + part.away * part.spread, 1.0);
+        }
+        let t = if clear > 0.0 { part.spread % (2.0 * clear) } else { 0.0 };
+        let place = from + part.away * t.min(2.0 * clear - t).max(0.0);
+        let trust = ((clear - 1.0) / 3.0).clamp(0.0, 1.0);
+        (place, if self.lies(place, y, shift) { trust } else { 0.0 })
+    }
+
+    /// Where a seen place just past a near surface's edge takes its colour from, when holes are mirrored.
+    pub fn rim(&self, x: f32, y: f32, dir: i32) -> f32 {
+        let (i, r, ahead) = (x.floor() as i32, y.floor() as i32, dir as f32);
+        let own = self.own(i, r);
+        let Some(n) = (1..=4).find(|n| self.own(i - dir * n, r) - own > RIM_STEP) else { return x };
+        let past = ahead * (x - centre(i)) + n as f32 - 0.5;
+        let to = x + ahead * 2.0 * (RIM - past).max(0.0);
+        if self.lies(to, y, own) { to } else { x }
     }
 
     /// Where the eye pixel at (`x`, `y`) looks when all the shifts it can reach differ by no more than [`STEP`]: there
@@ -393,6 +439,72 @@ mod tests {
             assert!(seen.hole && seen.parts[0].weight == 1.0, "{seen:?}");
             assert_eq!(seen.parts[0].place, want);
         }
+    }
+
+    /// Eye pixels of a row at `y` = 4.3 over a near thing and the hole beside it, with what they show when mirrored.
+    fn mirrored(row: &dyn Fn(i32) -> f32, x: f32, dir: i32) -> Vec<(bool, f32, f32)> {
+        let at = |i, _| row(i);
+        let shifts = Shifts { at: &at, size: [WIDTH, 9] };
+        let seen = shifts.gather(x, 4.3, dir, REACH);
+        if !seen.hole {
+            return vec![(false, shifts.rim(seen.parts[0].place, 4.3, dir), 1.0)];
+        }
+        let spread = seen.parts.iter().filter(|p| p.weight > 0.0 && p.spread > 0.0);
+        spread.map(|p| shifts.mirror(p, 4.3)).map(|(place, trust)| (true, place, trust)).collect()
+    }
+
+    #[test]
+    fn a_mirrored_hole_runs_on_from_the_background_and_never_shows_the_near_thing_or_its_rim() {
+        let row = over(31.3, 1.2, 150, 210);
+        for dir in [1, -1] {
+            let ahead = dir as f32;
+            let edge = if dir > 0 { 210.0 } else { 150.0 };
+            // From well past the edge back over it and through the hole.
+            let mut last: Option<f32> = None;
+            let mut holes = 0;
+            for n in 0..140 {
+                let x = edge + ahead * (8.0 - 0.25 * n as f32);
+                let seen = mirrored(&row, x, dir);
+                let &[(hole, place, trust)] = &seen[..] else { continue };
+                if (place - edge) * ahead < 0.0 {
+                    break; // the near thing itself
+                }
+                assert!((place - edge) * ahead >= RIM - 0.01, "{x}: {place} is the rim's");
+                assert_eq!(trust, 1.0);
+                holes += i32::from(hole);
+                if let Some(last) = last {
+                    assert!((place - last).abs() < 0.3, "{x}: from {last} to {place}");
+                }
+                last = Some(place);
+            }
+            assert!(holes > 100, "{holes}");
+        }
+    }
+
+    #[test]
+    fn a_mirror_goes_back_and_forth_over_a_narrow_background_and_leaves_a_sliver_to_the_smear() {
+        // Another near thing twelve texels on, then four.
+        for (gap, least) in [(16, 0.5), (6, 0.0)] {
+            let row = |i: i32| if (150..210).contains(&i) || i >= 210 + gap { 31.3 } else { 1.2 };
+            let mut trusted = 0;
+            for n in 0..100 {
+                for (hole, place, trust) in mirrored(&row, 181.0 + 0.25 * n as f32, 1) {
+                    if hole && trust > 0.0 {
+                        assert!(place > 210.0 && place < (210 + gap) as f32, "{gap}: {place}");
+                        trusted += 1;
+                    }
+                }
+            }
+            assert!(if least > 0.0 { trusted > 40 } else { trusted == 0 }, "{gap}: {trusted}");
+        }
+    }
+
+    #[test]
+    fn small_steps_keep_their_rim() {
+        let row = over(4.0, 1.0, 150, 210);
+        let at = |i, _| row(i);
+        let shifts = Shifts { at: &at, size: [WIDTH, 9] };
+        assert_eq!((shifts.rim(211.0, 4.3, 1), shifts.rim(148.0, 4.3, -1)), (211.0, 148.0));
     }
 
     /// What was merged before (`1537b5e`) dropped any match with the shift found at the pixel itself. Beside its edge

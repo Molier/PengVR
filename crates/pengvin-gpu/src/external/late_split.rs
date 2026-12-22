@@ -8,13 +8,13 @@
 //! Maths in `vixr_core::stereo::late_split`. Ours.
 //!
 //! With `late_split_holes = "remember"` a pass before the eyes keeps what is known of the background behind near things
-//! (`plate.comp`), and the eyes fill their holes from it.
+//! (`plate.comp`), and the eyes fill their holes from it. `late_split_fill` is for what it does not know.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use pengvin_loader::stereo::{LateSplit, LateSplitHoles};
+use pengvin_loader::stereo::{LateSplit, LateSplitFill, LateSplitHoles};
 use vixr_core::fovea::hidden::{Fov, shown_bands};
 use vixr_core::stereo::late_split::{self as maths, Projection};
 use vixr_core::stereo::plate::{View, step};
@@ -31,6 +31,7 @@ const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/late_split.raw.spv"
 const PLATE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/plate.raw.spv"));
 const MARK: u32 = 1;
 const KNOWN: u32 = 2;
+const MIRROR: u32 = 4;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -117,6 +118,7 @@ fn projection_from(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) -> 
 fn plan(
     mode: LateSplit,
     holes: LateSplitHoles,
+    fill: LateSplitFill,
     ipd_mm: f32,
     max_px: u32,
     p: &Projection,
@@ -143,7 +145,8 @@ fn plan(
         max_px: w.max_px,
         sigma,
         sbs: u32::from(mode == LateSplit::Sbs),
-        mark: if matches!(holes, LateSplitHoles::Mark | LateSplitHoles::MarkUnknown) { MARK } else { 0 },
+        mark: if matches!(holes, LateSplitHoles::Mark | LateSplitHoles::MarkUnknown) { MARK } else { 0 }
+            | if fill == LateSplitFill::Mirror { MIRROR } else { 0 },
         source_size: out,
         origin: [0; 2],
         transfer: 0,
@@ -283,6 +286,7 @@ fn try_record(
     let (push, w) = plan(
         cfg.late_split,
         cfg.late_split_holes,
+        cfg.late_split_fill,
         cfg.late_split_ipd_mm,
         cfg.late_split_max_px,
         &p,
@@ -438,10 +442,7 @@ fn eye_push(eye: &xr::Eye, source: [u32; 2], target: &xr::Target) -> Result<Push
     let ipd_mm = if cfg.late_split_ipd_mm > 0.0 { cfg.late_split_ipd_mm } else { target.ipd_mm };
     let ipd_mm = vixr_core::comfort::scale::scale_ipd(ipd_mm, cfg.world_scale);
     let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
-    let (mut push, w) = plan(
-        LateSplit::Eye2, cfg.late_split_holes, ipd_mm,
-        cfg.late_split_max_px, &p, source, v.render, 0,
-    )?;
+    let (mut push, w) = plan(LateSplit::Eye2, cfg.late_split_holes, cfg.late_split_fill, ipd_mm, cfg.late_split_max_px, &p, source, v.render, 0)?;
     push.sigma = eye.sign;
     push.out_size = target.size;
     push.to_source = maths::eye_homography(source, w.focal_px, target.tangents, target.size, target.turn)
@@ -730,16 +731,18 @@ mod tests {
     #[test]
     fn off_plans_nothing() {
         assert_eq!(
-            plan(LateSplit::Off, LateSplitHoles::Fill, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0).map(|_| ()),
+            plan(LateSplit::Off, LateSplitHoles::Fill, LateSplitFill::Smear, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0).map(|_| ()),
             Err("off")
         );
     }
 
     #[test]
     fn modes_choose_eye_and_layout() {
-        let go = |mode, frame| plan(mode, LateSplitHoles::Mark, 63.0, 96, &p(), [3840, 2160], [1920, 1080], frame).unwrap().0;
+        let go = |mode, frame| plan(mode, LateSplitHoles::Mark, LateSplitFill::Smear, 63.0, 96, &p(), [3840, 2160], [1920, 1080], frame).unwrap().0;
         let e = go(LateSplit::Eye2, 0);
         assert_eq!((e.sigma, e.sbs, e.mark), (1.0, 0, 1));
+        let mirrored = plan(LateSplit::Eye2, LateSplitHoles::Fill, LateSplitFill::Mirror, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0);
+        assert_eq!(mirrored.unwrap().0.mark, MIRROR);
         assert_eq!(go(LateSplit::Sbs, 0).sbs, 1);
         assert_eq!(go(LateSplit::Wiggle, 0).sigma, 1.0);
         assert_eq!(go(LateSplit::Wiggle, WIGGLE_PERIOD).sigma, -1.0);
@@ -760,13 +763,13 @@ mod tests {
 
     #[test]
     fn defaults_fill_in_for_zero_settings_and_bad_projection_is_refused() {
-        let (push, _) = plan(LateSplit::Eye2, LateSplitHoles::Fill, 0.0, 0, &p(), [3840, 2160], [1920, 1080], 0).unwrap();
+        let (push, _) = plan(LateSplit::Eye2, LateSplitHoles::Fill, LateSplitFill::Smear, 0.0, 0, &p(), [3840, 2160], [1920, 1080], 0).unwrap();
         assert_eq!(push.max_px, 96);
         let mut bad = p();
         bad.near = 0.0;
-        assert!(plan(LateSplit::Eye2, LateSplitHoles::Fill, 63.0, 96, &bad, [3840, 2160], [1920, 1080], 0).is_err());
+        assert!(plan(LateSplit::Eye2, LateSplitHoles::Fill, LateSplitFill::Smear, 63.0, 96, &bad, [3840, 2160], [1920, 1080], 0).is_err());
         assert_eq!(
-            plan(LateSplit::Eye2, LateSplitHoles::Fill, 63.0, 96, &p(), [3840, 2160], [0, 1080], 0).map(|_| ()),
+            plan(LateSplit::Eye2, LateSplitHoles::Fill, LateSplitFill::Smear, 63.0, 96, &p(), [3840, 2160], [0, 1080], 0).map(|_| ()),
             Err("empty depth")
         );
     }
@@ -809,8 +812,8 @@ mod tests {
     /// box — agreement, once both use `one_px_at`).
     #[test]
     fn scale_is_mode_independent() {
-        let (sbs, wsbs) = plan(LateSplit::Sbs, LateSplitHoles::Fill, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0).unwrap();
-        let (eye2, weye2) = plan(LateSplit::Eye2, LateSplitHoles::Fill, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0).unwrap();
+        let (sbs, wsbs) = plan(LateSplit::Sbs, LateSplitHoles::Fill, LateSplitFill::Smear, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0).unwrap();
+        let (eye2, weye2) = plan(LateSplit::Eye2, LateSplitHoles::Fill, LateSplitFill::Smear, 63.0, 96, &p(), [3840, 2160], [1920, 1080], 0).unwrap();
         assert_eq!(sbs.k, eye2.k);
         assert_eq!(sbs.a, eye2.a);
         assert_eq!(wsbs.depth_for_shift(1.0), weye2.depth_for_shift(1.0));
