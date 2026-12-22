@@ -18,12 +18,16 @@ pub mod idle_keepalive;
 pub mod physical_crouch;
 /// Level recentre (gravity kept, yaw-only) and kept-frame LOCAL-space bookkeeping.
 pub mod recenter;
+/// The body walks after the head in the room.
+pub mod roomscale;
 /// IPD-correct world scale (translation only).
 pub mod scale;
 /// Scene-cut view reset detector with hysteresis.
 pub mod scenecut;
 /// Seated mode origin, calibration-ignore, stick-crouch policy.
 pub mod seated;
+/// The view's place held while the character moves its head.
+pub mod steady_view;
 /// Per-eye supersampling sizing + CAS sharpen reference math.
 pub mod supersample;
 /// Snap/smooth turn speed + comfort vignette parity.
