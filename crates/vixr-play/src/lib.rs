@@ -13,7 +13,6 @@
 //! The title's look is led only in first person on foot. Everywhere else the right stick and the title's own camera
 //! work as with any pad, and the head looks round on top of it.
 
-mod first;
 pub mod calibrate;
 mod feel;
 
@@ -111,7 +110,9 @@ struct Pad {
     weapon_until: f32,
     weapon_held: bool,
     fired: bool,
-    first: first::Keeper,
+    view_steps: u32,
+    view_asked: Option<Instant>,
+    playing_since: Option<Instant>,
     idle: Option<IdleKeepalive>,
     nudge: f32,
     nudge_until: f32,
@@ -476,7 +477,7 @@ pub fn pad() -> Option<ControllerState> {
     for (side, (level, hz)) in motors.into_iter().enumerate() {
         input::vibrate(side, level, hz);
     }
-    keep_first_person(&play, menu, shaped.buttons & button::VIEW != 0, now);
+    start_in_first_person(&play, menu);
     let [[left_x, left_y], [right_x, right_y]] = shaped.sticks;
     Some(ControllerState {
         buttons: shaped.buttons,
@@ -736,16 +737,32 @@ impl State {
     }
 }
 
-/// Steps the title's camera to first person when play begins, and again after a load.
-fn keep_first_person(play: &VrPlay, menu: bool, view: bool, now: f32) {
+/// Presses View's camera step until the title shows first person: once a session, when play has gone on a while.
+fn start_in_first_person(play: &VrPlay, menu: bool) {
+    const STEPS: u32 = 8;
     if !play.first_person_start {
         return;
     }
     state(|s| {
         let live = s.looked.is_some_and(|at| at.elapsed() < LIVE) && !menu && !turn::in_vehicle();
-        if s.pad.first.step(live, first_person::shown(), view, now) {
-            tracing::info!(shown = ?first_person::shown(), "vr.play: a step towards first person");
+        if !live {
+            s.pad.playing_since = None;
+        }
+        if s.pad.view_steps >= STEPS || !live {
+            return;
+        }
+        if first_person::shown() == Some(true) {
+            tracing::info!(steps = s.pad.view_steps, "vr.play: in first person");
+            s.pad.view_steps = STEPS;
+            return;
+        }
+        let now = Instant::now();
+        let playing = now.duration_since(*s.pad.playing_since.get_or_insert(now));
+        let waited = s.pad.view_asked.is_none_or(|at| at.elapsed() >= Duration::from_millis(900));
+        if playing >= Duration::from_secs(2) && waited {
             keyboard_events::ask_view_step();
+            s.pad.view_asked = Some(now);
+            s.pad.view_steps += 1;
         }
     });
 }
