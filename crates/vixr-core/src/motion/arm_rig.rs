@@ -21,9 +21,9 @@ pub type Bone = [f32; 12];
 
 /// From the wrist to the controller's grip point, ahead (`grip_target`).
 const GRIP: f32 = 0.07;
-/// How much of what the animation does to a held thing is taken with each look: its sway is not seen, a gun being drawn
-/// arrives within half a second.
-const EASE: f32 = 0.06;
+/// How much of what the animation does to a held thing is taken with each frame, as bvrmods/larp-vr's `GRIP_EASE`: its
+/// sway is not seen, a gun being drawn arrives within a second or two.
+const EASE: f32 = 0.03;
 
 fn sub(a: V, b: V) -> V {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -509,12 +509,14 @@ impl Binding {
     }
 
     /// Where `held`, as the animation has it, goes: along with the hand, its axes as the hand was turned for.
-    pub fn place(slot: &mut Option<Self>, wrist: &Wrist, held: &Held) -> Option<Held> {
+    /// `learn`: this is the frame's first sample of the grip; the title places a thing several times in one.
+    pub fn place(slot: &mut Option<Self>, wrist: &Wrist, held: &Held, learn: bool) -> Option<Held> {
         let now = Self::seen(wrist, held)?;
         let b = slot.get_or_insert(now);
         let near = if dot4(&b.turn, &now.turn) < 0.0 { now.turn.map(|x| -x) } else { now.turn };
-        b.turn = qnorm(std::array::from_fn(|i| b.turn[i] + (near[i] - b.turn[i]) * EASE));
-        b.at = add(b.at, scale(sub(now.at, b.at), EASE));
+        let ease = if learn { EASE } else { 0.0 };
+        b.turn = qnorm(std::array::from_fn(|i| b.turn[i] + (near[i] - b.turn[i]) * ease));
+        b.at = add(b.at, scale(sub(now.at, b.at), ease));
         b.size = now.size;
         let turn = qmul(wrist.rotation, b.turn);
         // Its own axes: the first, the second to the left of it, the third up.
@@ -655,28 +657,30 @@ mod tests {
         // The animated hand's axes are the model's, so a barrel along +x is along the hand.
         let gun = Held { axes: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], at: [0.30, 0.32, 1.15] };
         let mut slot = None;
-        let first = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &gun).unwrap();
+        let first = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &gun, true).unwrap();
         close(first.axes[0], [0., 1., 0.]);
         // As far from the wrist as the title has it.
         assert!((length(sub(first.at, [0.1, 0.37, 1.25])) - length(sub(gun.at, [0.25, 0.3, 1.15]))).abs() < 1e-3);
         // The clip sways the gun; in the hand hardly any of it is seen, and a lasting move is.
         let swayed = Held { at: [0.31, 0.33, 1.16], ..gun };
-        let mut second = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &swayed).unwrap();
+        let mut second = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &swayed, true).unwrap();
         assert!(length(sub(first.at, second.at)) < 0.0015);
+        let again = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &swayed, false).unwrap();
+        close(again.at, second.at);
         for _ in 0..150 {
-            second = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &swayed).unwrap();
+            second = Binding::place(&mut slot, &posed(ahead([0.1, 0.37, 1.25])), &swayed, true).unwrap();
         }
         close(sub(second.at, first.at), [0.01, 0.01, 0.01]);
-        assert!(Binding::place(&mut None, &posed(ahead([0.1, 0.37, 1.25])), &Held { at: [3., 0., 0.], ..gun }).is_none());
+        assert!(Binding::place(&mut None, &posed(ahead([0.1, 0.37, 1.25])), &Held { at: [3., 0., 0.], ..gun }, true).is_none());
 
         // A gun that lies 40 degrees up in the hand: the hand goes down by it, and the barrel along the controller.
         let (s, c) = 40f32.to_radians().sin_cos();
         let tipped = Held { axes: [[c, 0., s], [0., 2., 0.], [-s, 0., c]], at: gun.at };
         let aim = ahead([0.1, 0.37, 1.25]);
         let mut slot = None;
-        Binding::place(&mut slot, &posed(aim), &tipped).unwrap();
+        Binding::place(&mut slot, &posed(aim), &tipped, true).unwrap();
         let hand = slot.unwrap().gripping(aim);
-        let placed = Binding::place(&mut slot, &posed(hand), &tipped).unwrap();
+        let placed = Binding::place(&mut slot, &posed(hand), &tipped, true).unwrap();
         close(placed.axes[0], qrot(aim.rotation, [1., 0., 0.]));
         close(placed.axes[2], qrot(aim.rotation, [0., 1., 0.]));
         assert!((length(placed.axes[1]) - 2.0).abs() < 1e-3);
