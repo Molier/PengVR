@@ -125,6 +125,13 @@ pub fn after_suspend(callback: fn()) {
     let _ = AFTER_SUSPEND.set(callback);
 }
 
+static AT_END: std::sync::OnceLock<(fn(), fn())> = std::sync::OnceLock::new();
+
+/// `begin` is called when the title is told to end, while it still runs, and `wait` before the process ends.
+pub fn at_end(begin: fn(), wait: fn()) {
+    let _ = AT_END.set((begin, wait));
+}
+
 pub fn end_title(why: &'static str) {
     end_title_then(why, Then::Exit);
 }
@@ -136,6 +143,9 @@ pub fn end_title_then(why: &'static str, then: Then) {
     }
     *THEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(then);
     let exit_by = Instant::now() + EXIT_DEADLINE;
+    if let Some((begin, _)) = AT_END.get() {
+        begin();
+    }
     let constrain = constrained().clone();
     let suspend = routines().clone();
     tracing::info!(
@@ -186,6 +196,9 @@ fn finish(how: &str, done: bool, exit_by: Instant) {
     drop(pending);
     if remaining != 0 {
         tracing::warn!(remaining, "the exit deadline expired with work still pending");
+    }
+    if let Some((_, wait)) = AT_END.get() {
+        wait();
     }
     let mut status = then.status(done && remaining == 0);
     tracing::info!(status, "{how}; ending the title");

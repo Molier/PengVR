@@ -19,7 +19,7 @@ use openxr as xr;
 use crate::head::Pose;
 use crate::interface::{Panel, Place};
 use crate::overlay::{self, Overlay};
-use crate::{G, SessionStateMachine, XrError, frame, head, input, session, swapchain, views};
+use crate::{G, SessionStateMachine, XrError, frame, head, input, leave, session, swapchain, views};
 
 /// Takes the lock of the session's queue; the returned guard holds it.
 pub type QueueLock = Arc<dyn Fn() -> Box<dyn Any> + Send + Sync>;
@@ -182,6 +182,10 @@ pub(crate) struct Ends {
     pub empty: u32,
     pub wait_us: u64,
     pub queue_us: u64,
+    /// Before the queue was taken, see [`Slack`].
+    pub slept_us: u64,
+    /// With the queue held: up to xrBeginFrame's return, and all of it.
+    pub begin_us: u64,
     pub end_us: u64,
     pub end_most_us: u64,
     /// The longest time between two frames' ends.
@@ -348,6 +352,34 @@ impl Drop for Pacer {
     }
 }
 
+/// Some runtimes keep their pace inside xrBeginFrame or xrEndFrame and not in xrWaitFrame. Those calls need the title's
+/// own queue, which would then be ours for most of every refresh. So the thread sleeps through that wait first.
+#[derive(Default)]
+struct Slack {
+    sleep_us: u64,
+    most_us: u64,
+}
+
+impl Slack {
+    /// Left of the runtime's wait, for a card or a thread that is late.
+    const SPARE_US: u64 = 1500;
+    /// By which the sleep may grow again after a missed refresh.
+    const AGAIN_US: u64 = 5;
+
+    /// After a frame that held the queue for `held_us`, `gap_us` after the one before it.
+    fn after(&mut self, held_us: u64, gap_us: u64, period_us: u64) {
+        let limit = period_us.saturating_sub(2 * Self::SPARE_US);
+        if self.sleep_us > 0 && gap_us > period_us + period_us / 2 {
+            self.most_us = self.sleep_us.saturating_sub(Self::SPARE_US);
+        } else {
+            self.most_us = (self.most_us + Self::AGAIN_US).min(limit);
+        }
+        let step = held_us.abs_diff(Self::SPARE_US) / 4;
+        let sleep = if held_us > Self::SPARE_US { self.sleep_us + step } else { self.sleep_us.saturating_sub(step) };
+        self.sleep_us = sleep.min(self.most_us);
+    }
+}
+
 fn run(
     mut frames: Frames,
     session: &xr::Session<G>,
@@ -360,7 +392,12 @@ fn run(
     let mut renewed: Option<Instant> = None;
     let mut refresh_ns = i64::MAX;
     let queue = &host.queue;
+    let mut slack = Slack { most_us: u64::MAX / 2, ..Slack::default() };
     while !shared.stop.load(Ordering::Acquire) {
+        if leave::asked() {
+            leave::run(&mut frames, session, blend, &|| queue());
+            break;
+        }
         if frames.poll(session, &|| queue())? {
             let mut screen = lock(&shared.screen);
             screen.shown = None;
@@ -378,13 +415,19 @@ fn run(
         let waited = Instant::now();
         head::waited(state.predicted_display_time.as_nanos());
         lock(&shared.clock).state = Some(state);
+        if slack.sleep_us > 0 {
+            std::thread::sleep(Duration::from_micros(slack.sleep_us));
+        }
+        let slept = Instant::now();
         let empty;
         let held;
+        let begun;
         let new;
         {
             let _queue = queue();
             held = Instant::now();
             frame::begin(&mut frames.stream)?;
+            begun = Instant::now();
             let mut screen = lock(&shared.screen);
             new = screen.settle((host.reached)())? + shared.new.swap(0, Ordering::Relaxed);
             match screen.shown.as_ref().filter(|_| state.should_render) {
@@ -404,11 +447,14 @@ fn run(
         ends.frames += 1;
         ends.empty += u32::from(empty);
         ends.wait_us += us(start, waited);
-        ends.queue_us += us(waited, held);
+        ends.slept_us += us(waited, slept);
+        ends.queue_us += us(slept, held);
+        ends.begin_us += us(held, begun);
         ends.end_us += us(held, now);
         ends.end_most_us = ends.end_most_us.max(us(held, now));
         if let Some(before) = ended.replace(now) {
             ends.gap_most_us = ends.gap_most_us.max(us(before, now));
+            slack.after(us(held, now), us(before, now), state.predicted_display_period.as_nanos().max(0) as u64 / 1000);
         }
         if new > 0 && !empty {
             ends.pairs += 1;
@@ -422,4 +468,46 @@ fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PERIOD: u64 = 11_111;
+
+    /// Frames of a runtime that returns at the next refresh, but `least` after it was called. The last sleep and time
+    /// with the queue held, and the refreshes missed.
+    fn paced(least: u64, frames: u32) -> (u64, u64, u32) {
+        let mut slack = Slack { most_us: u64::MAX / 2, ..Slack::default() };
+        let (mut held, mut missed) = (0, 0);
+        for _ in 0..frames {
+            let ready = slack.sleep_us + least;
+            let gap = ready.div_ceil(PERIOD) * PERIOD;
+            held = gap - slack.sleep_us;
+            missed += u32::from(gap > PERIOD);
+            slack.after(held, gap, PERIOD);
+        }
+        (slack.sleep_us, held, missed)
+    }
+
+    #[test]
+    fn the_runtimes_wait_is_slept_through_before_the_queue_is_taken() {
+        let (sleep, held, missed) = paced(300, 200);
+        assert_eq!(missed, 0);
+        assert!(sleep <= PERIOD - 3000 && held < 3100, "{sleep} {held}");
+    }
+
+    #[test]
+    fn slow_calls_seldom_cost_a_refresh() {
+        let (sleep, _, missed) = paced(4000, 900);
+        assert!(sleep > 4000 && missed <= 4, "{sleep} {missed}");
+    }
+
+    #[test]
+    fn a_runtime_that_waits_elsewhere_gets_no_sleep() {
+        let mut slack = Slack { most_us: u64::MAX / 2, ..Slack::default() };
+        (0..100).for_each(|_| slack.after(900, PERIOD, PERIOD));
+        assert_eq!(slack.sleep_us, 0);
+    }
 }

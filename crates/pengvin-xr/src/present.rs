@@ -12,7 +12,7 @@ use vixr_core::stereo::orient::{angle_deg, dst_to_src};
 
 use crate::head::{self, Pose, Rendered};
 use crate::pacer::{self, Backdrop, Frames, Host, Pacer, QueueLock, Shown, Spaces};
-use crate::{G, SessionStateMachine, XrError, frame, host::Binding, input, interface, overlay, session, swapchain, views};
+use crate::{G, SessionStateMachine, XrError, frame, host::Binding, input, interface, leave, overlay, session, swapchain, views};
 
 /// The longest side of any image drawn into: the headset's recommended 3036 fits.
 pub const MAX_SIDE: u32 = 3072;
@@ -333,6 +333,7 @@ impl Binding {
         });
         let over = over.and_then(|made| made.inspect_err(|error| tracing::warn!(%error, "vr.overlay: none")).ok());
         tracing::info!(?queue, "vr.openxr: session created on host Vulkan device");
+        leave::opened();
         Ok(Display {
             eyes: Vec::new(),
             set: 0,
@@ -376,6 +377,7 @@ impl Display {
                 pacer.stop();
             }
             self.disabled = true;
+            leave::closed();
         }
     }
 
@@ -494,6 +496,14 @@ impl Display {
         lock: impl Fn() -> L,
     ) -> Result<Option<Pair>, XrError> {
         if self.disabled {
+            return Ok(None);
+        }
+        if leave::asked() {
+            self.disabled = true;
+            // The pacer's thread does it otherwise.
+            if let Some(mut frames) = self.frames.take() {
+                leave::run(&mut frames, &self.session, self.blend, &lock);
+            }
             return Ok(None);
         }
         self.report();
@@ -787,7 +797,7 @@ impl Display {
             let e = pacer.ends();
             let mean = |us: u64| us as f64 / 1e3 / f64::from(e.frames.max(1));
             tracing::info!(frames_per_s = f64::from(e.frames) / seconds, empty = e.empty, wait_ms = mean(e.wait_us),
-                queue_ms = mean(e.queue_us), end_ms = mean(e.end_us), end_most_ms = e.end_most_us as f64 / 1e3,
+                queue_ms = mean(e.queue_us), slept_ms = mean(e.slept_us), begin_ms = mean(e.begin_us), end_ms = mean(e.end_us), end_most_ms = e.end_most_us as f64 / 1e3,
                 gap_most_ms = e.gap_most_us as f64 / 1e3, shown_per_s = f64::from(e.pairs) / seconds, passed = e.passed,
                 shown_gaps = ?e.pair_gaps, shown_gap_most_ms = e.pair_gap_most_us as f64 / 1e3, "vr.pacer: per second");
         }

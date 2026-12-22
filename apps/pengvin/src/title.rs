@@ -334,6 +334,7 @@ pub fn run(exe: &Path, mode: Mode) -> Result<()> {
         pengvin_win32::psm::hold_instance(&temp.with_file_name("instance.lock"))
             .map_err(anyhow::Error::msg)?;
         pengvin_win32::psm::after_suspend(finish_play);
+        pengvin_win32::psm::at_end(pengvin_xr::leave::ask, pengvin_xr::leave::wait);
         pengvin_win32::psm::end_on_signals().map_err(anyhow::Error::msg)?;
         let run = &crate::settings::get().run;
         let smart = run.precompile == crate::settings::Precompile::Smart && !route_run();
