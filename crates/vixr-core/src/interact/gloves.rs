@@ -6,7 +6,7 @@
 //! (aim cone, select and lock times). Behaviour and settings only; the code here is our own. Where the notes do not say
 //! (how candidates are scored, what FOV "60" is measured from) the choice made is marked "ours".
 
-use super::grab::Latch;
+use super::grab::{GRIP_ON, Latch};
 use super::vec3::{add, cross, dot, is_finite, length, normalize, scale, sub};
 
 /// `vr_hand_pull_mindist` 12 in and `vr_hand_pull_conelength` 400 in.
@@ -320,7 +320,7 @@ impl Glove {
                 let distance = length(sub(thing.position, input.hand));
                 // The distance bound on the timed catch is ours.
                 let near_in_time = remaining <= 0.01 && distance <= WARN_M;
-                if !input.busy && self.lock.down() && (distance <= CATCH_M || near_in_time) {
+                if !input.busy && input.grip >= GRIP_ON && (distance <= CATCH_M || near_in_time) {
                     self.phase = Phase::Seek;
                     return GloveEvent::Caught(id);
                 }
@@ -545,7 +545,7 @@ mod tests {
             position: [0.0, 1.25, -0.1],
         }];
         assert_eq!(
-            g.step(&input(arrive - 0.05, 0.9, [0.0; 3], &at)),
+            g.step(&input(arrive - 0.05, 0.65, [0.0; 3], &at)),
             GloveEvent::Caught(5)
         );
     }
