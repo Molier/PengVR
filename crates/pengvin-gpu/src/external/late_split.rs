@@ -267,6 +267,7 @@ fn tally(warped: Result<(Push, maths::Warp, Projection, u32), &'static str>) {
 /// Lets the present draw the headset's pictures with this pass.
 pub fn install_headset() {
     xr::install(record_headset, record_plate, super::inset::finish);
+    xr::install_turns(super::turns::merge);
 }
 
 /// Called by `external::upscale` after the output is written. Records nothing when off.
@@ -354,11 +355,13 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         return Err("XR scene cannot be sampled");
     }
     let source = [(end_x - x) as u32, (end_y - y) as u32];
+    // The gaze camera's: as large as the title's own, from its first pixel on.
+    let merged = warp.eye.and_then(|eye| eye.picture);
     let mut push = match &warp.eye {
         Some(eye) => eye_push(eye, source, &warp.target)?,
         None => flat_push(source, warp.target.size),
     };
-    push.origin = pair([x as u32, y as u32]);
+    push.origin = if merged.is_some() { [0; 2] } else { pair([x as u32, y as u32]) };
     push.transfer = match warp.scene.space {
         crate::vk::compose::Space::Pq => 2,
         crate::vk::compose::Space::Srgb if image.format_info.is_srgb => 3,
@@ -378,7 +381,7 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     }
     let bands = warp.eye.as_ref().map_or_else(Vec::new, |eye| shown(eye, &warp.target));
     let finer = warp.eye.and_then(|eye| eye.finer).map(|finer| finer.view);
-    dispatch(warp.cmd, image.default_view, depth, warp.output, [plate, finer], &push, &bands)?;
+    dispatch(warp.cmd, merged.unwrap_or(image.default_view), depth, warp.output, [plate, finer], &push, &bands)?;
     static FIRST: [OnceLock<()>; 3] = [const { OnceLock::new() }; 3];
     match warp.eye {
         Some(eye) => {

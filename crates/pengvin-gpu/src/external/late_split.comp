@@ -329,11 +329,13 @@ vec4 seen_at(vec2 at, vec2 span) {
         share = smoothstep(0.0, 1.0, min(deep.x, deep.y) / max(pc.box_edge, 1.0));
     }
     vec4 c = vec4(0.0);
-    if (share < 1.0) {
-        c = (1.0 - share) * sampled(colour, ORIGIN, ivec2(SOURCE_SIZE), at, span);
-    }
     if (share > 0.0) {
-        c += share * sampled(inset, ivec2(0), size, inside, span * pc.box_scale);
+        c = sampled(inset, ivec2(0), size, inside, span * pc.box_scale);
+        share *= clamp(c.a, 0.0, 1.0); // what the box does not know there is the picture's
+        c *= share;
+    }
+    if (share < 1.0) {
+        c += (1.0 - share) * sampled(colour, ORIGIN, ivec2(SOURCE_SIZE), at, span);
     }
     return c;
 }

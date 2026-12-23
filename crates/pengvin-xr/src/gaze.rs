@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::head::Rendered;
+use vixr_core::fovea::gazecam::Script;
 use vixr_core::fovea::{FovAngles, FoveaConfig, FoveaMode, GazeFilter, GazeSample};
 
 /// Without a sample for this long nothing asks the runtime any more: the middle is right then.
@@ -39,9 +40,34 @@ impl Look {
     }
 }
 
+/// `[vr] gaze_test`: looks to test with, in place of the runtime's; from the first one asked for on.
+static SCRIPT: Mutex<Option<(Script, Option<Instant>, usize)>> = Mutex::new(None);
+
+pub fn script(looks: Script) {
+    *SCRIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some((looks, None, usize::MAX));
+}
+
+fn scripted() -> Option<[f32; 3]> {
+    let mut script = SCRIPT.lock().unwrap_or_else(|e| e.into_inner());
+    let (looks, since, told) = script.as_mut()?;
+    let (direction, stop) = looks.look(since.get_or_insert_with(Instant::now).elapsed().as_secs_f32());
+    if std::mem::replace(told, stop) != stop {
+        tracing::info!(stop, ?direction, "vr.gaze_test: looks");
+    }
+    Some(direction)
+}
+
+/// Where the wearer looks now, a direction of the head's space; none without a gaze.
+pub fn looks() -> Option<[f32; 3]> {
+    direction().map(|(direction, _)| direction)
+}
+
 /// Where the wearer looks, a direction of the head's space, and the sample's age; none until the runtime told a gaze, or
 /// when it stopped.
 fn direction() -> Option<([f32; 3], Duration)> {
+    if let Some(direction) = scripted() {
+        return Some((direction, Duration::ZERO));
+    }
     let look = LOOK.lock().unwrap_or_else(|e| e.into_inner());
     let look = look.as_ref().filter(|look| look.seen)?;
     let age = look.at.elapsed();

@@ -93,7 +93,7 @@ fn anew(image: &OwnImage, format: VkFormat) -> VkImageMemoryBarrier2 {
 }
 
 /// `size` texels from `at` on, both images in GENERAL.
-fn copy(ctx: &VkContext, cmd: VkCommandBuffer, from: VkImage, at: [u32; 2], to: VkImage, aspect: VkFlags, size: [u32; 2]) {
+pub(super) fn copy(ctx: &VkContext, cmd: VkCommandBuffer, from: VkImage, at: [u32; 2], to: VkImage, aspect: VkFlags, size: [u32; 2]) {
     let layers = VkImageSubresourceLayers { aspectMask: aspect, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 };
     let region = VkImageCopy2 {
         sType: VK_STRUCTURE_TYPE_IMAGE_COPY_2,

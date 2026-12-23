@@ -787,7 +787,7 @@ impl OwnImage {
         self.size
     }
 
-    fn fits(&self, size: [u32; 2], format: VkFormat) -> bool {
+    pub fn fits(&self, size: [u32; 2], format: VkFormat) -> bool {
         self.size == size && self.format == format
     }
 

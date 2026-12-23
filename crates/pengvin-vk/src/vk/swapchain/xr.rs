@@ -38,6 +38,31 @@ pub struct Eye {
     /// What is known behind near things: [`Plate::output`] of this frame.
     pub plate: Option<VkImageView>,
     pub finer: Option<Finer>,
+    /// What is warped in place of the title's picture, and as large: [`Merged::picture`].
+    pub picture: Option<VkImageView>,
+}
+
+/// A frame of the gaze camera by turns, for the picture both views make together.
+pub struct Turned<'a> {
+    pub ctx: &'static VkContext,
+    pub cmd: VkCommandBuffer,
+    pub scene: Plane<'a>,
+    /// The title's picture in the scene's image: its first pixel and its size.
+    pub source: [u32; 4],
+    pub depth: Arc<OwnImage>,
+    pub values: Prepare,
+    pub head: pengvin_xr::head::Rendered,
+}
+
+/// That picture, and what the frame's own depth and camera are to be taken for.
+pub struct Merged {
+    pub picture: Arc<OwnImage>,
+    pub depth: Arc<OwnImage>,
+    pub values: Prepare,
+    pub head: pengvin_xr::head::Rendered,
+    pub finer: Finer,
+    /// Read by the passes: to be kept until the frame is done.
+    pub held: Vec<Arc<OwnImage>>,
 }
 
 /// A box of the picture there is more of, finished as the title finished the rest.
@@ -80,6 +105,8 @@ pub struct Plate<'a> {
 type Record = fn(Warp<'_>) -> Result<(), &'static str>;
 type RecordPlate = fn(Plate<'_>) -> Result<(), &'static str>;
 type RecordFinish = fn(Finish<'_>) -> Result<(), &'static str>;
+type RecordTurns = fn(Turned<'_>) -> Result<Option<Merged>, String>;
+static RECORD_TURNS: OnceLock<RecordTurns> = OnceLock::new();
 static RECORD: OnceLock<Record> = OnceLock::new();
 static RECORD_PLATE: OnceLock<RecordPlate> = OnceLock::new();
 static RECORD_FINISH: OnceLock<RecordFinish> = OnceLock::new();
@@ -91,6 +118,31 @@ pub fn install(record: Record, plate: RecordPlate, finish: RecordFinish) {
     let _ = RECORD.set(record);
     let _ = RECORD_PLATE.set(plate);
     let _ = RECORD_FINISH.set(finish);
+}
+
+pub fn install_turns(record: RecordTurns) {
+    let _ = RECORD_TURNS.set(record);
+}
+
+/// The gaze camera's picture in place of the frame's own: `taken` is then that picture's depth and camera.
+fn lay_together(ctx: &'static VkContext, cmd: VkCommandBuffer, scene: Plane<'_>, source: [u32; 4], taken: &mut xr_depth::Taken) -> Option<Merged> {
+    let (head, _) = taken.head.filter(|(_, exact)| *exact)?;
+    let record = RECORD_TURNS.get()?;
+    let asked = Turned { ctx, cmd, scene, source, depth: Arc::clone(&taken.depth), values: taken.values, head };
+    let merged = record(asked).unwrap_or_else(|error| {
+        static ONCE: OnceLock<()> = OnceLock::new();
+        if ONCE.set(()).is_ok() {
+            tracing::warn!(%error, "vr.gaze_cam: the two views are not laid together");
+        }
+        None
+    });
+    if let Some(merged) = &merged {
+        (taken.depth, taken.values, taken.head) = (Arc::clone(&merged.depth), merged.values, Some((merged.head, true)));
+    } else if let Some(turn) = head.turn {
+        // Alone it is still a picture of the angle it was drawn with, which the title does not tell.
+        taken.values.fov = turn.fov_y;
+    }
+    merged
 }
 
 /// The plates of this frame and the last, in turn, and what the last was made from.
@@ -249,11 +301,15 @@ impl Resources {
             scene.source.unwrap_or([0, 0, image.desc.width as i32, image.desc.height as i32]);
         let source = [end_x - x, end_y - y].map(|n| n.max(0) as u32);
         let record = RECORD.get().filter(|_| settings.late_split == LateSplit::Sbs);
-        let (taken, lost) = match record.map(|_| xr_depth::take(title_frame)) {
+        let (mut taken, lost) = match record.map(|_| xr_depth::take(title_frame)) {
             Some(Ok(taken)) => (Some(taken), false),
             Some(Err(lost)) => (None, lost),
             None => (None, false),
         };
+        let merged = taken.as_mut().and_then(|taken| lay_together(ctx, cmd, scene, [x.max(0) as u32, y.max(0) as u32, source[0], source[1]], taken));
+        if let Some(merged) = &merged {
+            self.held[slot].extend(merged.held.iter().cloned());
+        }
         display.eye_scale = settings.eye_scale;
         static EYES: AtomicU64 = AtomicU64::new(u64::MAX);
         display.eye_density = if in_turn(settings.eye_compare_s, &EYES, "vr.eye_density: compared") { settings.eye_density } else { 0.0 };
@@ -333,7 +389,7 @@ impl Resources {
             (Work::Eyes([left, right]), Some(taken)) => {
                 self.held[slot].push(Arc::clone(&taken.depth));
                 self.reach.ask(ctx, cmd, slot, &taken);
-                let plate = if settings.late_split_holes.remembers() {
+                let plate = if settings.late_split_holes.remembers() && merged.is_none() {
                     self.plates.make(ctx, cmd, scene, &taken).unwrap_or_else(|error| {
                         static ONCE: OnceLock<()> = OnceLock::new();
                         if ONCE.set(()).is_ok() {
@@ -359,8 +415,10 @@ impl Resources {
                         })
                         .ok()
                 });
+                let finer = merged.as_ref().map(|merged| merged.finer).filter(|_| in_turn(settings.inset_compare_s)).or(finer);
+                let picture = merged.as_ref().map(|merged| merged.picture.view);
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
-                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer });
+                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer, picture });
                 self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
                     record(Warp { cmd, scene, eye, output, target })
                 })

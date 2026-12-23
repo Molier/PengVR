@@ -1,0 +1,62 @@
+#version 450
+// VI-XR gaze camera by turns: motion vectors to the last frame of the same view. The title's lead to the frame before,
+// which another camera drew. What a texel's own thing did in that tick is what the title's vector has beyond the two
+// cameras' moves; it is taken to have gone on evenly for all the ticks since the view was last drawn.
+// Maths: vixr_core::fovea::gazecam. Ours.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D motion;
+layout(binding = 1) uniform texture2D depth;
+layout(binding = 2, rg16f) writeonly uniform image2D dst;
+layout(push_constant) uniform Push {
+    // A point of this frame's camera in the last frame's, and in that of this view's last frame.
+    vec4 to_last[2];
+    vec4 to_held[2];
+    float last_away;
+    float held_away;
+    vec2 scale; // the title's vectors to rendered pixels
+    vec2 jitter;
+    float focal;
+    float last_focal;
+    float held_focal;
+    float a;
+    float inverse;
+    float ticks;
+    uint size_pair;
+} pc;
+
+const float STILL = 0.2; // pixels: the title's vectors are half floats
+
+vec3 turn(vec4 rows[2], vec3 v) {
+    return vec3(dot(rows[0].xyz, v), dot(rows[1].xyz, v), dot(cross(rows[0].xyz, rows[1].xyz), v));
+}
+
+// The other way round.
+vec3 back(vec4 rows[2], vec3 v) {
+    return rows[0].xyz * v.x + rows[1].xyz * v.y + cross(rows[0].xyz, rows[1].xyz) * v.z;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    uvec2 size = uvec2(pc.size_pair & 0xffffu, pc.size_pair >> 16);
+    if (any(greaterThanEqual(p, ivec2(size)))) {
+        return;
+    }
+    vec2 middle = 0.5 * vec2(size);
+    vec2 at = vec2(p) + 0.5 - pc.jitter;
+    vec2 given = texelFetch(motion, p, 0).xy * pc.scale;
+    float inv = max(texelFetch(depth, p, 0).r - pc.a, 0.0) * pc.inverse;
+    vec3 ray = vec3((at - middle) / pc.focal * vec2(1.0, -1.0), 1.0);
+    vec3 last = turn(pc.to_last, ray) + vec3(pc.to_last[0].w, pc.to_last[1].w, pc.last_away) * inv;
+    vec3 held = turn(pc.to_held, ray) + vec3(pc.to_held[0].w, pc.to_held[1].w, pc.held_away) * inv;
+    if (last.z > 1e-3) {
+        vec2 own = at + given - (middle + pc.last_focal * vec2(last.x, -last.y) / last.z);
+        if (dot(own, own) > STILL * STILL) {
+            vec3 went = vec3(own.x, -own.y, 0.0) * last.z / pc.last_focal;
+            held += pc.ticks * turn(pc.to_held, back(pc.to_last, went));
+        }
+    }
+    // Behind the other camera: nowhere in its picture.
+    vec2 was = held.z > 1e-3 ? middle + pc.held_focal * vec2(held.x, -held.y) / held.z : vec2(-1e4);
+    imageStore(dst, p, vec4(was - at, 0.0, 0.0));
+}

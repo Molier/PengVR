@@ -25,6 +25,13 @@ pub struct Settings {
     pub inset_gaze: bool,
     /// To compare: with and without it in turn, this many seconds each; 0 always shows it.
     pub inset_compare_s: f32,
+    /// The gaze camera by turns: the narrow view's height in degrees, one wide view in about so many frames, and, to
+    /// compare, seconds with and without it in turn (0: always with). `gaze_test` is a scripted gaze.
+    pub gaze_cam: bool,
+    pub gaze_cam_deg: f32,
+    pub gaze_cam_every: f32,
+    pub gaze_cam_compare_s: f32,
+    pub gaze_test: String,
     /// Eye distance, millimetres; 0 means the default.
     pub late_split_ipd_mm: f32,
     /// Search clamp, output pixels; 0 means the default.

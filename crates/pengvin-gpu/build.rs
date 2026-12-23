@@ -280,6 +280,12 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
             compile(name, "src/external/raw.comp", &[], &[glass, water]);
         }));
     }
+    println!("cargo:rerun-if-changed=src/external/turns.comp");
+    for (name, pass) in [("turns_depth", "-DDEPTH"), ("turns_base", "-DBASE"), ("turns_box", "-DBOX")] {
+        jobs.push(Box::new(move || {
+            compile(name, "src/external/turns.comp", &[], &[pass]);
+        }));
+    }
     for (dir, name) in [
         ("rt_shadow_composite", "resolve"),
         ("rt_shadow_composite", "scan"),
@@ -288,6 +294,7 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         ("external", "plate"),
         ("external", "inset_motion"),
         ("external", "inset_post"),
+        ("external", "turns_motion"),
         ("external", "hit"),
         ("external", "materials"),
         ("external", "layers"),

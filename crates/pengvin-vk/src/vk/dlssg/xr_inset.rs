@@ -24,7 +24,7 @@ static FRAMES: Mutex<Vec<(VkImage, Inset)>> = Mutex::new(Vec::new());
 /// Whether the headset is shown a picture an inset could be in.
 pub fn wanted() -> Option<&'static VkContext> {
     let settings = pengvin_loader::settings::settings();
-    if !settings.openxr || settings.late_split != LateSplit::Sbs || !settings.inset {
+    if !settings.openxr || settings.late_split != LateSplit::Sbs || !settings.inset || settings.gaze_cam {
         return None;
     }
     crate::console_side::made_context().filter(|ctx| ctx.xr.is_some())

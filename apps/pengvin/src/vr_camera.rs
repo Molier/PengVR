@@ -263,7 +263,13 @@ fn apply(frame: &mut Frame) {
             CameraBase::Full => Base::Full,
         };
         let pitch_deg = wide.map_or(0.0, |wide| wide.pitch_deg);
-        let looks = |head| camera::pitched(head, pitch_deg);
+        // Through a scope the picture is the title's own; without a tag no frame could tell which view it is.
+        let plain = title.vfov >= SCOPE_DEG && !SCOPE.load(Ordering::Relaxed) && frame.near.is_finite() && frame.near > 0.0;
+        let turn = wide.filter(|_| plain && s.camera_fov != CameraFov::Title).and_then(|wide| crate::vr_gazecam::next(wide, title.position, sample.rendered.head.orientation));
+        if let Some((turn, _)) = &turn {
+            frame.vfov = turn.fov_y.to_degrees();
+        }
+        let looks = |head| turn.as_ref().map_or_else(|| camera::pitched(head, pitch_deg), |(_, way)| way(head));
         let fit = Fit::new(s.world_scale, s.height_m);
         let place = fit.into_title(if moves { sample.recentred.position } else { [0.0; 3] });
         let seen = head::Pose { orientation: looks(sample.recentred.orientation), position: place };
@@ -308,7 +314,7 @@ fn apply(frame: &mut Frame) {
             if frame.near.is_finite() && frame.near > 0.0 {
                 let drawn = looks(sample.rendered.head.orientation);
                 let camera = Some((frame.rows, frame.position));
-                frame.near = head::stamp(frame.near, head::Rendered { drawn, camera, aside_m, ..sample.rendered });
+                frame.near = head::stamp(frame.near, head::Rendered { drawn, camera, aside_m, turn: turn.map(|(turn, _)| turn), ..sample.rendered });
             }
             stats.posed += 1;
         } else {
@@ -477,6 +483,7 @@ pub unsafe fn install(base: usize, size: usize) {
     if !s.openxr {
         return;
     }
+    crate::vr_gazecam::install();
     if s.late_split == LateSplit::Sbs {
         // Before the title's first upscaling, for the menus ahead of it.
         pengvin_gpu::external::late_split::install_headset();

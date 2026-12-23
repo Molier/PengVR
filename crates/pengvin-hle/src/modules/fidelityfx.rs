@@ -18,6 +18,7 @@ use crate::{HleModule, hle_export};
 pub mod apex;
 pub mod models;
 pub mod rr;
+mod turns;
 mod win;
 mod wmma;
 pub mod xess;
@@ -272,6 +273,8 @@ struct Session {
     fsr: pengvin_gpu::upscaler::Provider,
     /// `[vr] inset`'s.
     second: inset::Second,
+    /// `[vr] gaze_cam`'s.
+    views: turns::Views,
 }
 
 fn upscale_model(version: &str, fp8: bool) -> &'static str {
@@ -651,7 +654,7 @@ extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header,
         description: title,
         quality,
         live: Mutex::new(Some(Session {
-            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, intel: None, last: None, models: Models::default(), fsr, second: inset::Second::default(),
+            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, intel: None, last: None, models: Models::default(), fsr, second: inset::Second::default(), views: turns::Views::default(),
         })),
     });
     // The opaque title handle must outlive any particular AMD provider. A DLL
@@ -916,6 +919,8 @@ impl Session {
         self.retire_intel();
         let second = self.second.retire();
         self.retired.extend(second);
+        let views = self.views.retire();
+        self.retired.extend(views);
         if self.amd.handle != 0 {
             self.retired.push(Retired::Amd(self.amd));
         }
@@ -1016,6 +1021,9 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     let mut live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
     let Some(session) = live.as_mut() else { return PARAMETER };
     let mut title = unsafe { desc.cast::<DispatchUpscale>().read() };
+    if let Some(fov_y) = turns::fov_y(f32::from_bits(title.settings[5]), f32::from_bits(title.settings[6])) {
+        title.settings[7] = fov_y.to_bits();
+    }
     let (requested, quality, models) = selected();
     let backend = if quality == ctx.quality { requested } else { session.last.unwrap_or(requested) };
     let changed = session.last != Some(backend) || (quality == ctx.quality && backend == Upscaler::Dlss && session.models != models);
@@ -1084,7 +1092,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     }
     let mut code = PARAMETER;
     let dlss = &mut session.dlss;
-    let (second, retired) = (&mut session.second, &mut session.retired);
+    let (second, views, retired) = (&mut session.second, &mut session.views, std::cell::RefCell::new(&mut session.retired));
     // What AMD's upscaler was given, once it has recorded.
     let sent = std::cell::Cell::new(None);
     // PengVIn's images are in GENERAL: AMD's API takes a read state as a read-only layout, and COMMON is GENERAL.
@@ -1155,6 +1163,13 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                 dispatch.settings[1] = strength.to_bits();
             }
             dispatch.header.next = null_mut();
+            if let Some(mut given) = views.give(host, u, &title, ctx.description, backend == Upscaler::Fsr3, &mut retired.borrow_mut()) {
+                if let Some((handle, lifetime)) = given.context.take() {
+                    amd_handle = handle as *mut c_void;
+                    pengvin_gpu::external::hold_upscaler(u.cmd, &lifetime);
+                }
+                given.into(&mut dispatch, read);
+            }
             pengvin_gpu::external::hold_upscaler(u.cmd, &amd_lifetime);
             // SAFETY: the library's dispatch on PengVIn's images and command buffer; the context is live and held.
             code = unsafe { (host.dispatch)(&mut amd_handle, &raw mut dispatch.header) };
@@ -1187,7 +1202,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                 },
             );
             if let Some(settings) = sent.get() {
-                second.record(host, u, &title, settings, ctx.description, backend == Upscaler::Fsr3, retired);
+                second.record(host, u, &title, settings, ctx.description, backend == Upscaler::Fsr3, &mut retired.borrow_mut());
             }
             prepare_generation(&title, ctx.description.flags, generation_reset.get(), u.cmd, &u.depth, &u.motion);
         },

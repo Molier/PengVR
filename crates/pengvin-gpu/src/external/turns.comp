@@ -1,0 +1,177 @@
+#version 450
+// VI-XR gaze camera by turns: the newest narrow and the newest wide picture of the title laid on one, the wide camera's
+// as it stands now. One of the two is this tick's, the other some ticks old: that one is moved to the new camera by
+// depth. Three passes, one source:
+//   DEPTH  the depth of the picture to be made: this tick's where it reaches, else the old wide one's, moved
+//   BASE   the picture itself, as dense as the title's own output
+//   BOX    a finer cut of it where the narrow camera looks; alpha is how much of it is known
+// The eyes are then made from these as from any title frame (late_split.comp). Maths: vixr_core::fovea::gazecam. Ours.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifdef DEPTH
+layout(binding = 0) uniform texture2D narrow_depth;
+layout(binding = 1) uniform texture2D wide_depth;
+layout(binding = 2, r32f) writeonly uniform image2D dst;
+#else
+layout(binding = 0) uniform texture2D narrow;
+layout(binding = 1) uniform texture2D depth; // DEPTH's
+layout(binding = 2, rgba16f) writeonly uniform image2D dst;
+layout(binding = 4) uniform texture2D wide;
+layout(binding = 5) uniform texture2D narrow_depth;
+#endif
+layout(push_constant) uniform Push {
+    // A point of the new camera (right, up, ahead; metres) in the layers' cameras: gazecam::packed.
+    vec4 to_narrow[2];
+    vec4 to_wide[2];
+    float narrow_away;
+    float wide_away;
+    vec2 middle; // where the new camera's axis meets what is made, pixels
+    float focal; // pixels a unit of tangent: of what is made, and of the layers' pictures
+    float narrow_focal;
+    float wide_focal;
+    float depth_focal; // of DEPTH's
+    float a; // stored depth at infinity
+    float inverse; // one over metres for a unit of stored depth
+    uint out_pair;
+    uint source_pair; // the layers' pictures
+    uint depth_pair;  // the layers' depths, and DEPTH's
+    uint narrow_jitter; // depth texels, snorm; the pictures do not have it
+    uint wide_jitter;
+    uint flags;
+} pc;
+
+const uint WIDE_IS_NEW = 1u;
+const float EDGE = 0.04; // the narrow picture's soft border, of its height
+const float APART = 0.12; // depths this far apart, of the nearer, are two surfaces
+const float FAR = 0.004; // and never nearer than this, one over metres
+
+uvec2 pair(uint both) {
+    return uvec2(both & 0xffffu, both >> 16);
+}
+#define OUT_SIZE pair(pc.out_pair)
+#define SOURCE_SIZE pair(pc.source_pair)
+#define DEPTH_SIZE pair(pc.depth_pair)
+
+vec3 turn(vec4 rows[2], vec3 v) {
+    return vec3(dot(rows[0].xyz, v), dot(rows[1].xyz, v), dot(cross(rows[0].xyz, rows[1].xyz), v));
+}
+
+vec3 moved(vec4 rows[2], float away) {
+    return vec3(rows[0].w, rows[1].w, away);
+}
+
+// Where in a layer of this size and focal length a point of its camera lies.
+vec2 place(vec3 seen, float focal, vec2 size) {
+    return 0.5 * size + focal * vec2(seen.x, -seen.y) / seen.z;
+}
+
+bool within(vec2 at, vec2 size) {
+    return all(greaterThanEqual(at, vec2(0.0))) && all(lessThan(at, size));
+}
+
+float stored(texture2D from, vec2 at, uint jitter) {
+    ivec2 p = clamp(ivec2(floor(at + unpackSnorm2x16(jitter))), ivec2(0), ivec2(DEPTH_SIZE) - 1);
+    return max(texelFetch(from, p, 0).r - pc.a, 0.0) * pc.inverse;
+}
+
+#ifdef DEPTH
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(OUT_SIZE)))) {
+        return;
+    }
+    vec3 ray = vec3((vec2(p) + 0.5 - pc.middle) / pc.focal * vec2(1.0, -1.0), 1.0);
+    vec2 size = vec2(DEPTH_SIZE);
+    float scale = size.y / float(SOURCE_SIZE.y);
+    bool new_wide = (pc.flags & WIDE_IS_NEW) != 0u;
+    if (!new_wide) {
+        vec3 seen = turn(pc.to_narrow, ray);
+        vec2 at = place(seen, pc.narrow_focal * scale, size);
+        if (seen.z > 1e-3 && within(at, size)) {
+            imageStore(dst, p, vec4(pc.a + stored(narrow_depth, at, pc.narrow_jitter) * seen.z / pc.inverse));
+            return;
+        }
+    }
+    vec3 turned = turn(pc.to_wide, ray), away = moved(pc.to_wide, pc.wide_away);
+    // How far it is follows from where it was seen and that from how far it is: a few steps settle it.
+    float inv = 0.0;
+    for (int n = 0; n < (new_wide ? 1 : 5); ++n) {
+        vec3 seen = turned + away * inv;
+        if (seen.z < 1e-3) {
+            break;
+        }
+        inv = stored(wide_depth, place(seen, pc.wide_focal * scale, size), pc.wide_jitter) * seen.z;
+    }
+    imageStore(dst, p, vec4(pc.a + inv / pc.inverse));
+}
+#else
+vec4 cubic(float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+}
+
+// Catmull-Rom held to the four texels around, as late_split.comp's.
+vec3 resample(texture2D from, vec2 at) {
+    ivec2 most = ivec2(SOURCE_SIZE) - 1;
+    vec2 corner = floor(at - 0.5);
+    vec4 wx = cubic(at.x - 0.5 - corner.x), wy = cubic(at.y - 0.5 - corner.y);
+    vec3 sum = vec3(0.0), low = vec3(1e30), high = vec3(-1e30);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            vec3 c = texelFetch(from, clamp(ivec2(corner) + ivec2(x - 1, y - 1), ivec2(0), most), 0).rgb;
+            sum += c * (wx[x] * wy[y]);
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
+                low = min(low, c);
+                high = max(high, c);
+            }
+        }
+    }
+    return clamp(sum, low, high);
+}
+
+vec3 sampled(texture2D from, vec2 at, float span) {
+    if (span <= 1.15) {
+        return resample(from, at);
+    }
+    float q = 0.25 * span;
+    return 0.25 * (resample(from, at - q) + resample(from, at + q) + resample(from, at + vec2(q, -q)) + resample(from, at + vec2(-q, q)));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(OUT_SIZE)))) {
+        return;
+    }
+    vec2 tangent = (vec2(p) + 0.5 - pc.middle) / pc.focal;
+    vec3 ray = vec3(tangent.x, -tangent.y, 1.0);
+    ivec2 texel = clamp(ivec2(floor(0.5 * vec2(DEPTH_SIZE) + pc.depth_focal * tangent)), ivec2(0), ivec2(DEPTH_SIZE) - 1);
+    float inv = max(texelFetch(depth, texel, 0).r - pc.a, 0.0) * pc.inverse;
+    vec2 size = vec2(SOURCE_SIZE);
+    bool new_wide = (pc.flags & WIDE_IS_NEW) != 0u;
+
+    float share = 0.0;
+    vec2 at = vec2(0.0);
+    vec3 seen = turn(pc.to_narrow, ray) + moved(pc.to_narrow, pc.narrow_away) * inv;
+    if (seen.z > 1e-3) {
+        at = place(seen, pc.narrow_focal, size);
+        vec2 deep = min(at, size - at) / (EDGE * size.y);
+        share = smoothstep(0.0, 1.0, min(deep.x, deep.y));
+        if (new_wide && share > 0.0) {
+            // An old picture counts only where it showed this very surface.
+            float was = stored(narrow_depth, at * vec2(DEPTH_SIZE) / size, pc.narrow_jitter), now = inv / seen.z;
+            share *= 1.0 - smoothstep(0.5, 1.0, abs(was - now) / max(APART * max(was, now), FAR));
+        }
+    }
+    vec3 c = share > 0.0 ? sampled(narrow, at, pc.narrow_focal / pc.focal) : vec3(0.0);
+#ifdef BOX
+    imageStore(dst, p, vec4(c, share));
+#else
+    if (share < 1.0) {
+        seen = turn(pc.to_wide, ray) + moved(pc.to_wide, pc.wide_away) * inv;
+        vec3 rest = seen.z > 1e-3 ? sampled(wide, place(seen, pc.wide_focal, size), pc.wide_focal / pc.focal) : vec3(0.0);
+        c = mix(rest, c, share);
+    }
+    imageStore(dst, p, vec4(c, 1.0));
+#endif
+}
+#endif

@@ -1347,6 +1347,21 @@ pengvin_core::section! {
         #[title = "Compare the sharp part (seconds)"]
         #[help = "Shows the view with the finer part and without it in turn, this many seconds each; 0 always shows it."]
         pub inset_compare_s: f32 = 0.0,
+        #[title = "Camera turned to the eyes (test)"]
+        #[help = "Most frames the title draws a narrow view where you look, as dense as on a flat screen, and now and then a wide one for the rest; both are laid together. Takes the place of the second upscaling of inset. Needs openxr with late_split sbs, head_pose and AMD's upscaler."]
+        pub gaze_cam: bool = false,
+        #[title = "Turned camera's height (degrees)"]
+        #[help = "How high the narrow view is, 30 to 70. Lower is sharper and leaves more to the wide one."]
+        pub gaze_cam_deg: f32 = 50.0,
+        #[title = "One wide view in so many frames"]
+        #[help = "3 to 7. Less makes the surround smoother and the middle slower. 4 is two in seven, because a view drawn every fourth frame would always sample the same side of its pixels."]
+        pub gaze_cam_every: f32 = 4.0,
+        #[title = "Compare the turned camera (seconds)"]
+        #[help = "With it and without in turn, this many seconds each; 0 always with it."]
+        pub gaze_cam_compare_s: f32 = 0.0,
+        #[title = "Scripted gaze (test)"]
+        #[help = "Looks in place of the headset's eye tracking, over and over: degrees right, degrees up, seconds; parted by semicolons. Empty uses the eyes."]
+        pub gaze_test: String = String::new(),
         #[title = "Late split eye distance (mm)"]
         #[help = "Distance between the eyes in millimetres; each eye moves half of it from the centre view. 0 takes the headset's own with openxr."]
         pub late_split_ipd_mm: f32 = 63.0,
@@ -2575,6 +2590,11 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         inset_blend_deg: s.vr.inset_blend_deg,
         inset_gaze: s.vr.inset_gaze,
         inset_compare_s: s.vr.inset_compare_s,
+        gaze_cam: s.vr.gaze_cam,
+        gaze_cam_deg: s.vr.gaze_cam_deg,
+        gaze_cam_every: s.vr.gaze_cam_every,
+        gaze_cam_compare_s: s.vr.gaze_cam_compare_s,
+        gaze_test: s.vr.gaze_test.clone(),
         late_split_ipd_mm: s.vr.late_split_ipd_mm,
         late_split_max_px: s.vr.late_split_max_px,
         camera_fov: s.vr.camera_fov,

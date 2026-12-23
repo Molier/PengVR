@@ -61,6 +61,19 @@ pub struct Rendered {
     pub camera: Option<([[f32; 3]; 3], [f32; 3])>,
     /// How far to the right of the head's middle that place is, the title's metres ([`beside`]).
     pub aside_m: f32,
+    /// Which of the gaze camera's two views it is (`[vr] gaze_cam`).
+    pub turn: Option<Turn>,
+}
+
+/// A frame of the gaze camera by turns; angles in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
+    pub wide: bool,
+    /// The height it was drawn with.
+    pub fov_y: f32,
+    /// Which way the wide camera looks at this head, in LOCAL, and how much of its height is shown.
+    pub wide_drawn: [f32; 4],
+    pub shown_fov_y: f32,
 }
 
 /// A head pose for the frame the title is about to draw.
@@ -277,7 +290,7 @@ pub fn sample(moves: bool) -> Option<Sample> {
     let (head, heading) = (t.last?, t.center.heading?);
     let (orientation, position) = recentred(heading, t.origin, head.orientation, head.position);
     Some(Sample {
-        rendered: Rendered { head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, wanted_ns, sampled: now, camera: None, aside_m: 0.0 },
+        rendered: Rendered { head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, wanted_ns, sampled: now, camera: None, aside_m: 0.0, turn: None },
         recentred: Pose { orientation, position },
     })
 }
@@ -393,6 +406,11 @@ pub fn beside(m: f32) -> f32 {
     step_beside(m, right, TAGGED.load(Ordering::Relaxed))
 }
 
+/// Whether the frames of late all told by their own tag what they were drawn with.
+pub fn tags_hold() -> bool {
+    TAGGED.load(Ordering::Relaxed) >= TAGGED_LEAST
+}
+
 /// How far to the right of the head the title's next camera goes to be at `m` metres there, frame after frame.
 pub fn aside(m: f32) -> f32 {
     if TAGGED.load(Ordering::Relaxed) < TAGGED_LEAST { 0.0 } else { m }
@@ -423,7 +441,7 @@ mod tests {
 
     fn drawn(target_ns: i64) -> Rendered {
         let head = Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] };
-        Rendered { head, drawn: head.orientation, moved: true, epoch: 0, target_ns, wanted_ns: target_ns, sampled: Instant::now(), camera: None, aside_m: 0.0 }
+        Rendered { head, drawn: head.orientation, moved: true, epoch: 0, target_ns, wanted_ns: target_ns, sampled: Instant::now(), camera: None, aside_m: 0.0, turn: None }
     }
 
     #[test]
