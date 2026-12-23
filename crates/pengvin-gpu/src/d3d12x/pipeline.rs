@@ -2717,6 +2717,10 @@ impl PipelineState {
         self.source = Some(source);
     }
 
+    pub(super) fn compute_id(&self) -> u32 {
+        self.compute_template().map_or(0, |t| t.program.code.program_id())
+    }
+
     pub(crate) fn compute_program(&self) -> Option<NativeProgram> {
         let program = self.compute_template()?.program.as_ref();
         Some(program.clone().map_code(|blob| blob.bytes().into_owned()))

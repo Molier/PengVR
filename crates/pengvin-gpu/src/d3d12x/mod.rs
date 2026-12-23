@@ -31,6 +31,7 @@ pub(crate) mod indirect;
 mod light_cache;
 pub(crate) mod list;
 pub use list::aside;
+pub use list::view_census;
 #[cfg(feature = "frame-work")]
 pub use list::work;
 mod native;

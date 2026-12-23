@@ -449,6 +449,7 @@ unsafe extern "win64" fn hook(frame: *mut u8, cam: usize, viewport: usize, d: us
                 float(VFOV_AT).write_unaligned(seen.vfov);
                 float(NEAR_AT).write_unaligned(seen.near);
             }
+            pengvin_gpu::d3d12x::view_census::reference("camera", || Some(frame.cast::<[u8; 0x70]>().read_unaligned().to_vec()));
             let published = BASE.load(Ordering::Acquire);
             if published != 0 {
                 let at = (published + PUBLISHED + POSITION_AT) as *mut [f32; 3];

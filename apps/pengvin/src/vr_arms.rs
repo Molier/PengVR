@@ -744,7 +744,22 @@ unsafe extern "win64" fn build(skeleton: usize, out: usize, flags: u32, remap: u
     // SAFETY: set by the detour before the hook can be reached; the title's arguments, passed on.
     unsafe {
         let original: Build = std::mem::transmute(BUILD.load(Ordering::Acquire));
-        original(skeleton, out, flags, remap, count, a, b)
+        let made = original(skeleton, out, flags, remap, count, a, b);
+        note_palette(_moved.is_some(), out, made);
+        made
+    }
+}
+
+/// The player's palette and what holds it, for the census of what each draw is given (`dev.draw_probe`, `views`).
+fn note_palette(players: bool, out: usize, made: usize) {
+    if !players {
+        return;
+    }
+    use pengvin_gpu::d3d12x::view_census::reference;
+    reference("palette-holder", || bytes::<256>(out).map(|b| b.to_vec()));
+    reference("palette-made", || bytes::<256>(made).map(|b| b.to_vec()));
+    for at in [0, 8, 16, 24] {
+        reference("palette", || bytes::<4800>(pointer(out + at)?).map(|b| b.to_vec()));
     }
 }
 
@@ -753,7 +768,9 @@ unsafe extern "win64" fn build_alt(out: usize, skeleton: usize, remap: usize, co
     // SAFETY: as in `build`.
     unsafe {
         let original: BuildAlt = std::mem::transmute(BUILD_ALT.load(Ordering::Acquire));
-        original(out, skeleton, remap, count, flag)
+        let made = original(out, skeleton, remap, count, flag);
+        note_palette(_moved.is_some(), out, made);
+        made
     }
 }
 
@@ -775,6 +792,7 @@ unsafe extern "win64" fn held_matrix(entity: usize, out: *mut Matrix, flag: u8) 
         unsafe {
             if let Some(moved) = held(entity, &out.read_unaligned(), record_of) {
                 out.write_unaligned(moved);
+                pengvin_gpu::d3d12x::view_census::reference("gun", || bytes::<64>(out as usize).map(|b| b.to_vec()));
             }
         }
     }

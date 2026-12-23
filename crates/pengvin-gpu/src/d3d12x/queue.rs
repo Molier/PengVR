@@ -1245,6 +1245,7 @@ fn drain(mut order: OrderGuard, sender: bool) {
                             );
                             crate::pacing::presented(token, shown, sync::last_point(sync::GRAPHICS));
                             crate::d3d12x::bound::presented();
+                            crate::d3d12x::view_census::presented();
                         });
                     }
                     Op::Mappings(apply) => {

@@ -134,6 +134,7 @@ use work::Input;
 mod mesh_stream;
 mod materials;
 mod grids;
+pub mod view_census;
 mod template;
 pub(crate) mod deferred;
 pub(super) mod stock;
@@ -3158,6 +3159,7 @@ impl CommandList {
             return;
         }
         let Some(pso) = self.graphics.pso.take() else { return };
+        if view_census::active() { self.note_views(true, &pso, call, None); }
         self.draw_bound(&pso, mesh, call);
         self.graphics.pso = Some(pso);
     }
@@ -3495,6 +3497,7 @@ impl CommandList {
             return;
         }
         let Some(pso) = self.compute.pso.take() else { return };
+        if view_census::active() { self.note_views(false, &pso, call, threads); }
         let queued = match call {
             DrawCall::Dispatch(groups) if groups.into_iter().all(|n| (1..=65535).contains(&n)) => {
                 self.queue_grid(&pso, groups, threads)
