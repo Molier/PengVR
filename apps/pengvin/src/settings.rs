@@ -1278,6 +1278,18 @@ pengvin_core::section! {
         #[title = "Walk in the room"]
         #[help = "In first person on foot, stepping more than 30 cm away from where the character stands walks it there, walls and stairs included; the left stick always wins. Needs head_pose = full, and aim = hand or head."]
         pub roomscale: bool = false,
+        #[title = "Close the view on sudden motion"]
+        #[help = "Closes the view to black while the title's camera turns, falls or changes vehicle seat without your stick asking for it."]
+        pub blink: bool = true,
+        #[title = "Soft stairs"]
+        #[help = "Limits how fast stairs and kerbs lift the camera base on foot; your own head movement is never smoothed."]
+        pub smooth_steps: bool = true,
+        #[title = "Wrist card"]
+        #[help = "Detects looking at the back of the left hand like a watch."]
+        pub wrist_card: bool = true,
+        #[title = "Hand haptics"]
+        #[help = "Uses calibrated pulse strengths for grabs, locks, reloads, holsters and empty-hand swings."]
+        pub hand_haptics: bool = true,
         #[title = "Log the gaze"]
         #[help = "Writes once a second to the log how far the eyes looked each way, where the headset tracks them. Needs the controllers. Changes nothing in the picture."]
         pub gaze_log: bool = false,
@@ -2283,6 +2295,10 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             arms_calm: s.vr.arms_calm,
             steady_view: s.vr.steady_view,
             roomscale: s.vr.roomscale,
+            blink: s.vr.blink,
+            smooth_steps: s.vr.smooth_steps,
+            wrist_card: s.vr.wrist_card,
+            hand_haptics: s.vr.hand_haptics,
             gaze_log: s.vr.gaze_log,
             trigger_break: s.vr.trigger_break,
             fine_haptics: s.vr.fine_haptics,

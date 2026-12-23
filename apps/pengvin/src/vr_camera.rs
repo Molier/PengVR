@@ -263,6 +263,7 @@ fn apply(frame: &mut Frame) {
         cut(&title);
         if let Some((seen, body)) = turned(frame, keep, &seen) {
             *frame = seen;
+            crate::vr_comfort::blink(title.position, title.steps, body.map_or(title.rows[1], |b| b[1]), title.rows[1]);
             let body = body.filter(|_| !vixr_play::in_vehicle());
             if body.is_some()
                 && let (Some([z, _]), Some(feet)) = (player(BODY_Z_AT), crate::vr_arms::feet_below())
@@ -278,7 +279,11 @@ fn apply(frame: &mut Frame) {
             }
             let [x, y, z] = title.position;
             let by = crate::vr_place::steady(stands.as_ref(), [x, y, z, f32::from_bits(frame.steps)], raised, body.as_ref(), place);
-            frame.position = std::array::from_fn(|i| frame.position[i] + by[i]);
+            let on_foot_fp = pengvin_loader::first_person::shown() == Some(true)
+                && !vixr_play::in_vehicle()
+                && !vixr_play::in_menu();
+            let step_z = crate::vr_comfort::step_smooth(stands.as_ref(), title.position[2], raised, on_foot_fp);
+            frame.position = [frame.position[0] + by[0], frame.position[1] + by[1], frame.position[2] + by[2] + step_z];
             let [x, y, z] = frame.position;
             crate::vr_arms::camera(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
             let [ex, ey, ez] = title.position;

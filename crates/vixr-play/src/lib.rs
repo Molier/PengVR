@@ -15,7 +15,11 @@
 
 pub mod calibrate;
 mod feel;
+mod hand_feel;
 pub mod place;
+mod wrist;
+
+use hand_feel::{Cue, HandFeel};
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -138,6 +142,12 @@ struct Pad {
     eye_at: f32,
     /// The title's crouch and melee are pressed until then.
     gesture_until: [f32; 2],
+    hand_feel: HandFeel,
+    /// Snapshot for `[vr] blink`: recent snap/seat-button windows and latest sticks.
+    snap_until: Option<Instant>,
+    seat_until: Option<Instant>,
+    last_move_stick: [f32; 2],
+    last_turn_x: f32,
 }
 
 #[derive(Default)]
@@ -173,9 +183,39 @@ fn asked() -> Option<VrPlay> {
     (s.openxr && s.vr_play.controllers).then_some(s.vr_play)
 }
 
-fn in_menu() -> bool {
+pub fn in_menu() -> bool {
     use keyboard_events::{IN_MAP, IN_MENU, SETTINGS_MENU_OPEN};
     IN_MENU.load(Relaxed) || IN_MAP.load(Relaxed) || SETTINGS_MENU_OPEN.load(Relaxed)
+}
+
+/// Control state snapshot for `[vr] blink`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BlinkInputs {
+    pub move_stick: [f32; 2],
+    pub turn_stick_x: f32,
+    pub snapping: bool,
+    pub seat_button: bool,
+    pub in_play: bool,
+    pub held: bool,
+}
+
+/// Latest player-asked motion and button inputs for `[vr] blink`.
+pub fn blink_inputs() -> BlinkInputs {
+    let menu = in_menu();
+    let now = Instant::now();
+    state(|s| BlinkInputs {
+        move_stick: s.pad.last_move_stick,
+        turn_stick_x: s.pad.last_turn_x,
+        snapping: s.pad.snap_until.is_some_and(|until| now < until),
+        seat_button: s.pad.seat_until.is_some_and(|until| now < until),
+        in_play: !menu,
+        held: s.pad.sights.active || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD),
+    })
+}
+
+/// Whether the wearer is looking at the wrist card (`[vr] wrist_card`).
+pub fn wrist_shown() -> bool {
+    wrist::shown()
 }
 
 fn clock() -> f32 {
@@ -429,7 +469,7 @@ pub fn pad() -> Option<ControllerState> {
     };
     let wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed);
     let menu = in_menu();
-    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch || play.sight || play.reload_hand || play.steer_deg > 0.0 { input::hands() } else { [None; 2] };
+    let hands = if play.wheel_by_hand && wheel || play.holsters || play.punch || play.sight || play.reload_hand || play.steer_deg > 0.0 || play.wrist_card { input::hands() } else { [None; 2] };
     let now = clock();
     let mode = match (menu, wheel) {
         (true, _) => Mode::Menu,
@@ -445,7 +485,7 @@ pub fn pad() -> Option<ControllerState> {
     };
     let shown = |level: &f32| mode == Mode::Menu || mode == Mode::Wheel || *level < LOW;
     overlay::batteries(batteries.map(|b| b.map(|b| b.level).filter(shown)));
-    let (shaped, motors) = state(|s| {
+    let (shaped, motors, both) = state(|s| {
         let (gun, _) = sides(&play);
         s.triggers = raw.triggers;
         s.grips = std::array::from_fn(|i| s.pad.grips[i].step(raw.squeezes[i]));
@@ -492,7 +532,7 @@ pub fn pad() -> Option<ControllerState> {
         let mut shaped = s.pad.shaper.step(&controls, &context, now);
         shaped.recentre |= bound.recentre;
         if play.holsters && raw.dpad && context.steering {
-            shaped.buttons |= s.holster(&raw, hands[gun], gun, now);
+            shaped.buttons |= s.holster(&play, &raw, hands[gun], gun, now);
         }
         if let Some(axis) = s.wheel(&play, &hands, mode == Mode::Vehicle, now)
             && shaped.sticks[0][0].abs() < 0.3
@@ -516,6 +556,11 @@ pub fn pad() -> Option<ControllerState> {
         if shaped.buttons & button::X != 0 {
             s.pad.reload_at = Some(Instant::now());
         }
+        s.pad.last_move_stick = shaped.sticks[0];
+        s.pad.last_turn_x = if shaped.turn.abs() > shaped.sticks[1][0].abs() { shaped.turn } else { shaped.sticks[1][0] };
+        if matches!(mode, Mode::Foot | Mode::Vehicle) && shaped.buttons & button::Y != 0 {
+            s.pad.seat_until = Some(Instant::now() + Duration::from_millis(150));
+        }
         if std::mem::replace(&mut s.pad.sent, shaped.buttons) != shaped.buttons {
             tracing::info!(
                 buttons = format_args!("{:#x}", shaped.buttons),
@@ -523,8 +568,14 @@ pub fn pad() -> Option<ControllerState> {
                 "vr.play: sent to the title"
             );
         }
-        (shaped, s.motors(&play, &raw, &pulled))
+        let both = s.steer.lead() == Some(Lead::BothHands);
+        (shaped, s.motors(&play, &raw, &pulled), both)
     });
+    wrist::update(
+        play.wrist_card && !menu && !both,
+        play.wrist_card.then(|| head::sample(true).map(|s| s.recentred.position)).flatten(),
+        hands[LEFT],
+    );
     if shaped.recentre {
         head::recentre();
         let fade = settings().fade_ms;
@@ -581,6 +632,9 @@ impl State {
         if play.turn_snap_deg > 0.0 {
             // A push to the right turns right, which is negative.
             let step = self.pad.flick.step(push);
+            if step != 0.0 {
+                self.pad.snap_until = Some(now + Duration::from_millis(120));
+            }
             self.turn -= step * play.turn_snap_deg.min(180.0).to_radians();
             overlay::dark_edge(0.0);
             return;
@@ -609,7 +663,7 @@ impl State {
     }
 
     /// The weapon button for a grip at a holster.
-    fn holster(&mut self, raw: &Raw, hand: Option<Hand>, gun: usize, now: f32) -> u32 {
+    fn holster(&mut self, play: &VrPlay, raw: &Raw, hand: Option<Hand>, gun: usize, now: f32) -> u32 {
         let pad = &mut self.pad;
         if let (Some(hand), Some(sample)) = (hand, head::sample(true)) {
             let at = sample.recentred.position;
@@ -628,8 +682,14 @@ impl State {
             if let Some(event) = event {
                 tracing::info!(?event, "vr.play: holster");
                 match event {
-                    Event::Wheel { .. } => pad.weapon_held = true,
-                    Event::Draw { .. } | Event::Stow { .. } => pad.weapon_until = now + TAP_S,
+                    Event::Wheel { .. } => {
+                        pad.weapon_held = true;
+                        pad.hand_feel.send(play.hand_haptics, gun, Cue::Hover, 0.0, 0.0, 0.0, now);
+                    }
+                    Event::Draw { .. } | Event::Stow { .. } => {
+                        pad.weapon_until = now + TAP_S;
+                        pad.hand_feel.send(play.hand_haptics, gun, Cue::Grab, 1.0, 0.0, 0.0, now);
+                    }
                 }
             }
         }
@@ -651,6 +711,11 @@ impl State {
         let held = vehicle && play.steer_deg > 0.0 && (grips == [true; 2] || pad.wheel_held && grips != [false; 2]);
         if std::mem::replace(&mut pad.wheel_held, held) != held {
             tracing::info!(held, "vr.play: hands on the wheel");
+            if held {
+                for side in [LEFT, RIGHT] {
+                    pad.hand_feel.send(play.hand_haptics, side, Cue::Lock, 0.0, 0.0, 0.0, now);
+                }
+            }
         }
         if !held {
             pad.wheel.reset();
@@ -701,6 +766,7 @@ impl State {
             });
             if let Some(speed) = self.pad.swings[side].step(beside, now) {
                 tracing::info!(side, speed, "vr.play: a swing hits");
+                self.pad.hand_feel.send(play.hand_haptics, side, Cue::Contact, 0.0, speed, 0.0, now);
                 self.pad.gesture_until[1] = now + PRESS;
             }
         }
@@ -713,12 +779,19 @@ impl State {
         let had = self.pad.magazine.in_hand();
         if self.pad.magazine.step(pair, self.grips[other], now) {
             tracing::info!("vr.play: a magazine goes in");
-            input::pulse(other, 0.7, 160.0, Duration::from_millis(40));
-            input::pulse(gun, 0.5, 120.0, Duration::from_millis(40));
+            if play.hand_haptics {
+                self.pad.hand_feel.send(true, other, Cue::Pull, 0.0, 0.0, 160.0, now);
+                self.pad.hand_feel.send(true, gun, Cue::Lock, 0.0, 0.0, 120.0, now);
+            } else {
+                input::pulse(other, 0.7, 160.0, Duration::from_millis(40));
+                input::pulse(gun, 0.5, 120.0, Duration::from_millis(40));
+            }
             // X reloads while a gun is out (jokinclown1's vrprobe.c, larp-vr's window combat), and hits without one.
             self.pad.gesture_until[1] = now + PRESS;
         } else if !had && self.pad.magazine.in_hand() {
-            input::pulse(other, 0.4, 200.0, Duration::from_millis(25));
+            if !self.pad.hand_feel.send(play.hand_haptics, other, Cue::Grab, 0.3, 0.0, 200.0, now) {
+                input::pulse(other, 0.4, 200.0, Duration::from_millis(25));
+            }
         }
         let [crouch, melee] = self.pad.gesture_until.map(|until| now < until);
         (if crouch { button::B } else { 0 }) | (if melee { button::X } else { 0 })

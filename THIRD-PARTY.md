@@ -763,3 +763,61 @@ From cyberpunk-vr-port at `f5a2684` (MIT License, Copyright (c) 2026 dariulone),
 `foveated_fsr.rs` and `rust/crates/cvr-gpu/src/foveated_gpu.rs`: the upscaling of a crop with the crop's move in its motion
 vectors and the jump that starts its history anew (`compute_crop_step`), and the crop's field of view. The local linear fit of
 `inset_post.comp` is the method of He, Sun and Tang, "Guided Image Filtering" (2010), written anew.
+
+## VI-XR comfort ports
+
+From Amusingdock25's larp-roomscale-vr (<https://github.com/Amusingdock25/larp-roomscale-vr>, commit `e5931b8`,
+GPL-3.0), `crates/larp-gpu/src/vr/`; in `crates/vixr-core/src/`: `comfort/blink.rs` (`blink.rs`),
+`comfort/crouch_eyes.rs` (`crouch.rs`), `comfort/cutscene.rs` (`play.rs`, the theatre), `ui/wrist_gaze.rs` (`play.rs`, the
+wrist panel). `comfort/step_smooth.rs` takes only a behaviour and numbers noted from Valve's Half-Life: Alyx; no code,
+text or asset of that game is here.
+
+From vivr (GTA6 VR, commit `6abf540`, GPL-3.0-or-later), `vivr/src/body.rs`: `comfort/body_follow.rs`.
+
+From reqlay's fp-drivecam (commit `648513e`, MIT License, Copyright (c) 2026 reqlay), `src/physics.rs`, `src/config.rs`,
+`src/game.rs`: `comfort/vehicle_horizon.rs`.
+
+From cyberpunk-vr-port (commit `f5a2684`, MIT License, Copyright (c) 2026 dariulone): `motion/swim.rs`
+(`rust/crates/cvr-body/src/swim.rs`), `motion/heal.rs` (`rust/crates/cvr-ffi/src/mechanics/vr_healing.rs`).
+
+## VI-XR hand interaction (`crates/vixr-core/src/interact/`)
+
+- `release.rs` `aim_toward_gaze` is translated from cyberpunk-vr-port (<https://github.com/dariulone/cyberpunk-vr-port>,
+  commit `f5a2684`, MIT License, Copyright (c) 2026 dariulone), `rust/crates/cvr-ffi/src/mechanics/weapon_combat.rs`.
+- `grab.rs` takes its grip thresholds from Amusingdock25_larp-roomscale-vr (`e5931b8`, GPL-3.0),
+  `crates/larp-gpu/src/vr/doors.rs`.
+- `strike.rs` takes PLANCK's (adamhynek, `e5f62cc`, GPL-3.0) hit thresholds and test order, and `feel.rs` HIGGS's
+  (`93bf67b`, GPL-3.0) haptic strengths; numbers only, written anew.
+- `hold.rs` `follow_velocity` is translated from Valve's SteamVR Unity Plugin
+  (<https://github.com/ValveSoftware/steamvr_unity_plugin>, commit `056c823`, BSD-3-Clause),
+  `Assets/SteamVR/InteractionSystem/Core/Scripts/Hand.cs`. Its licence:
+
+```
+Copyright (c) Valve Corporation
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met
+
+1. Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation andor
+other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+may be used to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS AS IS AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
