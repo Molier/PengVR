@@ -101,7 +101,9 @@ pub(crate) struct Shown {
 }
 
 pub(crate) enum Backdrop {
-    Views { views: Vec<xr::View>, local: bool, chains: [Arc<xr::Swapchain<G>>; 2], extents: [xr::Extent2Di; 2] },
+    Views { views: Vec<xr::View>, local: bool, chains: [Arc<xr::Swapchain<G>>; 2], extents: [xr::Extent2Di; 2],
+        /// Which have an image of ours to give back; the other shows its last one.
+        acquired: [bool; 2] },
     /// `on_panel`: where the interface hangs instead of fixed to the head.
     Quad { chain: Arc<xr::Swapchain<G>>, extent: xr::Extent2Di, size: xr::Extent2Df, on_panel: bool },
 }
@@ -115,7 +117,10 @@ pub(crate) struct Spaces {
 impl Shown {
     fn release(&self) -> Result<(), XrError> {
         let backdrop = match &self.backdrop {
-            Backdrop::Views { chains: [left, right], .. } => swapchain::release(left).and(swapchain::release(right)),
+            Backdrop::Views { chains, acquired, .. } => {
+                let [left, right] = [0, 1].map(|i| if acquired[i] { swapchain::release(&chains[i]) } else { Ok(()) });
+                left.and(right)
+            }
             Backdrop::Quad { chain, .. } => swapchain::release(chain),
         };
         backdrop.and(self.panel.as_ref().map_or(Ok(()), |panel| swapchain::release(&panel.chain)))
@@ -162,7 +167,7 @@ impl Frames {
             }
         }
         match &shown.backdrop {
-            Backdrop::Views { views, local, chains: [left, right], extents } => frame::end_projection(
+            Backdrop::Views { views, local, chains: [left, right], extents, .. } => frame::end_projection(
                 stream,
                 state,
                 blend,

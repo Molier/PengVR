@@ -204,6 +204,12 @@ impl Resources {
                 return None;
             }
         }
+        display.only = taken
+            .as_ref()
+            .filter(|_| settings.eyes_in_turn)
+            .and_then(|taken| taken.head)
+            .filter(|(rendered, exact)| *exact && rendered.aside_m != 0.0)
+            .map(|(rendered, _)| usize::from(rendered.aside_m > 0.0));
         let scope = settings.flat_quad && taken.as_ref().is_some_and(|taken| pengvin_xr::head::through_a_lens(taken.values.fov));
         pengvin_xr::head::show_lens(scope);
         let content = match (&taken, settings.late_split) {
@@ -252,9 +258,10 @@ impl Resources {
             point,
         };
         let result = match (work, taken) {
-            (Work::Eyes([left, right]), Some(taken)) => {
+            (work @ (Work::Eyes(_) | Work::Eye(..)), Some(taken)) => {
                 self.held[slot].push(Arc::clone(&taken.depth));
-                let plate = if settings.late_split_holes.remembers() {
+                // Eyes in turn leave no holes to remember anything for.
+                let plate = if settings.late_split_holes.remembers() && !settings.eyes_in_turn {
                     self.plates.make(ctx, cmd, scene, &taken).unwrap_or_else(|error| {
                         static ONCE: OnceLock<()> = OnceLock::new();
                         if ONCE.set(()).is_ok() {
@@ -279,7 +286,20 @@ impl Resources {
                 });
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
                 let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer });
-                self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
+                let both;
+                let one;
+                let targets: &[_] = match work {
+                    Work::Eyes([left, right]) => {
+                        both = [(left, eye(-1.0)), (right, eye(1.0))];
+                        &both
+                    }
+                    Work::Eye(i, target) => {
+                        one = [(target, eye(if i == 0 { -1.0 } else { 1.0 }))];
+                        &one
+                    }
+                    Work::Quad(_) => unreachable!("matched above"),
+                };
+                self.draw(ctx, cmd, targets, |target, eye, output| {
                     record(Warp { cmd, scene, eye, output, target })
                 })
             }
@@ -289,7 +309,7 @@ impl Resources {
                     record(Warp { cmd, scene, eye, output, target })
                 })
             }
-            (Work::Eyes(_), None) => Err("eyes without a 3D picture".to_owned()),
+            (Work::Eyes(_) | Work::Eye(..), None) => Err("eyes without a 3D picture".to_owned()),
         };
         if let Some((plane, target)) = interface {
             copy(ctx, cmd, plane.image.image, &target);

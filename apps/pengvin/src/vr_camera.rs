@@ -294,6 +294,8 @@ fn apply(frame: &mut Frame) {
             let tag = frame.near.is_finite() && frame.near > 0.0;
             let eye = if s.vr_play.sight { vixr_play::aiming_eye() } else { 0.0 };
             let aside_m = match tag {
+                // At one eye and the other in turn: that eye's picture then needs no depth warp.
+                true if s.eyes_in_turn => head::beside(eyes_apart(s) * 0.5),
                 true if eye != 0.0 => head::aside(eye * eyes_apart(s)),
                 true => head::beside(step_m(s)),
                 false => 0.0,

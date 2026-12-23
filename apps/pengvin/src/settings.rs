@@ -1153,6 +1153,9 @@ pengvin_core::section! {
         #[title = "Look beside near things (mm)"]
         #[help = "With late_split_holes remember and head_pose, moves the title's camera this far to the right and to the left in turn, so that remember knows what is behind near things while standing still too; the eyes' pictures do not move. A little more than half the eye distance (42) reaches behind everything. 0 is off."]
         pub look_beside_mm: f32 = 0.0,
+        #[title = "Eyes in turn"]
+        #[help = "Experiment: the title's camera stands at the left eye and the right in turn and each frame goes to its own eye only; the other keeps its last picture. Needs openxr, late_split sbs and head_pose."]
+        pub eyes_in_turn: bool = false,
         #[title = "Sharp where you look"]
         #[help = "Upscales a part of the view a second time, finer than the rest: the middle, or where the eyes look with inset_gaze. Needs openxr with late_split sbs, and AMD's upscaler."]
         pub inset: bool = true,
@@ -2246,6 +2249,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         late_split_holes: s.vr.late_split_holes,
         late_split_fill: s.vr.late_split_fill,
         look_beside_mm: s.vr.look_beside_mm,
+        eyes_in_turn: s.vr.eyes_in_turn,
         inset: s.vr.inset,
         inset_deg: s.vr.inset_deg,
         inset_density: s.vr.inset_density,

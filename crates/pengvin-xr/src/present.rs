@@ -187,11 +187,13 @@ pub enum Content {
 #[derive(Clone, Copy, Debug)]
 pub enum Work {
     Eyes([Target; 2]),
+    /// `[vr] eyes_in_turn`: only this eye (0 left, 1 right) has a new picture; the other's last one stays.
+    Eye(usize, Target),
     Quad(Target),
 }
 
 enum Layer {
-    Views { views: Vec<xr::View>, local: bool },
+    Views { views: Vec<xr::View>, local: bool, only: Option<usize> },
     /// Metres; `panel`: where the interface hangs instead of fixed to the head.
     Quad { wide: f32, height: f32, panel: bool },
 }
@@ -215,8 +217,18 @@ impl Even {
     }
 }
 
+/// The latest picture of one eye: how it is to be submitted again.
+struct Kept {
+    view: xr::View,
+    local: bool,
+    chain: Arc<xr::Swapchain<G>>,
+    extent: xr::Extent2Di,
+}
+
 #[derive(Default)]
 struct Counts {
+    /// Pictures with a new left eye only, right only, and both.
+    new_eyes: [u32; 3],
     /// Refreshes at which the last pair was shown again to keep the pairs even.
     evened: u32,
     presents: u32,
@@ -293,6 +305,9 @@ pub struct Display {
     pub view_deg: f32,
     /// `[vr] test_lens`: see [`TEST_LENS`].
     pub test_lens: bool,
+    /// `[vr] eyes_in_turn`: the eye (0 left, 1 right) the next picture's camera stood at; `None` draws both.
+    pub only: Option<usize>,
+    kept: [Option<Kept>; 2],
 }
 
 /// A frame for `frame_trace`, tenths of a millisecond: from the frame before to our start, in xrWaitFrame, up to the
@@ -394,6 +409,8 @@ impl Binding {
             eye_scale: 1.0,
             view_deg: 0.0,
             test_lens: false,
+            only: None,
+            kept: [None, None],
         })
     }
 }
@@ -514,14 +531,15 @@ impl Display {
         let ipd = ipd_mm(&views);
         let queue = self.pacer.as_ref().map(|p| &p.host.queue);
         self.set = (self.set + 1) % self.eyes.len();
-        let [left, right] = &mut self.eyes[self.set];
-        Ok((
-            Work::Eyes([
-                left.acquire(tangents(views[0].fov), turns[0], ipd, queue)?,
-                right.acquire(tangents(views[1].fov), turns[1], ipd, queue)?,
-            ]),
-            Layer::Views { views: views.to_vec(), local },
-        ))
+        // Only with the other eye's last picture at hand, in the same space.
+        let only = self.only.filter(|&i| self.kept[1 - i].as_ref().is_some_and(|kept| kept.local == local));
+        let eyes = &mut self.eyes[self.set];
+        let mut acquire = |i: usize| eyes[i].acquire(tangents(views[i].fov), turns[i], ipd, queue);
+        let work = match only {
+            Some(i) => Work::Eye(i, acquire(i)?),
+            None => Work::Eyes([acquire(0)?, acquire(1)?]),
+        };
+        Ok((work, Layer::Views { views: views.to_vec(), local, only }))
     }
 
     fn acquire_quad(&mut self, source: [u32; 2]) -> Result<(Work, Layer), XrError> {
@@ -591,7 +609,7 @@ impl Display {
         {
             let _queue = lock();
             frame::begin(&mut self.frames.as_mut().expect("asked for above").stream)?;
-            self.project(&state, views, local, 0)?;
+            self.project(&state, views, local, [false; 2], 0)?;
             drop(_queue);
             self.counts.evened += 1;
             state = frame::wait(&mut self.frames.as_mut().expect("asked for above").waiter)?;
@@ -632,7 +650,7 @@ impl Display {
         let held = matches!(content, Content::Flat { size: [width, _], .. } if width > 0) && self.misses <= HELD_PRESENTS && state.should_render;
         if let Some((views, local)) = self.last.take_if(|_| held) {
             self.counts.held += 1;
-            return self.project(&state, views, local, 0).map(|()| None);
+            return self.project(&state, views, local, [false; 2], 0).map(|()| None);
         }
         self.end_empty(&state)?;
         self.counts.empty += 1;
@@ -758,13 +776,14 @@ impl Display {
     }
 
     /// Ends the frame with the eyes' images as last released.
-    fn project(&mut self, state: &xr::FrameState, views: Vec<xr::View>, local: bool, point: u64) -> Result<(), XrError> {
-        let eyes = &self.eyes[self.set];
+    fn project(&mut self, state: &xr::FrameState, views: Vec<xr::View>, local: bool, acquired: [bool; 2], point: u64) -> Result<(), XrError> {
+        let [Some(left), Some(right)] = &self.kept else { return self.end_empty(state) };
         let backdrop = Backdrop::Views {
             views: views.clone(),
             local,
-            chains: [0, 1].map(|i| Arc::clone(&eyes[i].chain)),
-            extents: [0, 1].map(|i| eyes[i].extent),
+            chains: [Arc::clone(&left.chain), Arc::clone(&right.chain)],
+            extents: [left.extent, right.extent],
+            acquired,
         };
         self.show(state, Shown { backdrop, panel: self.interface.panel() }, point)?;
         self.last = Some((views, local));
@@ -800,13 +819,25 @@ impl Display {
                 pacer.clear();
             }
             self.last = None;
+            self.kept = [None, None];
             self.end_empty(&pair.state)?;
             self.counts.empty += 1;
             return release;
         }
         match pair.layer {
-            Layer::Views { views, local } => {
-                self.project(&pair.state, views, local, point)?;
+            Layer::Views { mut views, local, only } => {
+                let acquired = [0, 1].map(|i| only.is_none_or(|o| o == i));
+                let set = &self.eyes[self.set];
+                for i in 0..2 {
+                    if acquired[i] {
+                        self.kept[i] = Some(Kept { view: views[i], local, chain: Arc::clone(&set[i].chain), extent: set[i].extent });
+                    } else if let Some(kept) = &self.kept[i] {
+                        // With the pose it was drawn for: the runtime turns it to the head's newest.
+                        views[i] = kept.view;
+                    }
+                }
+                self.counts.new_eyes[only.unwrap_or(2)] += 1;
+                self.project(&pair.state, views, local, acquired, point)?;
                 self.counts.pairs += 1;
                 self.counts.work_us += pair.begun.elapsed().as_micros() as u64;
                 let shown = pair.state.predicted_display_time.as_nanos();
@@ -831,6 +862,7 @@ impl Display {
                 }
             }
             Layer::Quad { wide, height, panel } => {
+                self.kept = [None, None];
                 let quad = self.quad.as_ref().unwrap();
                 let backdrop = Backdrop::Quad {
                     chain: Arc::clone(&quad.chain),
@@ -861,7 +893,7 @@ impl Display {
             period_ms = c.period_ns as f64 / 1e6, empty = c.empty, flat = c.flat, lost = c.lost,
             invalid = c.invalid, quads = c.quads, held = c.held,
             pairs = c.pairs, pairs_per_s = f64::from(c.pairs) / seconds, refreshes = ?c.steps, evened = c.evened,
-            gaps = ?c.gaps, gap_most_ms = c.gap_most_ns as f64 / 1e6,
+            new_left_right_both = ?c.new_eyes, gaps = ?c.gaps, gap_most_ms = c.gap_most_ns as f64 / 1e6,
             work_ms = c.work_us as f64 / 1000.0 / f64::from(c.pairs.max(1)),
             "vr.openxr: per second");
         if let Some(pacer) = &self.pacer {
