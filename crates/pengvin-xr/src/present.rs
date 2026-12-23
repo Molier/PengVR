@@ -1102,6 +1102,22 @@ mod tests {
     }
 
     #[test]
+    fn what_the_room_holds_is_found_in_the_eye_shown_before() {
+        let still = [0.0, 0.0, 0.0, 1.0];
+        let yaw = |degrees: f32| [0.0, (degrees.to_radians() / 2.0).sin(), 0.0, (degrees.to_radians() / 2.0).cos()];
+        let eye = Target { image: 0, size: [2000, 1000], tangents: [-1.0, 1.0, 0.5, -0.5], turn: still, ipd_mm: 63.0, lens: false };
+        assert_eq!(seen_before((&eye, still), (&eye, still)), Some([0.0; 2]));
+        // The head turned a degree to the left: what is in the middle now was left of it.
+        let [right, down] = seen_before((&eye, yaw(1.0)), (&eye, still)).unwrap();
+        assert!((right + 17.455).abs() < 0.01 && down.abs() < 0.01, "{right} {down}");
+        // The same turn, told by the eye instead of the title's camera.
+        let turned = Target { turn: yaw(1.0), ..eye };
+        assert_eq!(seen_before((&turned, still), (&eye, still)).map(|[right, _]| right.round()), Some(-17.0));
+        assert_eq!(seen_before((&eye, yaw(10.0)), (&eye, still)), None);
+        assert_eq!(seen_before((&Target { size: [1000, 1000], ..eye }, still), (&eye, still)), None);
+    }
+
+    #[test]
     fn flat_pixel_pitch_matches_the_panel_at_the_centre() {
         for width in [1920, 3072, 3840] {
             let degrees = (screen_width(width, 0.0) / (interface::AWAY * width as f32)).atan().to_degrees();
