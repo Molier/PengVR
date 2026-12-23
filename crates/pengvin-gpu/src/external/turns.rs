@@ -31,8 +31,10 @@ const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 /// A picture older than this is not laid under a new one.
 const STALE: Duration = Duration::from_millis(400);
+/// The finer cut is this much larger than the narrow picture seen straight on: turned aside it covers more of the plane.
+const CUT_ROOM: f32 = 1.12;
 /// The most pixels the finer cut has on a side.
-const BOX_MOST: f32 = 2048.0;
+const CUT_MOST: f32 = 3400.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -294,8 +296,11 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     let base = image(&mut state.base, ctx, source, VK_FORMAT_R16G16B16A16_SFLOAT, storage, "XR gaze camera's picture")?;
     let cfg = settings();
     let box_focal = (cfg.inset_density.clamp(10.0, 60.0).to_degrees()).max(base_focal);
-    let side = 2.0 * (0.5 * cfg.inset_deg.clamp(20.0, 100.0)).to_radians().tan() * box_focal;
-    let cut_size = [(side.min(BOX_MOST) / 8.0).round() as u32 * 8; 2];
+    // All of the narrow picture, not only its middle: after most glances the eyes still are in the old one, and it is
+    // sharp there before the camera has followed.
+    let up = (0.5 * narrow.seen.fov_y).tan();
+    let reach = [up * source[0] as f32 / source[1] as f32, up];
+    let cut_size = reach.map(|half| ((2.0 * CUT_ROOM * half * box_focal).min(CUT_MOST) / 8.0).round() as u32 * 8);
     let cut = image(&mut state.cut, ctx, cut_size, VK_FORMAT_R16G16B16A16_SFLOAT, storage, "XR gaze camera's finer cut")?;
     let tone = image(&mut state.tone, ctx, [TONE_GRID[0] * TONE_GRID[2], TONE_GRID[1]], VK_FORMAT_R16G16B16A16_SFLOAT, storage, "XR gaze camera's tone")?;
     let toned = image(&mut state.toned, ctx, source, VK_FORMAT_R16G16B16A16_SFLOAT, storage, "XR gaze camera's toned picture")?;
@@ -338,15 +343,15 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     run(cmd, pass, views(base.view), &base_push, &groups(source), |_, _| ())?;
 
     // The finer cut lies where the narrow camera of its picture looked.
-    let ahead = middle_of(&to_narrow);
-    let half = 0.5 * cut_size[0] as f32;
+    let ahead = outline_middle(&to_narrow, reach);
+    let half = cut_size.map(|n| 0.5 * n as f32);
     let pass = pipeline(&BOX, BOX_SPV, "VI-XR gaze camera: the finer cut")?;
-    let cut_push = Push { middle: [half - ahead[0] * box_focal, half - ahead[1] * box_focal], focal: box_focal, out_size: pair(cut_size), ..push };
+    let cut_push = Push { middle: [half[0] - ahead[0] * box_focal, half[1] - ahead[1] * box_focal], focal: box_focal, out_size: pair(cut_size), ..push };
     run(cmd, pass, views(cut.view), &cut_push, &groups(cut_size), |_, _| ())?;
     sync::memory_barrier(cmd);
 
     let scale = box_focal / base_focal;
-    let at = std::array::from_fn(|i| 0.5 * source[i] as f32 + ahead[i] * base_focal - half / scale);
+    let at = std::array::from_fn(|i| 0.5 * source[i] as f32 + ahead[i] * base_focal - half[i] / scale);
     let held = vec![
         Arc::clone(&narrow.picture), Arc::clone(&narrow.depth), Arc::clone(&wide_layer.picture), Arc::clone(&wide_layer.depth),
         Arc::clone(&base), Arc::clone(&cut), tone, Arc::clone(&toned),
@@ -371,6 +376,24 @@ fn middle_of(to: &[[f32; 4]; 2]) -> [f32; 2] {
     let [a, b] = to;
     let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
     if c[2] > 0.1 { [c[0] / c[2], -c[1] / c[2]] } else { [0.0; 2] }
+}
+
+/// The middle of what a layer's picture covers in the new camera's plane, tangents right and down; `reach` is half the
+/// picture, tangents of its own.
+fn outline_middle(to: &[[f32; 4]; 2], reach: [f32; 2]) -> [f32; 2] {
+    let [a, b] = to;
+    let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let corner: [f32; 3] = std::array::from_fn(|i| x * reach[0] * a[i] + y * reach[1] * b[i] + c[i]);
+        if corner[2] < 0.1 {
+            return middle_of(to);
+        }
+        for (i, at) in [corner[0] / corner[2], -corner[1] / corner[2]].into_iter().enumerate() {
+            (low[i], high[i]) = (low[i].min(at), high[i].max(at));
+        }
+    }
+    std::array::from_fn(|i| 0.5 * (low[i] + high[i]))
 }
 
 type Densities = (f32, f32, f32, f32, [f32; 2]);
@@ -411,6 +434,24 @@ mod tests {
         // Turned 20 right, then 10 up of that.
         assert!((right - 20f32.to_radians().tan()).abs() < 1e-4, "{right}");
         assert!((down + 10f32.to_radians().tan() / 20f32.to_radians().cos()).abs() < 1e-4, "{down}");
+    }
+
+    #[test]
+    fn the_cut_covers_the_whole_narrow_picture() {
+        let rows = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let ahead = [0.0, 0.0, 0.0, 1.0];
+        let (wide, reach) = (View { rows, position: [0.0; 3] }, [0.7, 0.466]);
+        let seen = |right, up| {
+            let narrow = View { rows: turned(&rows, ahead, Aim { right, up }.on(ahead)), ..wide };
+            outline_middle(&packed(&wide, &narrow).unwrap().0, reach)
+        };
+        assert!(seen(0.0, 0.0).iter().all(|v| v.abs() < 1e-5));
+        // 35 degrees either side, turned 14: from tan(-21) to tan(49), wider away from the middle.
+        let [right, down] = seen(14.0, 0.0);
+        let half = 0.7f32.atan();
+        let sides = [(14f32.to_radians() - half).tan(), (14f32.to_radians() + half).tan()];
+        assert!((right - 0.5 * (sides[0] + sides[1])).abs() < 1e-3 && down.abs() < 1e-5, "{right} {down}");
+        assert!(0.5 * (sides[1] - sides[0]) < 0.7 * CUT_ROOM, "{sides:?}");
     }
 
     #[test]
