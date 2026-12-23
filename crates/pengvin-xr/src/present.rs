@@ -15,7 +15,7 @@ use crate::pacer::{self, Backdrop, Frames, Host, Pacer, QueueLock, Shown, Spaces
 use crate::{G, SessionStateMachine, XrError, frame, host::Binding, input, interface, leave, overlay, session, swapchain, views};
 
 mod between;
-pub use between::{Between, space_between};
+pub use between::Between;
 
 /// The longest side of any image drawn into: the headset's recommended 3036 fits, and a lower view as wide.
 pub const MAX_SIDE: u32 = 3840;

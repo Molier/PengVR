@@ -89,8 +89,7 @@ impl Tween {
     }
 }
 
-/// Whether it is shown now: always, or to compare every other `seconds`, by turns right behind the title's picture and a
-/// good part of a refresh after it.
+/// Whether it is shown now: always, or every other `seconds` to compare.
 fn in_turn(seconds: f32) -> bool {
     if !(seconds > 0.0) {
         return true;
@@ -99,9 +98,7 @@ fn in_turn(seconds: f32) -> bool {
     static SHOWN: AtomicU64 = AtomicU64::new(u64::MAX);
     let turn = (START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() / seconds) as u64;
     if SHOWN.swap(turn, Ordering::Relaxed) != turn {
-        let apart = turn % 4 == 2;
-        pengvin_xr::present::space_between(apart);
-        tracing::info!(shown = turn.is_multiple_of(2), apart, "vr.tween: compared");
+        tracing::info!(shown = turn.is_multiple_of(2), "vr.tween: compared");
     }
     turn.is_multiple_of(2)
 }

@@ -2,8 +2,6 @@
 //! the refresh after that pair's, and shown right behind it, so the title's next pair is not held back.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 /// The images of the picture between, and where the eyes will be then.
 pub struct Between {
@@ -20,17 +18,6 @@ fn amount(refresh_ns: i64, before_ns: i64, now_ns: i64) -> Option<f32> {
     // Longer than five refreshes apart: a stall, after which the last step says little.
     (refresh_ns > 0 && step > 0 && step <= 5 * refresh_ns + refresh_ns / 2).then(|| (refresh_ns as f32 / step as f32).min(1.0))
 }
-
-/// See [`space_between`].
-static APART: AtomicBool = AtomicBool::new(false);
-
-/// Whether the picture between is handed over a good part of a refresh after the title's, instead of right behind it.
-pub fn space_between(apart: bool) {
-    APART.store(apart, Ordering::Relaxed);
-}
-
-/// Of a refresh, between the two when spaced: the runtime's own wait has the rest.
-const APART_OF_REFRESH: f64 = 0.8;
 
 #[derive(Default)]
 pub(super) struct Counted {
@@ -87,12 +74,6 @@ impl Display {
         }
         let Some(frames) = self.frames.as_mut().filter(|frames| frames.machine.should_render()) else { return Ok(()) };
         let start = Instant::now();
-        if APART.load(Ordering::Relaxed)
-            && let Some(ended) = self.ended
-        {
-            let apart = Duration::from_nanos((self.refresh_ns as f64 * APART_OF_REFRESH) as u64);
-            std::thread::sleep(apart.saturating_sub(ended.elapsed()));
-        }
         let state = frame::wait(&mut frames.waiter)?;
         self.tween.wait_us += start.elapsed().as_micros() as u64;
         let _queue = lock();
