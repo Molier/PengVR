@@ -14,6 +14,9 @@ use crate::head::{self, Pose, Rendered};
 use crate::pacer::{self, Backdrop, Frames, Host, Pacer, QueueLock, Shown, Spaces};
 use crate::{G, SessionStateMachine, XrError, frame, host::Binding, input, interface, leave, overlay, session, swapchain, views};
 
+mod between;
+pub use between::Between;
+
 /// The longest side of any image drawn into: the headset's recommended 3036 fits, and a lower view as wide.
 pub const MAX_SIDE: u32 = 3840;
 /// `[vr] test_lens`: a Steam Frame's eyes (left, right, up, down; tangents) and the size it asks for, from its runs.
@@ -304,6 +307,9 @@ pub struct Display {
     pub view_deg: f32,
     /// `[vr] test_lens`: see [`TEST_LENS`].
     pub test_lens: bool,
+    /// The pictures between the title's ([`Between`]).
+    tween_eyes: Option<[Eye; 2]>,
+    tween: between::Counted,
 }
 
 /// A frame for `frame_trace`, tenths of a millisecond: from the frame before to our start, in xrWaitFrame, up to the
@@ -406,6 +412,8 @@ impl Binding {
             eye_scale: 1.0,
             view_deg: 0.0,
             test_lens: false,
+            tween_eyes: None,
+            tween: between::Counted::default(),
         })
     }
 }
@@ -904,6 +912,7 @@ impl Display {
                 gap_most_ms = e.gap_most_us as f64 / 1e3, shown_per_s = f64::from(e.pairs) / seconds, passed = e.passed,
                 shown_gaps = ?e.pair_gaps, shown_gap_most_ms = e.pair_gap_most_us as f64 / 1e3, "vr.pacer: per second");
         }
+        self.report_between();
         if !self.steps.is_empty() {
             tracing::info!(frames = ?std::mem::take(&mut self.steps),
                 "vr.trace: others+wait+images+record+end/period/moved, 0.1 ms");

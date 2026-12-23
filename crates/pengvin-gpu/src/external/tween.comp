@@ -1,0 +1,204 @@
+#version 450
+// VI-XR in-between picture: where the things of the newest frame will be a part of a frame later, from its own depth and
+// motion vectors, forward only. Four stages at the depth's size, one after the other:
+//   FLOW   where each texel goes, the wearer's own turn left out (the eyes' warp has the newest one)
+//   TILES  the nearest and the farthest thing's way in each tile of 16
+//   SOLVE  which texel lands on this one: a fixed point p + way(p) = here, begun from the ways found around; the nearest wins
+//   MEND   places nothing lands on continue the background beside them, mirrored
+// The result is read by late_split.comp (TWEEN): the moved depth, and how far to the side the colour is to be taken.
+// Reprojection by motion vectors, nearest first, with the outline's texels moved by the nearest thing's vector, as in FSR 3's
+// frame interpolation (FidelityFX SDK, MIT); iteration after Bowles et al. 2012. No code of theirs.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D first;  // FLOW: motion vectors. Else what the stage before made
+layout(binding = 1) uniform texture2D depth;  // stored depth
+layout(binding = 2, rgba16f) writeonly uniform image2D dst;
+layout(binding = 3) uniform sampler nearest;
+layout(binding = 4) uniform texture2D tiles;
+layout(binding = 5) uniform texture2D unused;
+layout(push_constant) uniform Push {
+    // This frame's texel to where the wearer's turn alone had it in the frame before, homogeneous.
+    vec4 turn[3];
+    uvec2 size;
+    vec2 scale;     // a stored motion vector to texels, towards where the texel was
+    float amount;   // of a frame's way
+    float limit;    // texels: a longer way is a cut or a fault
+    uint stage;
+    uint inverted;  // stored depth is greater where nearer
+} pc;
+
+const uint FLOW = 0u, TILES = 1u, SOLVE = 2u, MEND = 3u;
+const int TILE = 16;
+const int SEEDS = 19;
+const int ROUNDS = 4;
+const int FAR_LOOK = 24;
+const int CRACK = 2;
+
+shared vec2 seeds[SEEDS];
+shared uint seed_count;
+
+ivec2 held(ivec2 p) { return clamp(p, ivec2(0), ivec2(pc.size) - 1); }
+float nearness(float d) { return pc.inverted != 0u ? d : 1.0 - d; }
+
+void flow(ivec2 p) {
+    ivec2 best = p;
+    float near = -1.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 q = held(p + ivec2(x, y));
+            float d = nearness(texelFetch(depth, q, 0).x);
+            if (d > near) {
+                near = d;
+                best = q;
+            }
+        }
+    }
+    vec4 at = vec4(vec2(p) + 0.5, 1.0, 0.0);
+    vec3 turned = vec3(dot(pc.turn[0], at), dot(pc.turn[1], at), dot(pc.turn[2], at));
+    vec2 before = at.xy + texelFetch(first, best, 0).xy * pc.scale;
+    vec2 way = pc.amount * (turned.xy / turned.z - before);
+    if (!(dot(way, way) <= pc.limit * pc.limit)) {
+        way = vec2(0.0);
+    }
+    imageStore(dst, p, vec4(way, near, nearness(texelFetch(depth, p, 0).x)));
+}
+
+void tile(ivec2 t) {
+    if (any(greaterThanEqual(t * TILE, ivec2(pc.size)))) {
+        return;
+    }
+    vec2 near = vec2(0.0), far = vec2(0.0);
+    float most = -1.0, least = 2.0;
+    for (int y = 0; y < TILE; y += 2) {
+        for (int x = 0; x < TILE; x += 2) {
+            // Every second texel: the flow is already as wide as three.
+            vec4 f = texelFetch(first, held(t * TILE + ivec2(x, y)), 0);
+            if (f.z > most) { most = f.z; near = f.xy; }
+            if (f.z < least) { least = f.z; far = f.xy; }
+        }
+    }
+    imageStore(dst, t, vec4(near, far));
+}
+
+void seed(vec2 v) {
+    for (uint n = 0u; n < seed_count; ++n) {
+        vec2 d = abs(seeds[n] - v);
+        if (d.x + d.y < 0.5) {
+            return;
+        }
+    }
+    seeds[seed_count++] = v;
+}
+
+// The ways a group's texels begin from: those of the nine tiles round it, each once.
+void gather_seeds() {
+    ivec2 here = ivec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy) / TILE, last = (ivec2(pc.size) - 1) / TILE;
+    seed_count = 0u;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec4 t = texelFetch(tiles, clamp(here + ivec2(x, y), ivec2(0), last), 0);
+            seed(t.xy);
+            seed(t.zw);
+        }
+    }
+}
+
+void solve(ivec2 p) {
+    vec2 here = vec2(p) + 0.5, size = vec2(pc.size);
+    float near = -1.0, stored = 0.0;
+    vec2 from = here;
+    for (uint n = 0u; n <= seed_count; ++n) {
+        vec2 way = n == seed_count ? texelFetch(first, p, 0).xy : seeds[n];
+        vec4 f = vec4(0.0);
+        vec2 at = here;
+        float miss = 1e9;
+        bool inside = true;
+        for (int r = 0; r < ROUNDS && miss > 0.01; ++r) {
+            at = here - way;
+            inside = all(greaterThanEqual(at, vec2(0.0))) && all(lessThan(at, size));
+            if (!inside) {
+                break;
+            }
+            f = texelFetch(first, ivec2(at), 0);
+            vec2 off = f.xy - way;
+            miss = dot(off, off);
+            way = f.xy;
+        }
+        if (inside && miss < 0.5 && f.z > near) {
+            near = f.z;
+            stored = f.w;
+            from = here - way;
+        }
+    }
+    // Nothing lands here: MEND's. A stored depth of nothing is the sky's, so the flag is its own.
+    imageStore(dst, p, near < 0.0 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(stored, from - here, 0.0));
+}
+
+void mend(ivec2 p) {
+    vec4 own = texelFetch(first, p, 0);
+    if (own.w > 0.0) {
+        // The farthest thing seen beside it, looking eight ways; the nearer place of two as far.
+        float least = 2.0;
+        ivec2 way = ivec2(0);
+        int away = 0;
+        const ivec2 WAYS[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1));
+        vec4 found = vec4(0.0);
+        for (int n = 0; n < 8; ++n) {
+            for (int r = 1; r <= FAR_LOOK; ++r) {
+                ivec2 q = p + WAYS[n] * r;
+                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(pc.size)))) {
+                    break;
+                }
+                vec4 s = texelFetch(first, q, 0);
+                if (s.w <= 0.0) {
+                    float score = s.x * (1.0 + 0.02 * float(r));
+                    if (score < least) { least = score; way = WAYS[n]; away = r; found = s; }
+                    break;
+                }
+            }
+        }
+        // A crack a few texels wide in one thing that stretches is that thing, not what is behind it.
+        for (int n = 0; n < 8 && least < 2.0; n += 2) {
+            for (int r = 1; r <= CRACK; ++r) {
+                vec4 one = texelFetch(first, held(p + WAYS[n] * r), 0);
+                vec4 two = texelFetch(first, held(p - WAYS[n] * (CRACK + 1 - r)), 0);
+                if (one.w <= 0.0 && two.w <= 0.0 && min(one.x, two.x) > 1.05 * found.x && abs(one.x - two.x) <= 0.1 * one.x) {
+                    imageStore(dst, p, vec4(pc.inverted != 0u ? one.x : 1.0 - one.x, 0.5 * (one.yz + two.yz), 0.0));
+                    return;
+                }
+            }
+        }
+        // As far beyond the edge as this place is before it, if the same thing is there.
+        ivec2 beyond = p + way * 2 * away;
+        vec4 mirror = all(greaterThanEqual(beyond, ivec2(0))) && all(lessThan(beyond, ivec2(pc.size))) ? texelFetch(first, beyond, 0) : vec4(1.0);
+        bool same = mirror.w <= 0.0 && abs(mirror.x - found.x) <= 0.05 * found.x + 1e-5;
+        vec4 taken = same ? mirror : found;
+        own = away == 0 ? vec4(0.0) : vec4(found.x, taken.yz + vec2(way * (same ? 2 * away : away)), 1.0);
+    }
+    imageStore(dst, p, vec4(pc.inverted != 0u ? own.x : 1.0 - own.x, own.yzw));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (pc.stage == SOLVE) {
+        if (gl_LocalInvocationIndex == 0u) {
+            gather_seeds();
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (pc.stage == TILES) {
+        tile(p);
+        return;
+    }
+    if (any(greaterThanEqual(p, ivec2(pc.size)))) {
+        return;
+    }
+    if (pc.stage == FLOW) {
+        flow(p);
+    } else if (pc.stage == SOLVE) {
+        solve(p);
+    } else {
+        mend(p);
+    }
+}

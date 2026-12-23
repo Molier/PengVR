@@ -286,6 +286,7 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         ("external", "e5b9"),
         ("external", "late_split"),
         ("external", "plate"),
+        ("external", "tween"),
         ("external", "inset_motion"),
         ("external", "inset_post"),
         ("external", "hit"),

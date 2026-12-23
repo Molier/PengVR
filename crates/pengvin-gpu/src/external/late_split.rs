@@ -38,6 +38,8 @@ const SBS: u32 = 16;
 /// Set for the headset when `[vr] view_deg` leaves some of the eyes dark.
 const EDGE: u32 = 32;
 const LENS: u32 = 64;
+/// `depth` is `tween.comp`'s field: a picture between two of the title's.
+const TWEEN: u32 = 128;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -267,6 +269,7 @@ fn tally(warped: Result<(Push, maths::Warp, Projection, u32), &'static str>) {
 /// Lets the present draw the headset's pictures with this pass.
 pub fn install_headset() {
     xr::install(record_headset, record_plate, super::inset::finish);
+    xr::install_between(super::tween::record);
 }
 
 /// Called by `external::upscale` after the output is written. Records nothing when off.
@@ -367,7 +370,9 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     push.white = crate::vk::hdr_settings::settings().ui_white;
     let depth = warp.eye.map_or(image.default_view, |eye| eye.depth);
     let plate = warp.eye.and_then(|eye| eye.plate);
-    if plate.is_some() {
+    if warp.eye.is_some_and(|eye| eye.moved) {
+        push.mark |= TWEEN;
+    } else if plate.is_some() {
         push.mark |= KNOWN;
     }
     if warp.eye.is_some() && pengvin_loader::settings::settings().view_deg > 0.0 {

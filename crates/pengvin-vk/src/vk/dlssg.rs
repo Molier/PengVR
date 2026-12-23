@@ -23,6 +23,7 @@ pub mod replay;
 pub mod xefg;
 pub(crate) mod xr_depth;
 pub mod xr_inset;
+pub(crate) mod xr_motion;
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -1110,6 +1111,7 @@ pub fn prepare(
     values: Prepare,
     origin: Option<pengvin_win32::look::Origin>,
 ) {
+    xr_motion::offer(cmd, motion, &values);
     xr_depth::prepare(cmd, depth, values);
     if !generating() {
         if warp_enabled() && !super::framegen::switched_on() {

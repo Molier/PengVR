@@ -1511,6 +1511,12 @@ pengvin_core::section! {
         #[title = "Even pace of pairs"]
         #[help = "Where the title makes about half the headset's rate, a pair that comes one refresh after the last waits one more, so that movement goes in even steps. Used with pacing title."]
         pub steady: bool = false,
+        #[title = "Picture in between"]
+        #[help = "Where the title makes about half the headset's rate, every other refresh shows a picture reckoned forward from the newest one, its depth and its motion, instead of the same one again: what moves is not seen twice. Adds no delay; costs the card a second pair of eyes a frame. Used with pacing title."]
+        pub tween: bool = false,
+        #[title = "Picture in between: compare (seconds)"]
+        #[help = "To judge it in the headset: with it and without in turn, so many seconds each. 0 keeps it on."]
+        pub tween_compare_s: f32 = 0.0,
         #[title = "Trace the headset's frames"]
         #[help = "Logs once a second where every frame's time went: the runtime's calls, our own work, the rest."]
         pub frame_trace: bool = false,
@@ -2627,6 +2633,8 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         test_lens: s.vr.test_lens,
         pacing: s.vr.pacing,
         steady: s.vr.steady,
+        tween: s.vr.tween,
+        tween_compare_s: s.vr.tween_compare_s,
         vr_trace: s.vr.frame_trace,
     }
 }

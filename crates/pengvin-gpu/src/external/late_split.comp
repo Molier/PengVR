@@ -20,7 +20,8 @@ layout(push_constant) uniform Push {
     // The first group of this dispatch: one band of what the lens shows.
     uint first_pair;
     uint mark; // MARK: holes are magenta. KNOWN: there is a plate. DEPTH: shown over the picture. MIRROR: holes
-                // show the background beside them mirrored. SBS: both eyes, side by side. LENS: round, in a dark rim
+                // show the background beside them mirrored. SBS: both eyes, side by side. LENS: round, in a dark rim.
+                // TWEEN: depth and plate are tween.comp's field
     uint max_px;
     uint transfer;
     float k;
@@ -58,6 +59,7 @@ const uint SBS = 16u;
 const uint EDGE = 32u; // the picture ends inside the eye's: over a soft edge
 const float EDGE_SHARE = 0.025; // of the picture's height
 const uint LENS = 64u;
+const uint TWEEN = 128u;
 const float STEP = 1.0;
 const int SLIVER = 3;
 const float SPREAD = 0.75;
@@ -280,6 +282,32 @@ bool gather(vec2 from, int dir, out Part parts[3]) {
     return true;
 }
 
+// Where the colour of a place lies, source pixels: the picture itself was not moved, only its depth (tween.comp).
+vec2 taken(vec2 at) {
+    if ((pc.mark & TWEEN) == 0u) {
+        return at;
+    }
+    vec2 scale = vec2(SOURCE_SIZE) / vec2(DEPTH_SIZE);
+    vec2 p = at / scale + pc.jitter;
+    ivec2 last = ivec2(DEPTH_SIZE) - 1;
+    vec2 own = texelFetch(plate, clamp(ivec2(floor(p)), ivec2(0), last), 0).yz;
+    // Between the four texels round it, those that go the same way.
+    ivec2 corner = ivec2(floor(p - 0.5));
+    vec2 t = p - 0.5 - vec2(corner), sum = vec2(0.0);
+    float weights = 0.0;
+    for (int n = 0; n < 4; ++n) {
+        ivec2 o = ivec2(n & 1, n >> 1);
+        vec2 by = texelFetch(plate, clamp(corner + o, ivec2(0), last), 0).yz;
+        vec2 apart = abs(by - own);
+        if (apart.x + apart.y < 1.0) {
+            float weight = (o.x == 0 ? 1.0 - t.x : t.x) * (o.y == 0 ? 1.0 - t.y : t.y);
+            sum += weight * by;
+            weights += weight;
+        }
+    }
+    return at + (weights > 0.0 ? sum / weights : own) * scale;
+}
+
 vec4 texel(ivec2 at) {
     return texelFetch(colour, ORIGIN + clamp(at, ivec2(0), ivec2(SOURCE_SIZE) - 1), 0);
 }
@@ -358,7 +386,7 @@ vec4 spread(Part part, float y, vec2 scale) {
         vec4 apart = abs(corner_shifts(ivec2(floor(at - 0.5)) + 1) - shift);
         if (n == 0 || all(lessThanEqual(apart, vec4(STEP)))) {
             float weight = 1.0 - abs(float(n)) / 4.0;
-            sum += weight * bilinear((at - pc.jitter) * scale);
+            sum += weight * bilinear(taken((at - pc.jitter) * scale));
             weights += weight;
         }
     }
@@ -615,13 +643,13 @@ void main() {
                 seen = known ? memory : vec4(0.0);
                 vec2 beside = !known && (pc.mark & MIRROR) != 0u ? mirrored(parts[n], from.y) : vec2(0.0);
                 if (beside.y > 0.0) {
-                    seen = beside.y * resample(colour, ORIGIN, ivec2(SOURCE_SIZE), vec2((beside.x - pc.jitter.x) * scale.x, ray.y));
+                    seen = beside.y * resample(colour, ORIGIN, ivec2(SOURCE_SIZE), taken(vec2((beside.x - pc.jitter.x) * scale.x, ray.y)));
                 }
                 if (!known && beside.y < 1.0) {
                     seen += (1.0 - beside.y) * spread(parts[n], from.y, scale);
                 }
             } else {
-                seen = seen_at(at, span);
+                seen = seen_at(taken(at), span);
             }
             c += parts[n].weight * seen;
         }

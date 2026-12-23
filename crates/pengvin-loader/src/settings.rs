@@ -54,6 +54,10 @@ pub struct Settings {
     pub pacing: crate::stereo::Pacing,
     /// `[vr] steady`: an even number of refreshes per pair where the title makes about half the rate.
     pub steady: bool,
+    /// `[vr] tween`: a picture of our own at the refresh between two of the title's.
+    pub tween: bool,
+    /// `[vr] tween_compare_s`.
+    pub tween_compare_s: f32,
     /// `[vr] frame_trace`.
     pub vr_trace: bool,
     pub vr_play: VrPlay,

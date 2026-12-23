@@ -67,6 +67,10 @@ pub fn looked_at(near: f32, far: f32) -> ([f32; 2], Option<f32>) {
 pub struct Pool(Vec<Arc<OwnImage>>);
 
 impl Pool {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
     pub fn get(&mut self, ctx: &'static VkContext, size: [u32; 2], format: VkFormat, usage: VkFlags, what: &str) -> Result<Arc<OwnImage>, String> {
         self.0.retain(|image| image.fits(size, format) || Arc::strong_count(image) > 1);
         if let Some(image) = self.0.iter().find(|image| image.fits(size, format) && Arc::strong_count(image) == 1) {

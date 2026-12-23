@@ -18,6 +18,10 @@ use pengvin_xr::present::{Content, Display, Pair, Work};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+mod tween;
+pub use tween::{Way, install_between};
+use pengvin_xr::present::Between;
+
 pub struct Warp<'a> {
     pub cmd: VkCommandBuffer,
     pub scene: Plane<'a>,
@@ -37,6 +41,8 @@ pub struct Eye {
     pub aside_m: f32,
     /// What is known behind near things: [`Plate::output`] of this frame.
     pub plate: Option<VkImageView>,
+    /// The picture is moved on first: `depth` is a [`Way::field`], which also says where the colour lies.
+    pub moved: bool,
     pub finer: Option<Finer>,
 }
 
@@ -214,12 +220,15 @@ pub(super) struct Resources {
     plates: Plates,
     /// The finished inset: one is enough, the frames follow each other on one queue.
     finished: Option<Arc<OwnImage>>,
+    tween: tween::Tween,
 }
 
 pub(super) struct Frame {
     ctx: &'static VkContext,
     display: MutexGuard<'static, Display>,
     pair: Option<Pair>,
+    /// The picture at the refresh after the pair's, and whether it is drawn.
+    between: Option<(Between, bool)>,
     /// The depth copy's timeline point; a flat picture waits for nothing of ours.
     ready: Option<(VkSemaphore, u64)>,
     recorded: bool,
@@ -323,6 +332,7 @@ impl Resources {
             ctx,
             display,
             pair: Some(pair),
+            between: None,
             ready: taken.as_ref().map(|taken| taken.ready),
             recorded: false,
             point,
@@ -355,10 +365,33 @@ impl Resources {
                         .ok()
                 });
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
-                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer });
-                self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
+                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, moved: false, finer });
+                let drawn = self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
                     record(Warp { cmd, scene, eye, output, target })
-                })
+                });
+                frame.between = match (&drawn, &frame.pair) {
+                    (Ok(()), Some(pair)) => tween::Tween::ask(&mut frame.display, pair, &taken).map(|between| (between, false)),
+                    _ => None,
+                };
+                if let Some((between, ready)) = &mut frame.between {
+                    let made = self.tween.make(ctx, cmd, &taken, between.amount).and_then(|images| {
+                        let field = images[3].view;
+                        self.held[slot].extend(images);
+                        let eye = |sign| Some(Eye { depth: field, values: taken.values, sign, aside_m, plate: Some(field), moved: true, finer });
+                        let [left, right] = between.targets;
+                        self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
+                            record(Warp { cmd, scene, eye, output, target })
+                        })
+                    });
+                    *ready = made.is_ok();
+                    if let Err(error) = made {
+                        static ONCE: OnceLock<()> = OnceLock::new();
+                        if ONCE.set(()).is_ok() {
+                            tracing::warn!(%error, "vr.tween: not drawn");
+                        }
+                    }
+                }
+                drawn
             }
             (Work::Quad(target), taken) => {
                 self.held[slot].extend(taken.map(|taken| Arc::clone(&taken.depth)));
@@ -527,8 +560,15 @@ impl Frame {
 
     fn end(&mut self, submitted: bool) {
         if let Some(pair) = self.pair.take() {
-            let _queue = (!self.display.paced()).then(|| self.ctx.graphics_queue().lock());
-            if let Err(error) = self.display.finish(pair, submitted, self.point) {
+            let queue = (!self.display.paced()).then(|| self.ctx.graphics_queue().lock());
+            let mut ended = self.display.finish(pair, submitted, self.point);
+            drop(queue);
+            if let Some((between, ready)) = self.between.take() {
+                let ctx = self.ctx;
+                let shown = submitted && ready && ended.is_ok();
+                ended = ended.and(self.display.follow(between, shown, || ctx.graphics_queue().lock()));
+            }
+            if let Err(error) = ended {
                 xr_depth::stop();
                 self.display.disable(error);
             }
