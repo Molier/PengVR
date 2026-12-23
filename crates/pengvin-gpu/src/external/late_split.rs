@@ -42,6 +42,10 @@ const PANEL_UI: u32 = 128;
 const UI_SRGB_VIEW: u32 = 256;
 /// The depth is `near_pack.comp`'s, with the near things apart.
 const NEAR: u32 = 512;
+/// Of max_px, for `vr.fresh_background_s`.
+const KEEP: u32 = 0x1000;
+const HELD: u32 = 0x2000;
+const FRESH: u32 = 0x4000;
 // `vr.debug_view`'s are in `view_debug.rs`: of the mark 1024, 2048 and what lies above, of max_px all from 4096 on.
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
@@ -326,7 +330,7 @@ fn try_record(
         .ok_or("no image of our own for the eye")?;
     let depth_view = depth.depth_view.unwrap_or(depth.default_view);
     let eye_view = eye.typed_storage_view().map_err(|_| "no storage view of the eye")?;
-    dispatch(args.cmd, colour.default_view, depth_view, eye_view, [None; 2], &push, &[])?;
+    dispatch(args.cmd, colour.default_view, depth_view, eye_view, [None; 3], &push, &[])?;
     if out.format == VK_E5B9G9R9_UFLOAT {
         let packed = own_image(out.width, out.height, DXGI_R32_UINT, "the packed RGB9E5 output")
             .ok_or("no image for packing RGB9E5")?;
@@ -414,7 +418,18 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     }
     let bands = warp.eye.as_ref().filter(|_| !screen).map_or_else(Vec::new, |eye| shown(eye, &warp.target));
     let finer = warp.eye.and_then(|eye| eye.finer).map(|finer| finer.view);
-    dispatch(warp.cmd, image.default_view, depth, warp.output, [plate, finer], &push, &bands)?;
+    let kept = warp.eye.as_ref().filter(|_| !screen).and_then(|eye| eye.kept);
+    if let Some((_, [right, down])) = kept {
+        push.max_px |= HELD;
+        (push.to_source[0][3], push.to_source[1][3]) = (right, down);
+    }
+    if push.mark & (NEAR | KNOWN) == NEAR | KNOWN && pengvin_loader::settings::settings().fresh_background_s > 0.0 {
+        push.max_px |= FRESH;
+    }
+    if warp.eye.as_ref().is_some_and(|eye| eye.keep) {
+        push.max_px |= KEEP;
+    }
+    dispatch(warp.cmd, image.default_view, depth, warp.output, [plate, finer, kept.map(|(view, _)| view)], &push, &bands)?;
     if debug.bounds() && push.mark & NEAR != 0 {
         view_debug::near_bounds(warp.cmd, depth, warp.output, &view_debug::Near {
             to_source: push.to_source, out: warp.target.size, source, depth: push.depth_size.map(u32::from), jitter: push.jitter,
@@ -663,6 +678,7 @@ pub(super) fn build(spv: &[u8], what: &'static str) -> Result<Pipeline, String> 
         binding(3, VK_DESCRIPTOR_TYPE_SAMPLER),
         binding(4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
         binding(5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
+        binding(6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
     ];
     let dsl_info = VkDescriptorSetLayoutCreateInfo {
         sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -767,14 +783,14 @@ fn dispatch(
     colour: VkImageView,
     depth: VkImageView,
     eye_view: VkImageView,
-    [plate, finer]: [Option<VkImageView>; 2],
+    [plate, finer, kept]: [Option<VkImageView>; 3],
     push: &Push,
     bands: &[[u32; 4]],
 ) -> Result<(), &'static str> {
     let whole = [[0, 0, u32::from(push.out_size[0]).div_ceil(GROUP), u32::from(push.out_size[1]).div_ceil(GROUP)]];
     // Without a plate or a finer box nothing reads what is bound for it.
     let views = [colour, depth, eye_view, plate.unwrap_or(colour), finer.unwrap_or(colour)];
-    run(cmd, pipeline()?, views, push, if bands.is_empty() { &whole } else { bands }, |push, first| push.first = pair(first))
+    run_with(cmd, pipeline()?, views, kept.unwrap_or(colour), push, if bands.is_empty() { &whole } else { bands }, |push, first| push.first = pair(first))
 }
 
 /// Runs a pass over `bands` of groups (x, y, wide, high) with these images: colour, depth, what it writes, and two that
@@ -782,7 +798,20 @@ fn dispatch(
 pub(super) fn run<P: Copy>(
     cmd: VkCommandBuffer,
     p: &Pipeline,
+    views: [VkImageView; 5],
+    push: &P,
+    bands: &[[u32; 4]],
+    at: impl Fn(&mut P, [u32; 2]),
+) -> Result<(), &'static str> {
+    run_with(cmd, p, views, views[0], push, bands, at)
+}
+
+/// [`run`] with the image of the last binding, which only the eyes' warp reads.
+fn run_with<P: Copy>(
+    cmd: VkCommandBuffer,
+    p: &Pipeline,
     [colour, depth, output, more, last]: [VkImageView; 5],
+    kept: VkImageView,
     push: &P,
     bands: &[[u32; 4]],
     at: impl Fn(&mut P, [u32; 2]),
@@ -793,7 +822,7 @@ pub(super) fn run<P: Copy>(
     let push_set = ctx.dev.cmd_push_descriptor_set_khr.ok_or("vkCmdPushDescriptorSetKHR is missing")?;
     let info = |view| VkDescriptorImageInfo { sampler: VK_NULL_HANDLE, imageView: view, imageLayout: VK_IMAGE_LAYOUT_GENERAL };
     let sampler = VkDescriptorImageInfo { sampler: p.sampler, ..info(VK_NULL_HANDLE) };
-    let images = [info(colour), info(depth), info(output), sampler, info(more), info(last)];
+    let images = [info(colour), info(depth), info(output), sampler, info(more), info(last), info(kept)];
     let kinds = [
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -801,8 +830,9 @@ pub(super) fn run<P: Copy>(
         VK_DESCRIPTOR_TYPE_SAMPLER,
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     ];
-    let writes: [VkWriteDescriptorSet; 6] = std::array::from_fn(|n| VkWriteDescriptorSet {
+    let writes: [VkWriteDescriptorSet; 7] = std::array::from_fn(|n| VkWriteDescriptorSet {
         sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         pNext: std::ptr::null(),
         dstSet: VK_NULL_HANDLE,
@@ -855,7 +885,7 @@ mod tests {
         let size = [3072, 2048];
         let flat = flat_push(size, size);
         for sign in [-1.0, 1.0] {
-            let mut eye = xr::Eye { depth: Default::default(), values, sign, aside_m: 0.0, plate: None, finer: None, near: None, gaze: None };
+            let mut eye = xr::Eye { depth: Default::default(), values, sign, aside_m: 0.0, plate: None, finer: None, near: None, gaze: None, keep: false, kept: None };
             let push = screen_push(&eye, size, size);
             assert_eq!(push.to_source, flat.to_source);
             assert_eq!((push.sigma, push.max_px, push.mark, push.box_size), (sign, 12, MIRROR, [0; 2]));

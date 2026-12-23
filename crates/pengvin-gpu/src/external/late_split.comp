@@ -11,6 +11,7 @@ layout(binding = 2, rgba16f) writeonly uniform image2D dst;
 layout(binding = 3) uniform sampler nearest;
 layout(binding = 4) uniform texture2D plate; // plate.comp's, with KNOWN
 layout(binding = 5) uniform texture2D inset; // inset_post.comp's, where BOX_SIZE is not nothing
+layout(binding = 6) uniform texture2D kept; // with HELD: this eye as it was shown last, alpha what of it is a near thing
 layout(push_constant) uniform Push {
     // Two sixteen-bit numbers each: Vulkan promises 128 bytes, and these are all.
     uint out_pair;
@@ -28,7 +29,8 @@ layout(push_constant) uniform Push {
     float sigma;
     float white;
     // Eye pixel centre to source pixel, homogeneous: the eye's rectangle and its turn against the
-    // camera the picture was drawn with (vixr_core::stereo::late_split::eye_homography).
+    // camera the picture was drawn with (vixr_core::stereo::late_split::eye_homography). In the fourth lanes of the first
+    // two: where `kept` has the same place of the hands, pixels right and down of here.
     vec4 to_source[3];
     // What the title's camera was moved by for this frame, depth texels: a texel's sample lies that much
     // before its centre. The upscaled picture does not have it.
@@ -67,6 +69,11 @@ const uint NEAR = 512u; // the depth is near_pack.comp's: near things apart (x, 
 const uint DRAWS = 1024u;
 const uint BOUNDS = 2048u;
 const uint TRACKED = 0x8000u; // of max_px
+// vr.fresh_background_s, of max_px too: the pixel's alpha tells the near things for the next frame; and that next frame,
+// drawn without them, which shows them as they were.
+const uint KEEP = 0x1000u;
+const uint HELD = 0x2000u;
+const uint FRESH = 0x4000u; // the plate is a second or two old at most
 const float STEP = 1.0;
 const int SLIVER = 3;
 const float SPREAD = 0.75;
@@ -430,6 +437,21 @@ bool remembered(vec2 from, float ahead, out vec4 c) {
     ivec2 size = ivec2(DEPTH_SIZE);
     float shift = background;
     bool settled = false;
+    // Fresh, it is believed whatever its depth: the first surface on the eye's way, from near to far.
+    bool fresh = (pc.max_px & FRESH) != 0u;
+    if (fresh) {
+        for (float s = ceil(float(MAX_PX) * to_depth); s >= 0.0 && !settled; s -= 1.0) {
+            ivec2 at = ivec2(floor(vec2(from.x + ahead * s, from.y)));
+            if (at.x < 0 || at.x >= size.x || at.y < 0 || at.y >= size.y) {
+                continue;
+            }
+            float far = texelFetch(plate, at, 0).a;
+            float there = far > 0.0 ? shifts(vec4(far + pc.a)).x : -1e3;
+            settled = abs(there - s) <= 0.75;
+            shift = settled ? there : shift;
+        }
+    }
+    bool found = settled;
     for (int n = 0; n < 4 && !settled; ++n) {
         ivec2 at = ivec2(floor(vec2(from.x + ahead * shift, from.y)));
         if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size))) {
@@ -443,7 +465,7 @@ bool remembered(vec2 from, float ahead, out vec4 c) {
         settled = abs(next - shift) <= 0.25;
         shift = next;
     }
-    if (!settled || abs(shift - background) > max(2.0 * STEP, 0.25 * background)) {
+    if (!settled || (!found && abs(shift - background) > max(2.0 * STEP, 0.25 * background))) {
         return false;
     }
     vec2 at = vec2(from.x + ahead * shift, from.y) - 0.5;
@@ -866,6 +888,12 @@ void main() {
         vec3 tint = clamp(vec3(2.0 * close - 0.6, 1.0 - abs(2.4 * close - 1.2), 1.0 - 2.5 * close), 0.0, 1.0);
         c.rgb = mix(vec3(dot(c.rgb, vec3(0.2126, 0.7152, 0.0722))), tint, 0.4);
     }
+    if ((pc.max_px & HELD) != 0u) {
+        vec2 at = vec2(p) + 0.5 + vec2(pc.to_source[0].w, pc.to_source[1].w);
+        // Its colour is linear light, and whole where something else is seen between the fingers.
+        vec4 held = resample(kept, ivec2(0), ivec2(OUT_SIZE), at);
+        c.rgb = mix(c.rgb, held.rgb, held.a);
+    }
     if ((pc.mark & (DRAWS | BOUNDS)) != 0u) {
         c.rgb = debugged(c.rgb, kinds, near_cover > greatest ? near_at : shown, ray, span);
     }
@@ -873,6 +901,9 @@ void main() {
         // The picture's height across; what lies outside lets the world through.
         float r = length((vec2(p) + 0.5 - 0.5 * vec2(OUT_SIZE)) / (0.5 * float(OUT_SIZE.y)));
         c = vec4(c.rgb * (1.0 - smoothstep(0.90, 0.95, r)), 1.0) * (1.0 - smoothstep(0.985, 1.0, r));
+    }
+    if ((pc.max_px & KEEP) != 0u) {
+        c.a = near_cover;
     }
     imageStore(dst, p, c);
 }

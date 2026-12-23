@@ -45,6 +45,10 @@ pub struct Eye {
     /// Where the wearer looks as this is recorded, tangents of the picture's camera, and whether the headset told it;
     /// only for `vr.debug_view`.
     pub gaze: Option<([f32; 2], bool)>,
+    /// `vr.fresh_background_s`: alpha is to tell the near things, for the next frame.
+    pub keep: bool,
+    /// This frame was drawn without them: this eye as last shown, and where that has them (pixels right and down).
+    pub kept: Option<(VkImageView, [f32; 2])>,
 }
 
 /// A box of the picture there is more of, finished as the title finished the rest.
@@ -225,6 +229,16 @@ pub(super) struct Resources {
     finished: Option<Arc<OwnImage>>,
     /// The colour of a panel's border, for `vr.debug_view`; kept, as frames on their way may read it.
     paint: Option<OwnImage>,
+    kept: Kept,
+    looked: Option<[f32; 4]>,
+}
+
+/// Both eyes as shown just before a frame without the near things, alpha telling those.
+#[derive(Default)]
+struct Kept {
+    images: Option<[Arc<OwnImage>; 2]>,
+    /// The frame, the eyes and which way the title's camera looked.
+    of: Option<(u64, [Target; 2], [f32; 4])>,
 }
 
 pub(super) struct Frame {
@@ -398,32 +412,54 @@ impl Resources {
                         .ok()
                 });
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
-                self.held[slot].extend(taken.near.iter().map(|near| Arc::clone(&near.image)));
+                self.held[slot].extend(taken.near.iter().filter_map(|near| near.image.clone()));
                 static NEAR: AtomicU64 = AtomicU64::new(u64::MAX);
-                let near = taken.near.as_ref().filter(|_| in_turn(settings.near_compare_s, &NEAR, "vr.near_stereo: compared"))
-                    .map(|near| (near.image.view, near.image.size()));
+                let show_near = settings.near_stereo && in_turn(settings.near_compare_s, &NEAR, "vr.near_stereo: compared");
+                let near = taken.near.as_ref().filter(|_| show_near).and_then(|near| near.image.as_ref()).map(|near| (near.view, near.size()));
+                let drawn = taken.head.filter(|_| show_near).map(|(rendered, _)| rendered.drawn);
+                let keep = near.is_some() && drawn.is_some() && taken.near.as_ref().is_some_and(|near| near.keep);
+                let without = taken.near.as_ref().is_some_and(|near| near.image.is_none());
+                let kept = self.kept.of.take().zip(drawn).filter(|_| without).and_then(|((_, before, was), drawn)| {
+                    let images = self.kept.images.as_ref()?;
+                    self.held[slot].extend(images.iter().cloned());
+                    let at = |n: usize, now: &Target| pengvin_xr::present::seen_before((now, drawn), (&before[n], was)).map(|at| (images[n].view, at));
+                    Some([at(0, &left)?, at(1, &right)?])
+                });
+                if without && kept.is_none() {
+                    tracing::info!("vr.fresh_background: a frame without gun and hands was shown as it is");
+                }
+                dlssg::xr_near::say_steady(drawn.is_some_and(|drawn| self.steady(drawn)));
                 let gaze = taken.head.filter(|_| settings.debug_view.bounds()).map(|(rendered, _)| {
                     let (at, age_ms) = pengvin_xr::gaze::in_picture(&rendered, true);
                     (at, age_ms.is_some())
                 });
-                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer, near, gaze });
-                self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
+                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer, near, gaze, keep, kept: kept.map(|kept| kept[usize::from(sign > 0.0)]) });
+                let targets = [(left, eye(-1.0)), (right, eye(1.0))];
+                let keep = drawn.filter(|_| keep).and_then(|drawn| {
+                    let made = self.kept.ready(ctx, cmd, left.size);
+                    made.inspect_err(|error| warn_once(error)).ok().map(|images| {
+                        self.held[slot].extend(images.iter().cloned());
+                        self.kept.of = Some((title_frame, [left, right], drawn));
+                        images
+                    })
+                });
+                self.draw(ctx, cmd, &targets, keep.as_ref(), |target, eye, output| {
                     record(Warp { cmd, scene, ui: None, eye, output, target })
                 })
             }
             (Work::Quad(target), taken) => {
                 self.held[slot].extend(taken.map(|taken| Arc::clone(&taken.depth)));
                 let ui = over.copied().filter(|_| !target.lens && interface.is_none());
-                self.draw(ctx, cmd, &[(target, None)], |target, eye, output| {
+                self.draw(ctx, cmd, &[(target, None)], None, |target, eye, output| {
                     record(Warp { cmd, scene, ui, eye, output, target })
                 })
             }
             (Work::StereoScreen([left, right]), Some(taken)) => {
                 self.held[slot].push(Arc::clone(&taken.depth));
                 let at = |sign| Some(Eye {
-                    depth: taken.depth.view, values: taken.values, sign, aside_m: 0.0, plate: None, finer: None, near: None, gaze: None,
+                    depth: taken.depth.view, values: taken.values, sign, aside_m: 0.0, plate: None, finer: None, near: None, gaze: None, keep: false, kept: None,
                 });
-                self.draw(ctx, cmd, &[(left, at(-1.0)), (right, at(1.0))], |target, eye, output| {
+                self.draw(ctx, cmd, &[(left, at(-1.0)), (right, at(1.0))], None, |target, eye, output| {
                     record(Warp { cmd, scene, ui: over.copied().filter(|_| interface.is_none()), eye, output, target })
                 })
             }
@@ -449,6 +485,12 @@ impl Resources {
         Some(frame)
     }
 
+    /// Whether the title's camera turned less than half a degree since the last frame, looked at in the room.
+    fn steady(&mut self, drawn: [f32; 4]) -> bool {
+        let last = self.looked.replace(drawn);
+        last.is_some_and(|last| last.iter().zip(drawn).map(|(a, b)| a * b).sum::<f32>().abs() > 0.25f32.to_radians().cos())
+    }
+
     /// The frame's inset as the title would have finished it; none where the finished picture has another size.
     fn finish(&mut self, ctx: &'static VkContext, cmd: VkCommandBuffer, slot: usize, scene: Plane<'_>, picture: [u32; 2], inset: &Inset) -> Result<Finer, String> {
         if picture != inset.picture {
@@ -472,6 +514,7 @@ impl Resources {
         ctx: &'static VkContext,
         cmd: VkCommandBuffer,
         targets: &[(Target, Option<Eye>)],
+        keep: Option<&[Arc<OwnImage>; 2]>,
         record: impl Fn(Target, Option<Eye>, VkImageView) -> Result<(), &'static str>,
     ) -> Result<(), String> {
         let made = self.scratch.is_none();
@@ -497,8 +540,12 @@ impl Resources {
             }
             barrier(ctx, cmd, &[]);
         }
-        for &(target, eye) in targets {
+        for (n, &(target, eye)) in targets.iter().enumerate() {
             record(target, eye, scratch.view)?;
+            if let Some(keep) = keep.and_then(|keep| keep.get(n)) {
+                barrier(ctx, cmd, &[]);
+                dlssg::blit(ctx, cmd, (scratch.image, VK_IMAGE_LAYOUT_GENERAL), (keep.image, VK_IMAGE_LAYOUT_GENERAL), target.size);
+            }
             let layout = |from, to| image_barrier(target.image, dlssg::COLOUR, from, to);
             barrier(
                 ctx,
@@ -525,6 +572,27 @@ impl Resources {
             );
         }
         Ok(())
+    }
+}
+
+fn warn_once(error: &str) {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        tracing::warn!(%error, "vr.fresh_background: the eyes cannot be kept");
+    }
+}
+
+impl Kept {
+    fn ready(&mut self, ctx: &'static VkContext, cmd: VkCommandBuffer, size: [u32; 2]) -> Result<[Arc<OwnImage>; 2], String> {
+        if !self.images.as_ref().is_some_and(|images| images[0].size() == size) {
+            // Frames on their way hold the old ones.
+            let make = || OwnImage::new(ctx, size, VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, "XR kept eye").map(Arc::new);
+            self.images = Some([make()?, make()?]);
+        }
+        let images = self.images.clone().unwrap();
+        let fresh: Vec<_> = images.iter().filter_map(|image| image.to_general()).collect();
+        barrier(ctx, cmd, &fresh);
+        Ok(images)
     }
 }
 

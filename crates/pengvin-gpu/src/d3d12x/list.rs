@@ -3171,6 +3171,7 @@ impl CommandList {
         }
         let Some(pso) = self.graphics.pso.take() else { return };
         if view_census::active() { self.note_views(true, &pso, call, None); }
+        if self.near_left_out() { self.graphics.pso = Some(pso); return; }
         let times = if view_near::active() { self.near_times(&pso) } else { 1 };
         for _ in 0..times { self.draw_bound(&pso, mesh, call); }
         self.note_near(&pso, mesh, call);

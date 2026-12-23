@@ -149,5 +149,9 @@ void main() {
         vec2 scale = vec2(pc.source_size) / vec2(pc.size);
         c = vec4(bilinear(at * scale), max(own, FARTHEST));
     }
+    // Pure black is a faded screen, not the world: learned, it stays behind the hands until they move.
+    if (max(max(c.r, c.g), c.b) < 1.0 / 1024.0) {
+        c.a = 0.0;
+    }
     imageStore(dst, p, c);
 }

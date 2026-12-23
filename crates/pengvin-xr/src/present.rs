@@ -143,6 +143,23 @@ pub struct Target {
     pub lens: bool,
 }
 
+/// Where an eye's last picture `before` has what is fixed to the room (the hands, the gun) and lies in the middle of the
+/// eye now: pixels right and down of there. Each with the way the title's camera looked (`Rendered::drawn`). None when the
+/// head turned more than a few degrees between them or the eye changed.
+pub fn seen_before(now: (&Target, [f32; 4]), before: (&Target, [f32; 4])) -> Option<[f32; 2]> {
+    use vixr_core::stereo::orient::{qconj, qrot};
+    if now.0.size != before.0.size || now.0.tangents != before.0.tangents {
+        return None;
+    }
+    let [left, right, up, down] = now.0.tangents;
+    let middle = [(left + right) / 2.0, (up + down) / 2.0];
+    let room = qrot(now.1, qrot(now.0.turn, [middle[0], middle[1], -1.0]));
+    let [x, y, z] = qrot(qconj(before.0.turn), qrot(qconj(before.1), room));
+    let apart = [x / -z - middle[0], y / -z - middle[1]];
+    let whole = z < 0.0 && apart.iter().all(|t| t.abs() < 0.06);
+    whole.then(|| [apart[0] * now.0.size[0] as f32 / (right - left), apart[1] * now.0.size[1] as f32 / (down - up)])
+}
+
 /// The lenses' outlines (XR_KHR_visibility_mask), empty without.
 pub(crate) fn outlines(session: &xr::Session<G>) -> [Vec<[f32; 2]>; 2] {
     if session.instance().exts().khr_visibility_mask.is_none() {

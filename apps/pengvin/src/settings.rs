@@ -1359,6 +1359,9 @@ pengvin_core::section! {
         #[title = "Compare gun and hands (seconds)"]
         #[help = "Shows near_stereo and the view without it in turn, this many seconds each; 0 always shows it."]
         pub near_compare_s: f32 = 0.0,
+        #[title = "Fresh background (seconds)"]
+        #[help = "With near_stereo: this often one frame is drawn without the gun and hands, while the headset goes on showing them, so that what is seen past them is what is there now. 0 never does."]
+        pub fresh_background_s: f32 = 0.0,
         #[title = "Debug view"]
         #[help = "Paints over the headset's picture how it was made. Draws: green is drawn for each eye, untinted is moved over from the middle view, orange is moved over too but nearer than 2.5 m, blue is remembered from earlier frames, magenta is made up. Bounds: yellow is the sharp box and its soft edge, red the place you look at (grey without eye tracking), green the box round the gun and hands, white the edge of the drawn view, blue the edge of flat panels."]
         pub debug_view: pengvin_loader::stereo::DebugView = pengvin_loader::stereo::DebugView::Off,
@@ -2609,6 +2612,7 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         late_split_max_px: s.vr.late_split_max_px,
         near_stereo: s.vr.near_stereo,
         near_compare_s: s.vr.near_compare_s,
+        fresh_background_s: s.vr.fresh_background_s,
         debug_view: s.vr.debug_view,
         camera_fov: s.vr.camera_fov,
         camera_margin_deg: s.vr.camera_margin_deg,
@@ -3038,7 +3042,7 @@ mod tests {
         assert!(loader.inset && loader.inset_gaze && loader.view_deg == 90.0 && loader.eye_density == 27.5 && loader.eye_compare_s == 0.0 && !loader.test_lens);
         assert_eq!(loader.late_split_ipd_mm, 63.0);
         assert_eq!(loader.late_split_max_px, 96);
-        assert_eq!((loader.near_stereo, loader.near_compare_s, loader.debug_view), (false, 0.0, DebugView::Off));
+        assert_eq!((loader.near_stereo, loader.near_compare_s, loader.fresh_background_s, loader.debug_view), (false, 0.0, 0.0, DebugView::Off));
         for (text, want) in [
             ("vr.late_split=eye2", LateSplit::Eye2),
             ("vr.late_split=sbs", LateSplit::Sbs),
@@ -3052,7 +3056,7 @@ mod tests {
             assert_eq!(loader_settings(&child).late_split, want, "{text}");
         }
         let mut settings = Settings::default();
-        for text in ["vr.late_split_holes=mark", "vr.late_split_fill=mirror", "vr.look_beside_mm=42", "vr.inset=false", "vr.inset_deg=40", "vr.inset_gaze=false", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128", "vr.near_stereo=true", "vr.near_compare_s=3", "vr.debug_view=both"] {
+        for text in ["vr.late_split_holes=mark", "vr.late_split_fill=mirror", "vr.look_beside_mm=42", "vr.inset=false", "vr.inset_deg=40", "vr.inset_gaze=false", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128", "vr.near_stereo=true", "vr.near_compare_s=3", "vr.fresh_background_s=2", "vr.debug_view=both"] {
             let flag = Flag::set(text).expect("vr.late_split_* flag parses");
             settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
         }
@@ -3063,7 +3067,7 @@ mod tests {
         assert!(!loader.inset && !loader.inset_gaze && loader.inset_deg == 40.0);
         assert_eq!(loader.late_split_ipd_mm, 70.0);
         assert_eq!(loader.late_split_max_px, 128);
-        assert_eq!((loader.near_stereo, loader.near_compare_s, loader.debug_view), (true, 3.0, DebugView::Both));
+        assert_eq!((loader.near_stereo, loader.near_compare_s, loader.fresh_background_s, loader.debug_view), (true, 3.0, 2.0, DebugView::Both));
     }
 
     #[test]

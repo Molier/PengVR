@@ -10,7 +10,7 @@
 //! What it is lit with is not drawn again: `external::near_stereo` takes the light from the title's own picture.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use pengvin_loader::stereo::LateSplit;
 use pengvin_probe::Mutex;
@@ -38,6 +38,9 @@ static HALF: AtomicU32 = AtomicU32::new(0);
 static LAYER: Mutex<Option<Layer>> = Mutex::new(None);
 static DRAWS: AtomicU64 = AtomicU64::new(0);
 static LOST: AtomicU64 = AtomicU64::new(0);
+/// The frame being recorded goes without its first-person things ([`leave_out`]), and how many draws that were.
+static AWAY: AtomicBool = AtomicBool::new(false);
+static LEFT_OUT: AtomicU32 = AtomicU32::new(0);
 
 /// The depth of a frame's near things, seen from the middle, the left eye and the right.
 #[derive(Clone)]
@@ -69,6 +72,19 @@ pub(crate) fn drawn() -> Option<Layer> {
 pub(crate) fn wanted() -> bool {
     let settings = pengvin_loader::settings::settings();
     settings.near_stereo && settings.openxr && settings.late_split == LateSplit::Sbs
+}
+
+/// Whether the title's next frame is to be drawn without gun and arms, so that what is behind them is seen; returns how
+/// many draws the frame that ends here went without. Said where a frame is upscaled: its geometry is recorded by then, and
+/// the next one's is not.
+pub(crate) fn leave_out(next: bool) -> u32 {
+    AWAY.store(next, Relaxed);
+    LEFT_OUT.swap(0, Relaxed)
+}
+
+/// Layers drawn, draws in them, and draws whose view was not found, since the start.
+pub(crate) fn counts() -> [u64; 2] {
+    [DRAWS.load(Relaxed), LOST.load(Relaxed)]
 }
 
 /// What a draw needs of the list's state.
@@ -134,6 +150,16 @@ impl CommandList {
         self.mesh_batch.invalid = true;
         self.cmd_pushed_pso = 0;
         self.dynamic_dirty |= DYN_VIEWPORT | DYN_SCISSOR | DYN_CULL | DYN_DEPTH_BIAS | DYN_DEPTH_BOUNDS | DYN_STENCIL | DYN_DRAW;
+    }
+
+    /// Whether the draw about to be recorded is a first-person one, in any pass, of a frame that goes without them.
+    #[inline]
+    pub(super) fn near_left_out(&self) -> bool {
+        let out = self.viewports[0].minDepth == NEAR_FROM && self.viewports[0].maxDepth == 1.0 && AWAY.load(Relaxed);
+        if out {
+            LEFT_OUT.fetch_add(1, Relaxed);
+        }
+        out
     }
 
     /// Notes a first-person draw of the G-buffer. One comparison for every other draw.
@@ -232,7 +258,9 @@ impl CommandList {
                 _ => _ = LOST.fetch_add(1, Relaxed),
             }
         }
-        if plans.is_empty() {
+        // Half a gun is worse than none: the rest would stay in the background. A shader's table is known a few frames after
+        // its first draw.
+        if plans.len() < draws.len() {
             return;
         }
         static RECORDINGS: AtomicU64 = AtomicU64::new(0);
