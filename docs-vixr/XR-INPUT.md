@@ -15,9 +15,12 @@ Everything is off by default. What was measured is under [Checked](#checked).
 | `turn_speed_deg` | 120 | smooth turning at full stick, degrees a second |
 | `turn_shade` | 0 | how dark the edge gets while turning smoothly, 0 to 1 |
 | `walk_by_head` | true | left stick ahead walks where the head looks, not where the gun points |
-| `aim_dot` | false | a dot where the title aims |
+| `aim_dot` | false | a small dot where the title aims, in place of its crosshair; none with the gun at an eye |
+| `aim_steady` | 1 | takes the tremor out of the gun hand, 0 to 3 |
+| `aim_lock` | true | steadier the more the title zooms |
+| `scope_lens` | true | a scope's picture is a lens in the 3D world |
 | `aim_pitch_deg` | 0 | tilts the gun against the controller |
-| `two_handed` | false | gripping with the other hand aims along both hands |
+| `two_handed` | false | gripping with the other hand turns a long gun and steadies a pistol |
 | `wheel_by_hand` | false | with a wheel open, the gun hand moved 10 cm points at a slot |
 | `holsters` | false | gripping at hip or shoulder: short takes the gun out or away, held opens the wheel |
 | `left_handed` | false | the left hand has the gun; triggers and shoulders change sides |
@@ -69,7 +72,8 @@ title's look B + hand                 turn of this update = wanted look - look n
 The title presents its interface as a picture of its own. The bytes are copied into a swapchain that names them sRGB,
 and shown as a see-through quad 2 m ahead of where the head was; it glides after the head beyond 29 degrees or 35 cm.
 Menus and loading screens hang in the same place as their background (`flat_quad`). While the hand aims, the middle of
-the picture (a square a tenth of its height, where the title draws its crosshair) hangs on the line of aim instead.
+the picture (a square a tenth of its height, where the title draws its crosshair) hangs on the line of aim instead, or is
+left out when `aim_dot` has a mark of its own there.
 
 ## Log lines, once a second
 

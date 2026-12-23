@@ -872,11 +872,16 @@ impl State {
         let held = free && play.sight && self.holds.unwrap_or(self.armed);
         // As it is drawn, or a tremor would press and let go the title's aim in turn.
         let hand = self.gun.filter(|(at, _)| at.elapsed() < LIVE).map(|(_, hand)| hand).or(hand);
+        // The eye of last time; at first the gun hand's.
+        let usual = match self.pad.eye_side {
+            0.0 => sides(play).0 as f32 - 0.5,
+            side => side,
+        };
         let at = hand.zip(head).filter(|_| held).and_then(|(hand, head)| {
             let trim = play.aim_pitch_deg.to_radians() * 0.5;
             let q = qmul(hand.aim.orientation, [trim.sin(), 0.0, 0.0, trim.cos()]);
             let eyes = (head.position, qrot(head.orientation, [1.0, 0.0, 0.0]));
-            ads::eye_to_sights(eyes, 0.064, hand.aim.position, qrot(q, [0.0, 0.0, -1.0]), qrot(q, [0.0, 1.0, 0.0]))
+            ads::eye_to_sights(eyes, 0.064, usual, hand.aim.position, qrot(q, [0.0, 0.0, -1.0]), qrot(q, [0.0, 1.0, 0.0]))
         });
         let was = self.pad.sights.active;
         let (beside, behind, side) = at.unwrap_or((f32::INFINITY, f32::INFINITY, 0.0));

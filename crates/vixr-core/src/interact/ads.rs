@@ -177,11 +177,15 @@ impl AdsState {
 /// How far the sights of a held gun are over the line of the controller, metres: a guess for all guns.
 pub const SIGHTS_OVER_M: f32 = 0.06;
 
-/// How far the nearer eye is beside the line of a gun's sights, how far behind the hand along it, and which eye it is
+/// By how much nearer the other eye has to be than the usual one, metres: a gun raised between them is meant for that.
+/// In an owner's log 3 of 16 raises went to the other eye, each a step of the picture to the side.
+const OTHER_EYE_M: f32 = 0.03;
+
+/// How far the eye that is meant is beside the line of a gun's sights, how far behind the hand along it, and which eye it is
 /// (-0.5 the left, 0.5 the right); `None` when the
 /// hand is not ahead of the eyes. `head` is the place between the eyes and the way to the right one, `ipd_m` their
-/// distance; `ahead` and `up` are the gun's.
-pub fn eye_to_sights(head: ([f32; 3], [f32; 3]), ipd_m: f32, gun: [f32; 3], ahead: [f32; 3], up: [f32; 3]) -> Option<(f32, f32, f32)> {
+/// distance; `ahead` and `up` are the gun's; `usual` is the eye the wearer aims with.
+pub fn eye_to_sights(head: ([f32; 3], [f32; 3]), ipd_m: f32, usual: f32, gun: [f32; 3], ahead: [f32; 3], up: [f32; 3]) -> Option<(f32, f32, f32)> {
     let dot = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
     let (between, right) = head;
     [-0.5, 0.5]
@@ -192,7 +196,10 @@ pub fn eye_to_sights(head: ([f32; 3], [f32; 3]), ipd_m: f32, gun: [f32; 3], ahea
             let beside = (dot(to, to) - behind * behind).max(0.0).sqrt();
             (behind > 0.04 && beside.is_finite()).then_some((beside, behind, side))
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .min_by(|a, b| {
+            let far = |(beside, _, side): &(f32, f32, f32)| beside + if side * usual < 0.0 { OTHER_EYE_M } else { 0.0 };
+            far(a).total_cmp(&far(b))
+        })
 }
 
 /// Choose which eye to use for scope rendering.
@@ -329,18 +336,21 @@ mod tests {
         let head = ([0.0, 1.6, 0.0], [1.0, 0.0, 0.0]);
         let (ahead, up) = ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]);
         for x in [-0.032, 0.032] {
-            let (beside, behind, side) = eye_to_sights(head, 0.064, [x, 1.54, -0.4], ahead, up).unwrap();
+            let (beside, behind, side) = eye_to_sights(head, 0.064, x, [x, 1.54, -0.4], ahead, up).unwrap();
             assert_eq!(side, 0.5f32.copysign(x));
             assert!(beside < 1e-3 && (behind - 0.4).abs() < 1e-4);
             assert!(AdsState::new().update(beside, behind, SightType::Iron, 0.01));
         }
-        let (beside, behind, _) = eye_to_sights(head, 0.064, [0.2, 1.2, -0.3], ahead, up).unwrap();
+        let (beside, behind, _) = eye_to_sights(head, 0.064, 0.5, [0.2, 1.2, -0.3], ahead, up).unwrap();
         assert!(!AdsState::new().update(beside, behind, SightType::Iron, 0.01));
         // Held up before the face but pointed away.
         let (s, c) = 30f32.to_radians().sin_cos();
-        let (beside, ..) = eye_to_sights(head, 0.064, [0.03, 1.54, -0.4], [s, 0.0, -c], up).unwrap();
+        let (beside, ..) = eye_to_sights(head, 0.064, 0.5, [0.03, 1.54, -0.4], [s, 0.0, -c], up).unwrap();
         assert!(beside > IRON.leave_m);
-        assert!(eye_to_sights(head, 0.064, [0.0, 1.6, 0.3], ahead, up).is_none(), "behind the head");
+        // Between the eyes, a little to the left: the usual eye's; before the left one it is the left one's.
+        let side = |x: f32, usual: f32| eye_to_sights(head, 0.064, usual, [x, 1.54, -0.4], ahead, up).unwrap().2;
+        assert_eq!([side(-0.01, 0.5), side(-0.01, -0.5), side(0.01, -0.5), side(-0.032, 0.5)], [0.5, -0.5, -0.5, -0.5]);
+        assert!(eye_to_sights(head, 0.064, 0.5, [0.0, 1.6, 0.3], ahead, up).is_none(), "behind the head");
     }
 
     #[test]

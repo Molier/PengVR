@@ -656,7 +656,9 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
         if !ours && known.is_none() {
             // The first-person arms can have a handle of their own: near the animated wrist in three poses is held.
             // What hangs on the hand by its own origin (`own` < 0: the phone, a magazine) counts too.
-            if parent == u32::MAX || parent == handle || !(posed.wrist.from_animation(as_given.at) < 0.18) {
+            // A thing hung on by a grip of its own can be long: a bolt-action rifle's origin is 0.33 to 0.44 m from the wrist.
+            let near = if own >= 0 { 0.6 } else { 0.18 };
+            if parent == u32::MAX || parent == handle || !(posed.wrist.from_animation(as_given.at) < near) {
                 return None;
             }
             hold.candidates.retain(|(_, at, _)| at.elapsed() < Duration::from_millis(400));

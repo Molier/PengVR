@@ -777,6 +777,10 @@ From vivr (GTA6 VR, commit `6abf540`, GPL-3.0-or-later), `vivr/src/body.rs`: `co
 From reqlay's fp-drivecam (commit `648513e`, MIT License, Copyright (c) 2026 reqlay), `src/physics.rs`, `src/config.rs`,
 `src/game.rs`: `comfort/vehicle_horizon.rs`.
 
+From cyberpunk-vr-port at `d0b863bac` (MIT License, Copyright (c) 2026 dariulone): the rules and numbers of `motion/gun_hold.rs`,
+from `rust/crates/cvr-rig/src/vrik/two_hand.rs` and `cvr-body/src/hand_filter.rs`. Half the cut-off with both hands there is from
+Amusingdock25's larp-roomscale-vr at `e5931b8` (GPL-3.0), `vr/shoot.rs`, `smooth_dir`.
+
 From cyberpunk-vr-port (commit `f5a2684`, MIT License, Copyright (c) 2026 dariulone): `motion/swim.rs`
 (`rust/crates/cvr-body/src/swim.rs`), `motion/heal.rs` (`rust/crates/cvr-ffi/src/mechanics/vr_healing.rs`).
 

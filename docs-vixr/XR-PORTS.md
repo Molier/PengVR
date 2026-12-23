@@ -11,6 +11,10 @@ What `VI-XR` took from other mods rather than wrote again: where from, which set
 | A gun keeps one hold in the hand, whatever the animation does | `arms` | jokinclown1/gta6-vr-mod `gh_ffq`, egali/larp-vr `place_with_anim_body` | `vixr-core/motion/arm_rig.rs` | unit tests; seen in the title on a simulated headset |
 | The left hand takes the gun where the animation has it | `two_handed` | REFramework `RE8VR.cpp` | `vixr-core/motion/arm_rig.rs`, `apps/pengvin/src/vr_arms.rs` | unit tests; seen in the title on a simulated headset |
 | The picture from the aiming eye while the gun is before it | `sight` | jokinclown1/gta6-vr-mod `bs_frame` | `vixr-play/lib.rs`, `apps/pengvin/src/vr_camera.rs` | seen in the title on a simulated headset |
+| The gun hand's tremor kept out of the aim, more so the more the title zooms | `aim_steady`, `aim_lock` | cyberpunk-vr-port `hand_filter.rs`; half the cut-off with both hands: Amusingdock25/larp-roomscale-vr `smooth_dir`; less prediction for a slow hand: ours | `vixr-core/motion/gun_hold.rs` | unit tests; simulated headset with a trembling hand |
+| The other hand turns a long gun from where it took hold, and only steadies a pistol | `two_handed` | cyberpunk-vr-port `two_hand.rs` | `vixr-core/motion/gun_hold.rs` | unit tests; simulated headset |
+| A scope as a round lens on the line of aim, the 3D world around it | `scope_lens` | the idea: cyberpunk-vr-port `optics.rs`; two views in turn from one camera: ours | `apps/pengvin/src/vr_camera.rs`, `pengvin-xr/present.rs`, `pengvin-xr/overlay.rs` | @LENS@ |
+| The aim's mark at the distance of what is aimed at | `aim_dot` | ours | `pengvin-vk/vk/swapchain/xr.rs`, `pengvin-xr/overlay.rs` | @DEPTH@ |
 | A scope or binoculars on the flat panel at their own zoom | `sight` | jokinclown1/gta6-vr-mod `bino0` | `apps/pengvin/src/vr_camera.rs`, `pengvin-vk/vk/swapchain/xr.rs` | unit test; a scope seen in the title on a simulated headset, binoculars not |
 | The phone and a magazine go with the hand that holds them | `arms` | ours | `apps/pengvin/src/vr_arms.rs` | seen in the title on a simulated headset |
 | A round kicks the drawn gun, by the kind of gun | `arms` | numbers from Half-Life: Alyx; the round from jokinclown1/gta6-vr-mod `hk_fireinfo` | `apps/pengvin/src/vr_shots.rs` | unit tests; seen in the title on a simulated headset |
@@ -22,8 +26,17 @@ What `VI-XR` took from other mods rather than wrote again: where from, which set
 
 Iron sights do not zoom the headset's view: a picture that grows while the head stays still makes people sick, and the
 donor's testers asked for it to go. A scope does, on the flat panel: in the eyes its picture would be a window as small as
-its angle, which magnifies nothing. The title draws no crosshair in it, so `aim_dot`'s dot is in its middle. Two hands on a
-pistol make its kick smaller. The kick moves the drawn gun and never the aim. With
+its angle, which magnifies nothing. With `scope_lens` it is a round lens 40 degrees across on the line of aim instead: three
+of four frames are the scope's, the fourth is the world around it. That needs `pacing = "title"`. The title draws no
+crosshair in a scope, so our dot is in its middle. Two hands on a pistol make its kick smaller.
+
+There is one mark at a time: with `aim_dot` a small dot in place of the title's crosshair, without it the crosshair; none
+with the gun's own sights at an eye or with an empty hand.
+
+The runtime guesses the hands ahead of time by their speed, which makes a tremor larger. So a slow hand is taken as it is and
+only a fast one ahead, and what is left goes through a One-Euro filter whose cut-off falls with the zoom. `vr.aim: shake of
+the gun hand per second` has the tremor of the hand (`now`), of the guess (`ahead`) and of the gun (`held`), degrees rms; with
+`frame_trace` `vr.aim: trace` has every pose. The kick moves the drawn gun and never the aim. With
 `reload_hand` an empty gun stays empty until the reload button is pressed or a magazine is put in.
 
 The log has a line for each round (`vr.shots: a round of the player's`): `off_the_barrel_deg` is how far it goes from the
