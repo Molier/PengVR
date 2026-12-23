@@ -47,11 +47,13 @@
 # late_split_holes = "remember"  # "fill" (background beside a hole), "remember" (what earlier frames showed there; with openxr and head_pose), "mark" (magenta, for counting holes) or "mark_unknown"; default: "fill"
 # late_split_fill = "mirror"     # what is made up where nothing is known: "smear" (the background beside it drawn out along the rows) or "mirror" (continued with its own detail); default: "smear"
 # look_beside_mm = 42            # with late_split_holes = "remember" and head_pose: the title's camera steps this far right and left in turn, to see behind near things while standing still; default: 0, off
+# view_deg = 90                  # with openxr: how much of the headset's height is drawn, degrees; the same pixels over less, so all of it is sharper; 0: all of it; default: 90
+# test_lens = true               # tests without a headset only: the eyes of a Steam Frame, whatever the runtime says; default: false
 # inset = false                  # with openxr, late_split = "sbs" and AMD's upscaler a part of the view is upscaled a second time, finer than the rest; default: true
 # inset_deg = 50                 # how wide that part is, degrees; default: 50
-# inset_density = 23             # how fine, pixels a degree at the middle, at most three times what the title draws; default: 23
+# inset_density = 36             # how fine, pixels a degree at the middle, at most three times what the title draws; default: 36
 # inset_blend_deg = 4            # its soft edge, degrees; default: 4
-# inset_gaze = true              # it goes where the eyes look, where the headset shares that; default: false, the middle
+# inset_gaze = false             # the part stays in the middle; else it goes where the eyes look, where the headset shares that; default: true
 # inset_compare_s = 3            # shows the view with it and without it in turn, seconds each; default: 0, always with it
 # late_split_ipd_mm = 63         # eye distance in millimetres, 0 for the headset's own with openxr; default: 63
 # late_split_max_px = 96         # largest per-eye shift searched, output pixels (max 256); default: 96

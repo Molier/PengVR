@@ -1160,14 +1160,14 @@ pengvin_core::section! {
         #[help = "How wide the finer part is, 20 to 100. Wider costs more."]
         pub inset_deg: f32 = 50.0,
         #[title = "Sharp part's density (pixels a degree)"]
-        #[help = "How fine it is made, at most three times what the title draws. Finer than the headset's own picture (about 18 at eye_scale 1) mostly smooths edges."]
-        pub inset_density: f32 = 23.0,
+        #[help = "How fine it is made, at most three times what the title draws. The headset's own picture holds about 18, and 23 at a view height of 90."]
+        pub inset_density: f32 = 36.0,
         #[title = "Sharp part's soft edge (degrees)"]
         #[help = "Over how much of its border it goes over into the rest."]
         pub inset_blend_deg: f32 = 4.0,
         #[title = "Sharp part follows the eyes"]
         #[help = "Where the headset tracks the eyes and shares it; else, and while the gaze is lost, the part stays in the middle. Needs controllers."]
-        pub inset_gaze: bool = false,
+        pub inset_gaze: bool = true,
         #[title = "Compare the sharp part (seconds)"]
         #[help = "Shows the view with the finer part and without it in turn, this many seconds each; 0 always shows it."]
         pub inset_compare_s: f32 = 0.0,
@@ -1300,8 +1300,8 @@ pengvin_core::section! {
         #[help = "The eyes' pictures' width and height against what the headset asks for, 0.5 to 1. Less costs less, and shows less once it is coarser than the output."]
         pub eye_scale: f32 = 1.0,
         #[title = "View height (degrees)"]
-        #[help = "How much of the headset's height is drawn. The title draws the same number of pixels, so a lower view is sharper everywhere, with a dark soft edge above and below. 0 draws all the headset asks for, about 110."]
-        pub view_deg: f32 = 0.0,
+        #[help = "How much of the headset's height is drawn. The title draws the same number of pixels, so a lower view is sharper everywhere, with a dark soft edge above and below; smaller is sharper. 0 draws all the headset asks for, about 110."]
+        pub view_deg: f32 = 90.0,
         #[title = "Steam Frame lenses on a simulated headset (test)"]
         #[help = "For tests without a headset: the eyes' angles and picture size of a Steam Frame, whatever the runtime says. Wrong in any real headset."]
         pub test_lens: bool = false,
@@ -3080,7 +3080,7 @@ mod tests {
         assert_eq!(loader.late_split_holes, LateSplitHoles::Fill);
         assert_eq!(loader.late_split_fill, LateSplitFill::Smear);
         assert_eq!(loader.look_beside_mm, 0.0);
-        assert!(loader.inset && !loader.inset_gaze);
+        assert!(loader.inset && loader.inset_gaze && loader.view_deg == 90.0 && !loader.test_lens);
         assert_eq!(loader.late_split_ipd_mm, 63.0);
         assert_eq!(loader.late_split_max_px, 96);
         for (text, want) in [
@@ -3096,7 +3096,7 @@ mod tests {
             assert_eq!(loader_settings(&child).0.late_split, want, "{text}");
         }
         let mut settings = Settings::default();
-        for text in ["vr.late_split_holes=mark", "vr.late_split_fill=mirror", "vr.look_beside_mm=42", "vr.inset=false", "vr.inset_deg=40", "vr.inset_gaze=true", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128"] {
+        for text in ["vr.late_split_holes=mark", "vr.late_split_fill=mirror", "vr.look_beside_mm=42", "vr.inset=false", "vr.inset_deg=40", "vr.inset_gaze=false", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128"] {
             let flag = Flag::set(text).expect("vr.late_split_* flag parses");
             settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
         }
@@ -3104,7 +3104,7 @@ mod tests {
         assert_eq!(loader.late_split_holes, LateSplitHoles::Mark);
         assert_eq!(loader.late_split_fill, LateSplitFill::Mirror);
         assert_eq!(loader.look_beside_mm, 42.0);
-        assert!(!loader.inset && loader.inset_gaze && loader.inset_deg == 40.0);
+        assert!(!loader.inset && !loader.inset_gaze && loader.inset_deg == 40.0);
         assert_eq!(loader.late_split_ipd_mm, 70.0);
         assert_eq!(loader.late_split_max_px, 128);
     }

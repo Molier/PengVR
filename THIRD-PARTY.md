@@ -763,3 +763,7 @@ From cyberpunk-vr-port at `f5a2684` (MIT License, Copyright (c) 2026 dariulone),
 `foveated_fsr.rs` and `rust/crates/cvr-gpu/src/foveated_gpu.rs`: the upscaling of a crop with the crop's move in its motion
 vectors and the jump that starts its history anew (`compute_crop_step`), and the crop's field of view. The local linear fit of
 `inset_post.comp` is the method of He, Sun and Tang, "Guided Image Filtering" (2010), written anew.
+
+Showing less of the headset's view so that the same pixels lie closer (`[vr] view_deg`, `crates/vixr-core/src/stereo/camera.rs`) is the
+field of view override of OpenXR-Toolkit (MIT License, Copyright (c) 2021-2022 Matthieu Bucchianeri, Jean-Luc Dupiot - Reality XP), `XR_APILAYER_MBUCCHIA_toolkit/layer.cpp`.
+Nothing is copied.

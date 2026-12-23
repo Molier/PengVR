@@ -188,7 +188,7 @@ const LISTED_STEPS: &[(&str, &[f64], bool)] = &[
     ("display.render_scale", &[0.5, 0.6, 0.67, 0.75, 0.8, 0.9, 1.0], true),
     ("vr.view_deg", &[0.0, 78.0, 84.0, 90.0, 96.0, 102.0], false),
     ("vr.inset_deg", &[30.0, 40.0, 50.0, 60.0, 70.0, 80.0], false),
-    ("vr.inset_density", &[17.0, 19.0, 21.0, 23.0, 25.0, 28.0], false),
+    ("vr.inset_density", &[20.0, 24.0, 28.0, 32.0, 36.0, 42.0], false),
     ("vr.inset_compare_s", &[0.0, 1.0, 2.0, 3.0, 5.0], false),
     ("vr.inset_blend_deg", &[1.0, 2.0, 3.0, 4.0, 6.0, 8.0], false),
     ("vr.height_m", &[-0.3, -0.25, -0.2, -0.15, -0.1, -0.05, 0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3], false),
