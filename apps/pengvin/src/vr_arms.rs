@@ -601,7 +601,7 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
             if s.aiming.is_none_or(|(was, _)| was != aims) || kind != s.shaped {
                 (s.aiming, s.shaped) = (Some((aims, Instant::now())), kind);
             }
-            let mut off = s.off.1;
+            let off = s.off.1;
             if let Some(kind) = kind {
                 let n = s.shapes.iter().position(|(of, _)| *of == kind).unwrap_or_else(|| {
                     s.shapes.truncate(15);
@@ -619,7 +619,6 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
                 }
                 if let Some((on, away)) = shapes.both() {
                     fingers.take(&mut changes, &map, on, away, off);
-                    off = 0.0;
                 }
             }
             fingers.pose(&mut changes, &map, off, pull);

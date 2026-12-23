@@ -207,11 +207,12 @@ pub struct Shapes {
 }
 
 impl Shapes {
-    /// `aiming` for how long the title has been aiming, or not (seconds); its poses glide into each other.
+    /// `aiming` for how long the title has been aiming, or not (seconds). Its poses glide into each other over a second or
+    /// so: the aimed one is always the newest, the carried one is kept, as a reload is carrying too.
     pub fn learn(&mut self, aiming: bool, since_s: f32, shape: impl FnOnce() -> Option<Shape>) {
         let (to, after) = if aiming { (&mut self.aimed, 0.4) } else { (&mut self.carried, 0.8) };
-        if since_s > after && to.is_none() {
-            *to = shape();
+        if since_s > after && (aiming || to.is_none()) {
+            *to = shape().or(to.take());
         }
     }
 
@@ -305,13 +306,15 @@ mod tests {
         let mut taken = all(&poses);
         fingers.take(&mut taken, &map, &shut, &open, 1.0);
         assert!(near(&taken, &poses, 13..17) && near(&taken, &closed, 0..13));
-        // Learnt once each, and only of a settled pose.
+        // The newest aimed one, the first carried one, and none while the title is on its way.
         let mut shapes = Shapes::default();
         shapes.learn(true, 0.1, || Some(shut.clone()));
         shapes.learn(false, 1.0, || Some(open.clone()));
         assert!(shapes.both().is_none());
-        shapes.learn(true, 0.5, || Some(shut.clone()));
-        shapes.learn(true, 0.9, || Some(open.clone()));
+        shapes.learn(true, 0.5, || Some(open.clone()));
+        shapes.learn(true, 0.9, || Some(shut.clone()));
+        shapes.learn(true, 0.9, || None);
+        shapes.learn(false, 2.0, || Some(shut.clone()));
         assert_eq!(shapes.both(), Some((&shut, &open)));
     }
 
