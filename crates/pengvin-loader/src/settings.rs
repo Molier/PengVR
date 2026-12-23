@@ -20,6 +20,8 @@ pub struct Settings {
     /// shown the title's own picture for it. Slow, and nothing in it is made from another picture.
     pub reference: bool,
     pub reference_hold: f32,
+    /// The world stands still between the two eyes' shown pictures.
+    pub reference_still: bool,
     /// A box of the picture upscaled a second time, finer, where the wearer looks; its width and pixels a degree at the
     /// view's middle, its soft edge in degrees, and whether it goes with the eyes.
     pub inset: bool,

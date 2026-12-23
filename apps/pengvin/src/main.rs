@@ -48,6 +48,7 @@ mod tree_lod;
 mod vignette;
 mod vr_arms;
 mod vr_camera;
+mod vr_clock;
 mod vr_comfort;
 mod vr_grips;
 mod vr_place;

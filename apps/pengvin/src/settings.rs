@@ -1335,6 +1335,9 @@ pengvin_core::section! {
         #[title = "Reference: frames an eye"]
         #[help = "How many of the title's frames the camera stays at one eye before that eye's picture is shown, 1 to 32: more lets the upscaler settle, and makes new pairs rarer."]
         pub reference_hold: f32 = 6.0,
+        #[title = "Reference: both eyes the same moment"]
+        #[help = "Holds the title's clock from the left eye's shown picture to the right's, so that moving things are in the same place for both eyes; the world catches up while the camera is at the left eye. Off, the eyes see moments some tenths of a second apart. Needs reference_hold of 4 or more."]
+        pub reference_still: bool = true,
         #[title = "Sharp where you look"]
         #[help = "Upscales a part of the view a second time, finer than the rest: the middle, or where the eyes look with inset_gaze. Needs openxr with late_split sbs, and AMD's upscaler."]
         pub inset: bool = true,
@@ -2598,6 +2601,7 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         look_beside_mm: s.vr.look_beside_mm,
         reference: s.vr.reference,
         reference_hold: s.vr.reference_hold,
+        reference_still: s.vr.reference_still,
         inset: s.vr.inset,
         inset_deg: s.vr.inset_deg,
         inset_density: s.vr.inset_density,

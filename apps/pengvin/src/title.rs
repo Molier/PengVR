@@ -708,6 +708,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::x3d_fixes::install(base, size);
         pengvin_game::task_delete_sync::install(base, size);
         crate::vr_camera::install(base, size);
+        crate::vr_clock::install(base, size);
         crate::vr_arms::install(base, size);
         crate::vr_shots::install(base, size);
         pengvin_game::watchdog::apply_asked(base, size);

@@ -418,17 +418,37 @@ const TAGGED_FEW: u32 = 4;
 /// `[vr] reference`: where the title's next camera stands (`half` the eye distance to a side, the title's metres) and for
 /// which eye: `hold` frames at the left one, then as many at the right one. `None` until tags come through.
 pub fn in_turn(half: f32, hold: f32) -> Option<(f32, Turn)> {
-    static AT: AtomicU32 = AtomicU32::new(0);
     if !(half > 0.0) || TAGGED.load(Ordering::Relaxed) < TAGGED_FEW {
         AT.store(0, Ordering::Relaxed);
         return None;
     }
+    *lock(&TURNED) = Some(Instant::now());
     let turn = turn_at(AT.fetch_add(1, Ordering::Relaxed), hold);
     Some((if turn.right { half } else { -half }, turn))
 }
 
+/// The next frame of [`in_turn`], and when it last gave one.
+static AT: AtomicU32 = AtomicU32::new(0);
+static TURNED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether the title's world is to stand still for the frame it begins now; `None` while no eyes are in turn.
+pub fn world_still(hold: f32) -> Option<bool> {
+    lock(&TURNED).is_some_and(|at| at.elapsed() < CLOCK_STALE).then(|| still_at(AT.load(Ordering::Relaxed), hold))
+}
+
+/// The world moves in the left eye's frames but its first and its last: so both shown frames have the same world also
+/// when the clock runs a frame ahead of the camera or behind it.
+fn still_at(frame: u32, hold: f32) -> bool {
+    let hold = frames(hold);
+    hold >= 4 && !(1..hold - 1).contains(&(frame % (2 * hold)))
+}
+
+fn frames(hold: f32) -> u32 {
+    if hold.is_finite() { hold.round().clamp(1.0, 32.0) as u32 } else { 1 }
+}
+
 fn turn_at(frame: u32, hold: f32) -> Turn {
-    let hold = if hold.is_finite() { hold.round().clamp(1.0, 32.0) as u32 } else { 1 };
+    let hold = frames(hold);
     Turn { right: frame / hold % 2 == 1, show: frame % hold == hold - 1 }
 }
 
@@ -468,6 +488,9 @@ mod tests {
         assert_eq!(turns(1.0), [(l, true), (r, true)].repeat(4));
         assert_eq!(turns(3.0), [(l, false), (l, false), (l, true), (r, false), (r, false), (r, true), (l, false), (l, false)]);
         assert_eq!(turns(f32::NAN), turns(0.0));
+        // Between the left's shown frame (3) and the right's (7) the world stands still, a frame more on both sides.
+        assert_eq!((0..9).map(|n| still_at(n, 4.0)).collect::<Vec<_>>(), [true, false, false, true, true, true, true, true, true]);
+        assert!((0..9).all(|n| !still_at(n, 3.0)));
     }
 
     #[test]
