@@ -58,18 +58,18 @@ cargo test -p vixr-core --offline
 ## Running in VR
 
 Start SteamVR first, then run PengVIn with the VR settings. They live in the `[vr]` table of the config and
-can be given on the command line with `--set`. The set used for the tests above:
+can be given on the command line with `--set`. This set gave the sharpest picture at the same speed so far (`docs-vixr/XR-FOVEA.md`):
 
 ```sh
 pengvin run \
-  --set display.output=3840x2560 --set display.upscaler=fsr4 --set display.upscaler_quality=performance \
+  --set display.output=3072x2048 --set display.upscaler=fsr4 --set display.upscaler_quality=quality \
   --set display.frame_generation=off --set display.vsync=false --set display.hdr=false \
   --set title.first_person=true --set graphics.motion_blur=false --set display.depth_of_field=false \
   --set vr.openxr=on --set vr.late_split=sbs --set vr.late_split_holes=remember --set vr.late_split_fill=mirror \
   --set vr.head_pose=full --set vr.camera_fov=whole --set vr.controllers=true --set vr.aim=hand \
   --set vr.arms=true --set vr.two_handed=true --set vr.sight=true --set vr.reload_hand=true \
   --set vr.steady=true --set vr.steady_view=true --set vr.arms_calm=true \
-  --set vr.inset=true --set vr.inset_deg=50
+  --set vr.view_deg=90 --set vr.inset=true --set vr.inset_deg=50 --set vr.inset_density=36 --set vr.inset_gaze=true
 ```
 
 Controls on the Steam Frame controllers: A to confirm, left stick to walk, left trigger to aim, right
