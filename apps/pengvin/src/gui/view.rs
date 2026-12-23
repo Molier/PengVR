@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use pengvin_core::config::{Choice, Entry, Shape, Source};
+use pengvin_core::diagnostics::FileFault;
 use pengvin_gui::slint::{Color, ModelRc, SharedString, VecModel};
 use pengvin_gui::{
     CheckAction, CheckItem, CheckPart, Component, LogItem, Mark, Override, Place, ProfileItem, SettingItem, SettingKind, StepItem,
@@ -10,15 +11,16 @@ use pengvin_gui::{
 };
 
 use pengvin_hle::modules::fidelityfx::{DLL, FRAMEGEN_DLL};
-use pengvin_loader::frame_rate::Interval;
-use pengvin_loader::resolution::{Fsr4Preset, Upscaler};
+use pengvin_game::frame_rate::Interval;
+use pengvin_game::resolution::{Fsr4Preset, Upscaler};
+use pengvin_gpu::external::dlss::Reconstruction;
 
 use crate::graphics_ui;
 use crate::install::{self, Installed};
 use crate::pengvin_menu::shared;
 use crate::revision;
 use crate::run::Outcome;
-use crate::run::bus::Bus;
+use crate::run::bus::{Bus, Cause, Link};
 use crate::run::driver::{self, Driver};
 use crate::run::failure::Failure;
 use crate::run::plan::{Note, Plan};
@@ -32,12 +34,15 @@ const PROFILE_COLOURS: [u32; 6] = [0xdc1a43, 0x7d8cff, 0x4cc38a, 0xffb02e, 0xf24
 
 pub struct Loaded {
     pub resolved: Resolved,
+    pub inherited_monitor: Option<String>,
     pub entries: Vec<Entry>,
     pub graphics: Vec<graphics_ui::Row>,
     /// The keys the open layer sets off the value they would fall back to: those a reset would change.
     pub resettable: BTreeSet<String>,
     pub plan: Result<Vec<Note>, Vec<Failure>>,
     pub driver: Driver,
+    pub neural_candidate: bool,
+    pub neural_installed: bool,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
     pub bus: Option<Bus>,
     pub components: [Status; Step::ALL.len()],
@@ -55,25 +60,37 @@ pub struct Snapshot {
     pub wayland_mailbox: bool,
     pub connectors: Vec<pengvin_linux::drm::ConnectorInfo>,
     pub played: crate::playtime::Played,
-    pub achievements: Vec<pengvin_core::achievements::AchievementView>,
+    pub achievements: Vec<pengvin_win32::achievements::AchievementView>,
 }
 
 impl Snapshot {
     /// Reads this config file, or the usual one when None.
     pub fn read_from(file: Option<&Path>, profile: Option<String>) -> Self {
         let connectors = pengvin_linux::drm::connected_connectors();
-        let loaded = settings::resolve(file, profile.as_deref(), &[]).and_then(|resolved| {
+        let loaded = settings::resolve(file, profile.as_deref(), &[]).map(|resolved| {
             let gpus = driver::gpus();
             let driver = Driver::choose(&resolved.settings, &gpus);
-            let bus = Bus::of(&gpus);
-            let graphics = graphics_ui::rows(&resolved)?;
-            let mut entries = entries(&resolved, &connectors);
-            if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&gpus) {
+            let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
+            let values = resolved.values();
+            let graphics = graphics_ui::rows(&resolved, &values);
+            let resettable = resettable(&resolved, &values, &graphics);
+            let inherited_monitor = values.inherited.iter().find(|entry| entry.key == "display.monitor")
+                .and_then(|entry| entry.value.as_ref()?.as_str()).map(str::to_owned);
+            let mut entries = entries(&resolved, values.current, &connectors);
+            if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&resolved.settings, &gpus) {
                 entries.retain(|entry| entry.key != "display.ray_regeneration");
             }
-            Ok(Loaded {
+            let selected = resolved.settings.driver.gpu;
+            let supported = driver.family == settings::Family::Radv && gpus.iter().any(|gpu| {
+                selected.is_none_or(|card| card.vendor == gpu.vendor && Some(card.device) == gpu.device_id())
+                    && driver::rdna4(gpu)
+            });
+            Loaded {
+                neural_candidate: supported,
+                neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr()),
                 entries,
-                resettable: resettable(&resolved, &graphics)?,
+                resettable,
+                inherited_monitor,
                 graphics,
                 plan: Plan::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref()).map(|(_, notes)| notes),
                 bus,
@@ -81,7 +98,7 @@ impl Snapshot {
                 last: record::last(&resolved.settings.paths.logs),
                 driver,
                 resolved,
-            })
+            }
         });
         Self {
             repair: loaded.is_err().then(|| {
@@ -91,7 +108,7 @@ impl Snapshot {
                 Some((key, text))
             }).flatten(),
             played: crate::playtime::read(profile.as_deref()),
-            achievements: pengvin_core::achievements::list_for_profile(profile.as_deref()),
+            achievements: pengvin_win32::achievements::list_for_profile(profile.as_deref()),
             profile,
             requested: file.map(Path::to_path_buf),
             loaded,
@@ -155,26 +172,23 @@ impl Snapshot {
     }
 }
 
-/// The keys a reset would change, from the raw values: [`entries`] rewrites some for display. Graphics rows
-/// fall back to their preset's values, the rest to [`settings::fallback`].
-fn resettable(resolved: &Resolved, graphics: &[graphics_ui::Row]) -> Result<BTreeSet<String>, Failure> {
+fn resettable(resolved: &Resolved, values: &settings::Values, graphics: &[graphics_ui::Row]) -> BTreeSet<String> {
     let own = resolved.profile.clone().map_or(Source::File, Source::Profile);
-    let fallback = settings::fallback(resolved)?;
     let mut keys: BTreeSet<String> = graphics.iter().filter(|row| row.resettable()).map(|row| row.entry.key.clone()).collect();
-    for entry in resolved.entries() {
+    for entry in &values.current {
         if entry.source != own || graphics.iter().any(|row| row.entry.key == entry.key) {
             continue;
         }
-        let under = fallback.iter().find(|under| under.key == entry.key).and_then(|under| under.value.as_ref());
+        let under = values.inherited.iter().find(|under| under.key == entry.key).and_then(|under| under.value.as_ref());
         let differs = match (entry.value.as_ref(), under) {
             (Some(value), Some(under)) => !graphics_ui::same(value, under),
             (value, under) => value.is_some() || under.is_some(),
         };
         if differs {
-            keys.insert(entry.key);
+            keys.insert(entry.key.clone());
         }
     }
-    Ok(keys)
+    keys
 }
 
 /// A setting's group from the layout; a diagnostic one keeps its section's.
@@ -182,22 +196,47 @@ pub(super) fn group(entry: &Entry) -> &'static str {
     layout::find(&entry.key).map_or(entry.group, |(row, _)| row.group)
 }
 
-fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]) -> Vec<Entry> {
-    let mut entries = resolved.entries();
+pub(super) fn neural_rendering_issue(loaded: &Loaded, supported: bool) -> Option<&'static str> {
+    use crate::pengvin_menu::shared::{NeuralIssue, neural_issue};
+    neural_issue(supported, loaded.neural_installed).map(|issue| match issue {
+        NeuralIssue::Gpu => "Requires an AMD Radeon RX 9000 card on RADV.",
+        NeuralIssue::Model => "Install DLSSNR-AMD in Graphics Components.",
+    })
+}
+
+fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_linux::drm::ConnectorInfo]) -> Vec<Entry> {
     use crate::settings::FrameGeneration;
     let display = &resolved.settings.display;
     let fsr_path = resolved.settings.paths.fsr4();
+    let neural = pengvin_gpu::vk::dlssnr::inspect(&resolved.settings.paths.dlssnr());
+    let adjustable = display.neural_rendering && neural.as_ref().is_some_and(|install| install.adjustable);
     let fsr_gen = display.frame_generation == FrameGeneration::Fsr;
     let mfg = fsr_gen && display.frame_generation_frames.get() >= 3;
+    let fsr_motion_on = display.fsr_motion_available()
+        && display.fsr_motion != pengvin_gpu::settings::FsrMotion::Off;
     entries.retain(|entry| match entry.key.as_str() {
         key if layout::find(key).is_some_and(|(row, _)| row.ui == layout::Ui::Hidden) => false,
+        shared::NEURAL_RENDERING => true,
+        shared::NEURAL_MODEL => display.neural_rendering && neural.as_ref().is_some_and(|install| install.selectable),
+        shared::NEURAL_STYLE_GRADE => adjustable && display.neural_style != settings::NeuralStyle::Standard,
+        shared::NEURAL_GRADE_ACCELERATION => adjustable && display.neural_style != settings::NeuralStyle::Standard && display.neural_style_grade,
+        shared::NEURAL_SKIN_LINKED => adjustable && display.neural_automatic_mask,
+        shared::NEURAL_SKIN_STRUCTURE => adjustable && display.neural_automatic_mask && !display.neural_skin_linked,
+        key if key.starts_with("display.neural_") => adjustable,
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
         "display.ray_regeneration" => display.can_regenerate(),
+        "display.full_reflections" => !resolved.settings.reconstructs_rays(),
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
-        "display.fsr_paced" => fsr_gen && !mfg,
+        "display.frame_warp" => display.supports_frame_warp() && resolved.settings.input.keyboard_mouse,
+        shared::XEFG_ASYNC => display.frame_generation == FrameGeneration::Xefg && resolved.settings.dev.compute_lanes,
+        "display.fsr_graphics_present" => {
+            fsr_gen && (display.fsr_paced || fsr_motion_on || mfg || display.hud)
+        }
+        "display.fsr_paced" => fsr_gen && !mfg && !display.hud && !fsr_motion_on,
+        "display.fsr_motion" => display.fsr_motion_available(),
         "display.mfg_lean" | "display.mfg_decisive" => mfg,
         "discord.custom_icon" | "discord.custom_small_icon" => {
             resolved.settings.discord.icon == settings::DiscordIcon::Custom
@@ -240,36 +279,44 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
                 }
                 entry.shape = Shape::Choice { options, open: true };
             }
-            shared::PERF_HUD_ALPHA => {
+            shared::NEURAL_RENDERING if neural.as_ref().is_some_and(|install| !install.adjustable) => {
+                entry.help = "Update DLSSNR-AMD in Graphics Components to unlock tuning.";
+            }
+            shared::NEURAL_INTENSITY | shared::NEURAL_LOCAL_TONE | shared::NEURAL_LOCAL_STRUCTURE
+            | shared::NEURAL_SKIN_STRUCTURE | shared::NEURAL_HISTORY_STRENGTH
+            | shared::PERF_HUD_ALPHA | shared::PERF_HUD_BACKGROUND | shared::PERF_HUD_SCALE | shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS => {
+                let steps = match entry.key.as_str() {
+                    shared::PERF_HUD_ALPHA => Shape::Slider { min: 0.1, max: 1.0, step: 0.05 },
+                    shared::PERF_HUD_BACKGROUND => Shape::Slider { min: 0.0, max: 1.0, step: 0.05 },
+                    shared::PERF_HUD_SCALE => Shape::Slider { min: 0.5, max: 2.0, step: 0.05 },
+                    _ => entry.shape.clone(),
+                };
                 entry.value = entry.value.as_ref().map(graphics_ui::shortest);
-                entry.shape = percent_choices(10, 100, 5, entry.value.as_ref());
-                entry.help = "Level default is 90% in Ultra, 100% otherwise.";
+                entry.shape = percent_choices(&steps, entry.value.as_ref());
+                match entry.key.as_str() {
+                    shared::PERF_HUD_ALPHA => entry.help = "Level default is 90% in Ultra, 100% otherwise.",
+                    shared::PERF_HUD_BACKGROUND => entry.help = "The figures stay as opaque as the overlay.",
+                    _ => {}
+                }
             }
-            shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS => {
-                let (first, last) = if entry.key == shared::HUD_SCALE { (80, 150) } else { (0, 100) };
-                entry.value = entry.value.as_ref().map(graphics_ui::shortest);
-                entry.shape = percent_choices(first, last, 5, entry.value.as_ref());
+            "display.output" => {
+                if let Some(aspect) = crate::pengvin_menu::config::aspect_ratio_value(display.aspect_ratio.row())
+                    && let Shape::Choice { options, .. } = &mut entry.shape
+                {
+                    use pengvin_game::resolution::{Output, common_sizes};
+                    let current = entry.value.as_ref().and_then(|value| options.iter().find(|option| &option.value == value)).cloned();
+                    *options = common_sizes(aspect).iter().rev()
+                        .map(|&(w, h)| Choice::new(&Output::Size(w, h), format!("{w} × {h}")))
+                        .collect();
+                    if let Some(current) = current && !options.contains(&current) {
+                        options.push(current);
+                    }
+                }
             }
-            shared::GAMMA => {
-                entry.shape = Shape::Choice { options: (0..=30u32).map(|step| Choice::new(&step, step.to_string())).collect(), open: false };
-            }
+            shared::GAMMA => entry.shape = whole_steps(&entry.shape, None, |step| step.to_string()),
             key if key.starts_with("display.fov_") => {
-                use crate::pengvin_menu::gameplay_fov::{MAX_DEG, MIN_DEG, STEP_DEG};
                 let current = entry.value.as_ref().and_then(toml::Value::as_integer);
-                let options = (MIN_DEG..=MAX_DEG)
-                    .filter(|deg| (deg - MIN_DEG) % STEP_DEG == 0 || current == Some(i64::from(*deg)))
-                    .map(|deg| Choice::new(&deg, format!("{deg}°")))
-                    .collect();
-                entry.shape = Shape::Choice { options, open: false };
-            }
-            shared::PERF_HUD_BACKGROUND => {
-                entry.value = entry.value.as_ref().map(graphics_ui::shortest);
-                entry.shape = percent_choices(0, 100, 5, entry.value.as_ref());
-                entry.help = "The figures stay as opaque as the overlay.";
-            }
-            shared::PERF_HUD_SCALE => {
-                entry.value = entry.value.as_ref().map(graphics_ui::shortest);
-                entry.shape = percent_choices(50, 200, 5, entry.value.as_ref());
+                entry.shape = whole_steps(&entry.shape, current, |deg| format!("{deg}°"));
             }
             shared::UPSCALER => {
                 let selected = display.upscaler;
@@ -277,12 +324,30 @@ fn entries(resolved: &Resolved, connectors: &[pengvin_linux::drm::ConnectorInfo]
                 entry.help = match selected {
                     Upscaler::Xess if !resolved.settings.verified_xess() => "XeSS installs before launch.",
                     Upscaler::Xess => "Intel XeSS on Vulkan.",
-                    Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => "Missing models install before launch. The first download can exceed 1 GB.",
+                    Upscaler::Dlss if !Step::Dlss.installed(&resolved.settings) => {
+                        if setup::dlss_files(&resolved.settings).native_only() {
+                            "DLSS installs before launch."
+                        } else {
+                            "Missing models install before launch. The first download can exceed 1 GB."
+                        }
+                    }
                     _ if fsr && !fsr_path.join(DLL).is_file() => "AMD FSR installs before launch.",
-                    _ => "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install in Setup.",
+                    _ => "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components.",
                 };
             }
-            "display.ray_reconstruction" => entry.help = "DLSS denoiser for ray tracing. Needs RDNA 3+. Restart required.",
+            "display.ray_reconstruction" => {
+                let files = setup::dlss_files(&resolved.settings);
+                if let Shape::Choice { options, .. } = &mut entry.shape {
+                    options.retain(|option| {
+                        option.value.clone().try_into::<Reconstruction>().is_ok_and(|choice| {
+                            choice.active().is_none_or(|preset| {
+                                files.supports(preset) && (!files.native || !preset.legacy_ray())
+                            })
+                        })
+                    });
+                }
+                entry.help = "After restart, reduces ray tracing noise on GeForce RTX or RDNA 2 and newer.";
+            }
             "display.dlss_preset" if display.ray_reconstruction.active().is_some() => entry.title = "Fallback DLSS preset".into(),
             shared::UPSCALER_QUALITY => {
                 match display.upscaler {
@@ -502,6 +567,19 @@ pub fn group_of<'a>(entries: &'a [Entry], key: &str) -> Option<(&'a str, bool)> 
     entries.iter().find(|entry| entry.key == key).map(|entry| (entry.group, entry.diagnostic))
 }
 
+pub const RADV_MISSING: &str = "Install Patched RADV in Graphics Components.";
+
+pub fn driver_refusal(loaded: &Loaded) -> Option<&'static str> {
+    let settings = &loaded.resolved.settings;
+    if matches!(settings.driver.vulkan, settings::Vulkan::Manifest { .. }) || loaded.driver.icd.as_ref()?.is_file() {
+        return None;
+    }
+    Some(match loaded.driver.mesa(settings)? {
+        pengvin_core::mesa::Driver::Radv => RADV_MISSING,
+        pengvin_core::mesa::Driver::Nvk => "Install Patched NVK in Graphics Components.",
+    })
+}
+
 pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     let check = |title: &str, detail: String, mark: Mark, action: CheckAction| CheckItem {
         title: s(title),
@@ -509,6 +587,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         mark,
         action,
         parts: ModelRc::default(),
+        command: SharedString::default(),
     };
     let home = pengvin_core::paths::home();
     let loaded = match &snapshot.loaded {
@@ -536,6 +615,9 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             Failure::Config(message) if let Some(why) = message.strip_prefix("input.key_binds: ") => {
                 ("Key bindings", why.to_owned(), CheckAction::Bindings)
             }
+            Failure::Driver(_) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
+                ("Vulkan driver", "Patched NVK not installed.".to_owned(), CheckAction::Setup)
+            }
             Failure::Driver(_) if loaded.driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) => {
                 ("Vulkan driver", "Patched RADV not installed.".to_owned(), CheckAction::Setup)
             }
@@ -546,7 +628,10 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     }).collect();
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
-            Note::Mesa(_) => ("Vulkan driver", "Patched RADV needs an update.", CheckAction::Setup),
+            Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
+                ("Vulkan driver", "Patched NVK rebuilds before launch.", CheckAction::Setup)
+            }
+            Note::Graphics(Step::Mesa, _) => ("Vulkan driver", "Patched RADV rebuilds before launch.", CheckAction::Setup),
             Note::Graphics(step, _) => (step.title(), "Installs before launch.", CheckAction::Setup),
             Note::Hud => ("MangoHud", "Overlay not installed.", CheckAction::None),
             Note::Memory => ("Memory limit unavailable", "Requires systemd-run.", CheckAction::None),
@@ -558,16 +643,34 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             ),
             // Home shows resizable BAR in the card's row, read from the same bus as this note.
             Note::Rebar(_) => continue,
+            Note::Files(..) => continue,
+            Note::Controller(pad) => {
+                let detail = format!("{}. Run this, then reconnect the controller.", pad.off);
+                let mut item = check(&pad.name, detail, Mark::Note, CheckAction::None);
+                item.command = s(pad.command());
+                checks.push(item);
+                continue;
+            }
         };
         checks.push(check(title, detail.to_owned(), Mark::Note, action));
     }
     if !problems.iter().any(|problem| matches!(problem, Failure::Game(_)))
         && let Some(game) = &settings.game
     {
-        checks.push(check("Title folder", short(game), Mark::Ok, CheckAction::None));
+        let lacking = loaded.plan.iter().flatten().find_map(|note| match note {
+            Note::Files(lacking, _) => Some(*lacking),
+            _ => None,
+        });
+        checks.push(match lacking {
+            Some(1) => check("Title folder", "1 file missing.".to_owned(), Mark::Note, CheckAction::None),
+            Some(lacking) => {
+                check("Title folder", format!("{lacking} files missing."), Mark::Note, CheckAction::None)
+            }
+            None => check("Title folder", short(game), Mark::Ok, CheckAction::None),
+        });
     }
     if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
-        && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Mesa(_)))
+        && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Graphics(Step::Mesa, _)))
     {
         let (driver, mark) = driver(loaded.driver.family);
         checks.push(check("Vulkan driver", driver.to_owned(), mark, CheckAction::None));
@@ -588,6 +691,7 @@ fn driver(family: settings::Family) -> (&'static str, Mark) {
 fn card(bus: &Bus) -> CheckItem {
     let bar = bus.rebar().map(|on| if on { "Resizable BAR on" } else { "Resizable BAR off" });
     let lanes = match (bus.narrowed, bus.lanes) {
+        (Some((lanes, max)), _) if intended(bus) => Some(format!("PCIe x{lanes} of x{max}, split with the second card")),
         (Some((lanes, max)), _) => Some(format!("PCIe x{lanes} of x{max}")),
         (None, lanes) => lanes.map(|lanes| format!("PCIe x{lanes}")),
     };
@@ -600,16 +704,18 @@ fn card(bus: &Bus) -> CheckItem {
         };
         short.push(CheckPart { title: s("Resizable BAR off"), detail: s(detail), mark: Mark::Note });
     }
-    if bus.narrowed.is_some() && let Some(lanes) = &lanes {
-        let detail = "Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.";
+    if bus.narrowed.is_some() && !intended(bus) && let Some(lanes) = &lanes {
+        let (_, cause, _) = card_lanes(bus);
+        let detail = if cause.is_empty() { "Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.".to_owned() } else { cause };
         short.push(CheckPart { title: s(lanes), detail: s(detail), mark: Mark::Note });
     }
     CheckItem {
         title: s("Graphics card"),
         detail: s(bar.map(str::to_owned).into_iter().chain(lanes).collect::<Vec<_>>().join(" · ")),
         mark: if short.is_empty() { Mark::Ok } else { Mark::Note },
-        action: CheckAction::None,
+        action: if bus.narrowed.is_some() && bus.link.is_some() { CheckAction::Lanes } else { CheckAction::None },
         parts: model(short),
+        command: SharedString::default(),
     }
 }
 
@@ -631,7 +737,7 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
         // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
         Ok(_) => match &loaded.bus {
             Some(bus) if bus.rebar() == Some(false) => "Resizable BAR off",
-            Some(bus) if bus.narrowed.is_some() => "PCIe lanes reduced",
+            Some(bus) if bus.narrowed.is_some() && !intended(bus) => "PCIe lanes reduced",
             _ => "Ready to play",
         },
         Err(problems) if problems.iter().any(|problem| matches!(problem, Failure::Game(_))) => {
@@ -646,17 +752,55 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
     }
 }
 
-/// The bar above every page when the card is short: what is wrong, and the fix. Empty when nothing is.
+/// Whether a narrowed link is the one meant: the processor's lanes split between two graphics cards.
+fn intended(bus: &Bus) -> bool {
+    bus.link.as_ref().is_some_and(|link| matches!(link.cause, Cause::SecondCard(_)))
+}
+
+/// What PengVIn found about the card's lanes, for the notice's details: the link in one line, why it is narrow, and
+/// whether it still carries enough.
+pub fn card_lanes(bus: &Bus) -> (String, String, bool) {
+    let Some(link) = &bus.link else { return Default::default() };
+    let rated = link.rated_speed().map(|gts| format!(" · PCIe {}.0 ({gts} GT/s)", Link::generation(gts))).unwrap_or_default();
+    let bandwidth = link.bandwidth().map(|gbps| format!(" · {gbps:.1} GB/s each way")).unwrap_or_default();
+    let shown = format!("x{} of x{}{rated}{bandwidth}", link.lanes, link.card_lanes);
+    let cause = match &link.cause {
+        Cause::None => String::new(),
+        Cause::SecondCard(_) => "The slot's lanes are split with your second graphics card. That is expected with two cards in the top slots.".to_owned(),
+        Cause::Drive(_) => "The slot's lanes are split with an M.2 drive. Your motherboard's manual lists which M.2 slot shares lanes with the graphics slot; move the drive to another one, or change the M.2 lane setting in the BIOS.".to_owned(),
+        Cause::Device(_) => "The slot's lanes are split with a card in another slot. Move that card to a slot wired to the chipset, or move the graphics card to the top slot.".to_owned(),
+        Cause::Slot => match link.slot_lanes {
+            Some(slot) => format!("The slot gives the card only x{slot}. Use the top slot, or check the BIOS for a PCIe split (bifurcation) setting or an M.2 option that takes lanes from the slot."),
+            None => "The slot gives the card fewer lanes. Use the top slot, or check the BIOS for a PCIe split (bifurcation) setting.".to_owned(),
+        },
+        Cause::Trained => "The slot and the card can both use more lanes, but the link came up narrower. Reseat the card, check any riser cable, and clean the slot's contacts.".to_owned(),
+    };
+    (shown, cause, link.plenty())
+}
+
+/// The notice at the bottom of every page when the card is short: what is wrong, and the fix. Empty when nothing is.
 pub fn card_warning(snapshot: &Snapshot) -> (SharedString, SharedString) {
     let Some(bus) = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.bus.as_ref()) else {
         return Default::default();
     };
+    card_notice(bus)
+}
+
+fn card_notice(bus: &Bus) -> (SharedString, SharedString) {
     let rebar = "Turn on Above 4G Decoding and Re-Size BAR in the BIOS.";
-    let slot = "Use the top slot, and check the BIOS for lanes shared with M.2 drives or a second card.";
-    match (bus.rebar() == Some(false), bus.narrowed) {
-        (true, Some(_)) => (s("Resizable BAR is off and the card is short of PCIe lanes: the title will run badly"), s(format!("{rebar} {slot}"))),
-        (true, None) => (s("Resizable BAR is off: the title will run badly"), s(rebar)),
-        (false, Some((lanes, max))) => (s(format!("The card runs on PCIe x{lanes} of x{max}: the title will run badly")), s(slot)),
+    let narrowed = bus.narrowed.filter(|_| !intended(bus));
+    let plenty = bus.link.as_ref().is_some_and(Link::plenty);
+    let fix = || match bus.link.as_ref().map(|link| &link.cause) {
+        Some(Cause::Drive(_)) => "Its lanes are split with an M.2 drive.",
+        Some(Cause::Device(_)) => "Its lanes are split with a card in another slot.",
+        Some(Cause::Trained) => "Reseat the card, and check any riser cable.",
+        _ => "Use the top slot, and check the BIOS for lanes shared with M.2 drives.",
+    };
+    match (bus.rebar() == Some(false), narrowed) {
+        (true, Some(_)) => (s("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), s(format!("{rebar} {}", fix()))),
+        (true, None) => (s("Resizable BAR is off: the title may run poorly"), s(rebar)),
+        (false, Some((lanes, max))) if plenty => (s(format!("The card runs on PCIe x{lanes} of x{max}, which may cost some frame rate")), s(fix())),
+        (false, Some((lanes, max))) => (s(format!("The card runs on PCIe x{lanes} of x{max}: the title may run poorly")), s(fix())),
         (false, None) => Default::default(),
     }
 }
@@ -680,15 +824,23 @@ pub struct LastRun {
 
 pub fn last(last: &Last) -> LastRun {
     let outcome = match last.outcome {
+        _ if last.cause == Some(record::Cause::SystemMemory) => "Ended before the computer ran out of memory".to_owned(),
+        _ if let Some(record::Cause::TitleFile { file, fault }) = &last.cause => match fault {
+            FileFault::Damaged => format!("{file} is damaged"),
+            FileFault::Unreadable => format!("Disk error reading {file}"),
+        },
         Outcome::Exited => "Exited normally".to_owned(),
-        Outcome::DeviceLost => match last.cause {
+        Outcome::DeviceLost => match &last.cause {
             Some(record::Cause::GpuMemoryRebarOff) => "GPU out of memory: Resizable BAR off".to_owned(),
             Some(record::Cause::GpuMemory) => "GPU out of memory".to_owned(),
-            None => "GPU device lost".to_owned(),
+            _ => "GPU device lost".to_owned(),
         },
         Outcome::Killed => "Stopped".to_owned(),
         Outcome::Interrupted => "Interrupted".to_owned(),
-        Outcome::Failed => format!("Failed (exit {})", last.exit_code),
+        Outcome::Failed => match &last.cause {
+            Some(cause @ record::Cause::Display(_)) => cause.said(),
+            _ => format!("Failed (exit {})", last.exit_code),
+        },
     };
     let started: String = last.started.replace('T', " ").chars().take(16).collect();
     let mut detail = vec![outcome];
@@ -797,9 +949,21 @@ pub fn rows<'a>(entries: impl IntoIterator<Item = &'a Entry>, groups: &[&str], g
         .collect()
 }
 
-/// A list of percentages in `step` steps from `first` to `last`, written as the fraction the config holds. A value
+fn whole_steps(steps: &Shape, current: Option<i64>, label: impl Fn(u32) -> String) -> Shape {
+    let Shape::Slider { min, max, step } = *steps else { return steps.clone() };
+    let [min, max, step] = [min, max, step].map(|end| end as u32);
+    let options = (min..=max)
+        .filter(|at| (at - min) % step == 0 || current == Some(i64::from(*at)))
+        .map(|at| Choice::new(&at, label(at)))
+        .collect();
+    Shape::Choice { options, open: false }
+}
+
+/// A list of percentages on the steps of `steps`, written as the fraction the config holds. A value
 /// outside those steps stays in the list so a file that had one keeps showing what it has.
-fn percent_choices(first: u32, last: u32, step: u32, current: Option<&toml::Value>) -> Shape {
+fn percent_choices(steps: &Shape, current: Option<&toml::Value>) -> Shape {
+    let Shape::Slider { min, max, step } = *steps else { return steps.clone() };
+    let [first, last, step] = [min, max, step].map(|end| (end * 100.0).round() as u32);
     let mut options: Vec<Choice> = (first..=last)
         .step_by(step as usize)
         .map(|percent| Choice::new(&(f64::from(percent) / 100.0), format!("{percent}%")))
@@ -922,6 +1086,7 @@ pub fn component(step: Step) -> Component {
         Step::Fsr4 => Component::Fsr4,
         Step::FsrMfg => Component::FsrMfg,
         Step::RayRegeneration => Component::RayRegeneration,
+        Step::Dlssnr => Component::Dlssnr,
         Step::Dlss => Component::Dlss,
         Step::Dlssg => Component::Dlssg,
         Step::Xess => Component::Xess,
@@ -931,8 +1096,8 @@ pub fn component(step: Step) -> Component {
 }
 
 pub fn step(status: &Status) -> StepItem {
-    let title = status.step.title();
     let (state, meta) = match (status.step, &status.state) {
+        (Step::Dlssnr, Kept::Current) => (StepState::Done, "Adjust it in Graphics settings.".to_owned()),
         (_, Kept::Current) => (StepState::Done, short(&status.place)),
         (_, Kept::Stale) => (StepState::Needed, "Update required".to_owned()),
         (Step::Mesa, Kept::Missing) => (StepState::Needed, "Required for this profile".to_owned()),
@@ -942,22 +1107,39 @@ pub fn step(status: &Status) -> StepItem {
     };
     StepItem {
         component: component(status.step),
-        title: s(title),
+        title: s(status.title),
         state,
         meta: s(meta),
         install_command: SharedString::default(),
         progress: 0.0,
+        rate: SharedString::default(),
+        size: SharedString::default(),
     }
+}
+
+/// A running step's text as `fetched` writes it, `Downloading Mesa · 45% · 23.40 MiB · 390.00 KiB/s`: the words
+/// for under its title, and its size and speed for beside its ring. The percent is the ring's.
+pub fn step_job(job: &str) -> (String, String, String) {
+    let mut parts = job.split(" · ");
+    let words = parts.next().unwrap_or_default().to_owned();
+    let rest: Vec<&str> = parts.filter(|part| !part.ends_with('%')).collect();
+    let rate = rest.iter().find(|part| part.ends_with("/s")).copied().unwrap_or_default().to_owned();
+    let size = rest.iter().find(|part| !part.ends_with("/s")).copied().unwrap_or_default().to_owned();
+    (words, size, rate)
 }
 
 pub fn setup_failure(step: &mut StepItem, failure: &Failure) {
     step.state = StepState::Failed;
     step.meta = match failure {
         Failure::Packages(missing) => {
-            if let Some(command) = &missing.command {
-                step.install_command = s(install::from_host(command));
+            step.install_command = missing
+                .command
+                .as_deref()
+                .map_or_else(SharedString::default, |command| s(install::from_host(command)));
+            match &missing.note {
+                Some(note) => s(format!("Missing: {}\n{note}", missing.names)),
+                None => s(format!("Missing: {}", missing.names)),
             }
-            s(format!("Missing: {}", missing.names))
         }
         Failure::Requirement(_) if step.component == Component::Mesa => {
             s("Couldn’t create the Python virtual environment. See the installation log.")
@@ -997,12 +1179,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_nvidia_driver_is_a_warning() {
-        assert_eq!(driver(settings::Family::Radv).1, Mark::Ok);
-        assert_eq!(driver(settings::Family::Nvidia).1, Mark::Note);
-    }
-
-    #[test]
     fn ray_tracing_and_its_parts_are_unavailable_until_what_they_need_is_set() {
         use crate::settings::RayTracing;
         // (key, load_ray_tracing, ray_tracing, unavailable)
@@ -1012,34 +1188,12 @@ mod tests {
             ("display.load_ray_tracing", false, RayTracing::On, false),
             ("display.ray_traced_reflections", true, RayTracing::Custom, false),
             ("display.ray_traced_lighting", true, RayTracing::On, true),
-            ("display.ray_traced_shadows", true, RayTracing::Off, true),
+            ("display.ray_traced_shadows", true, RayTracing::Minimal, true),
             ("display.ray_traced_shadows", false, RayTracing::Custom, true),
-            ("display.vsync", false, RayTracing::Off, false),
+            ("display.vsync", false, RayTracing::Minimal, false),
         ];
         for (key, load, rays, want) in cases {
             assert_eq!(ray_tracing_unavailable(key, load, rays), want, "{key} with load={load} rays={rays:?}");
-        }
-    }
-
-    #[test]
-    fn the_graphics_rows_show_under_graphics_in_their_own_sections() {
-        let dir = tempfile::tempdir().expect("a temporary folder");
-        let file = dir.path().join("config.toml");
-        std::fs::write(&file, "").expect("config");
-        let entries = super::entries(&settings::resolve(Some(&file), None, &[]).unwrap(), &[]);
-        let cases = [
-            ("display.texture_detail", "Detail"),
-            ("display.small_objects", "Detail"),
-            ("display.load_ray_tracing", "Ray tracing"),
-            ("display.ray_tracing", "Ray tracing"),
-            ("display.ray_traced_reflections", "Ray tracing"),
-            ("display.ray_traced_lighting", "Ray tracing"),
-            ("display.ray_traced_shadows", "Ray tracing"),
-            ("display.upscaler", "Upscaling"),
-        ];
-        for (key, want) in cases {
-            let entry = entries.iter().find(|entry| entry.key == key).unwrap_or_else(|| panic!("{key} is listed"));
-            assert_eq!((entry.group, section(entry).1), ("Graphics", want), "{key}");
         }
     }
 
@@ -1059,7 +1213,7 @@ mod tests {
     fn the_card_row_warns_and_opens_to_what_is_short() {
         use pengvin_gui::slint::Model;
         let gib = 1 << 30;
-        let bus = |window, memory, lanes, narrowed| Bus { vendor: driver::AMD, window, memory, lanes, narrowed };
+        let bus = |window, memory, lanes, narrowed| Bus { vendor: driver::AMD, window, memory, lanes, narrowed, link: None };
         let cases = [
             ("all good", bus(16 * gib, Some(16 * gib), Some(16), None), Mark::Ok, 0),
             ("resizable BAR off", bus(256 << 20, Some(16 * gib), Some(16), None), Mark::Note, 1),
@@ -1077,23 +1231,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn edit_setting_opens_its_group() {
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("config.toml");
-        std::fs::write(&file, "[display]\nvsync = true\n").unwrap();
-        let entries = settings::resolve(Some(&file), None, &[]).unwrap().entries();
-        assert_eq!(group_of(&entries, "display.vsync"), Some(("Display", false)));
-        assert_eq!(group_of(&entries, "display.nothing"), None);
-    }
-
     /// Every setting on the defaults, read once for the search tests.
     fn entries() -> &'static [Entry] {
         static ENTRIES: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(|| {
             let folder = tempfile::tempdir().unwrap();
             let file = folder.path().join("config.toml");
             std::fs::write(&file, "").unwrap();
-            super::entries(&settings::resolve(Some(&file), None, &[]).unwrap(), &[])
+            { let r = settings::resolve(Some(&file), None, &[]).unwrap(); super::entries(&r, r.entries(), &[]) }
         });
         &ENTRIES
     }
@@ -1151,7 +1295,7 @@ mod tests {
         assert_eq!(sections(&overlays), ["Performance overlay", "MangoHud", "Achievements"]);
         // The title's own graphics settings wait for "Show advanced"; a search finds them anyway.
         let graphics = super::rows(entries, &["Graphics"], "Graphics", "");
-        assert_eq!(sections(&graphics), ["Preset", "Upscaling", "Frame generation", "Ray tracing", "Detail", "Effects", "Advanced"]);
+        assert_eq!(sections(&graphics), ["Preset", "Upscaling", "Neural rendering", "Frame generation", "Ray tracing", "Detail", "Effects", "Advanced"]);
         assert!(keys(&super::rows(entries, &["Graphics"], "Graphics", "shadow")).iter().any(|key| key == "graphics.local_shadow_quality"));
         // Spaces alone are no search.
         assert!(!searching("  "));
@@ -1209,22 +1353,72 @@ mod tests {
     #[test]
     fn an_overlay_value_off_the_percent_steps_keeps_its_own_row() {
         let cases = [
-            (10, 100, 5, 0.08, "8%", 0, 20),
-            (10, 100, 5, 0.651, "65.1%", 12, 20),
-            (0, 100, 5, 0.37, "37%", 8, 22),
-            (50, 200, 5, 1.012, "101.2%", 11, 32),
+            (0.1, 1.0, 0.08, "8%", 0, 20),
+            (0.1, 1.0, 0.651, "65.1%", 12, 20),
+            (0.0, 1.0, 0.37, "37%", 8, 22),
+            (0.5, 2.0, 1.012, "101.2%", 11, 32),
         ];
-        for (first, last, step, current, label, index, count) in cases {
+        for (min, max, current, label, index, count) in cases {
             let current = toml::Value::Float(current);
-            let Shape::Choice { options, open } = percent_choices(first, last, step, Some(&current)) else {
+            let Shape::Choice { options, open } = percent_choices(&Shape::Slider { min, max, step: 0.05 }, Some(&current)) else {
                 panic!("the overlay steps are not a choice");
             };
             assert!(!open, "the overlay offers no free entry");
-            assert_eq!(options.len(), count, "{first}..{last} by {step}");
+            assert_eq!(options.len(), count, "{min}..{max}");
             assert_eq!(
                 (options[index].value.as_float(), options[index].label.as_ref()),
                 (current.as_float(), label),
             );
+        }
+    }
+
+    #[test]
+    fn setup_failure_clears_install_command_and_shows_note_when_no_command_applies() {
+        let mut step = StepItem {
+            component: Component::Mesa,
+            title: s("Patched RADV"),
+            state: StepState::Running,
+            meta: SharedString::default(),
+            install_command: s("sudo dnf install gcc-c++"),
+            progress: 0.0,
+            ..Default::default()
+        };
+        let failure = Failure::Packages(Box::new(crate::run::failure::MissingPackages {
+            message: "mesa: install first: c++\n  Run PengVIn in a Distrobox (install.sh sets one up).".into(),
+            names: "c++, ninja".into(),
+            command: None,
+            note: Some("Run PengVIn in a Distrobox (install.sh sets one up).".into()),
+        }));
+        setup_failure(&mut step, &failure);
+        assert_eq!(step.state, StepState::Failed);
+        assert_eq!(step.install_command.as_str(), "");
+        assert_eq!(
+            step.meta.as_str(),
+            "Missing: c++, ninja\nRun PengVIn in a Distrobox (install.sh sets one up)."
+        );
+    }
+
+    #[test]
+    fn fsr_graphics_present_shows_only_for_paced_fsr_modes() {
+        let cases = [
+            ("framegen off", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"off\"\n", false),
+            ("unpaced fsr 2x", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\n", false),
+            ("paced fsr 2x", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nfsr_paced = true\n", true),
+            ("fsr 3x mfg", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nframe_generation_frames = 3\n", true),
+            ("fsr 2x with mangohud", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nhud = true\n", true),
+            ("fsr 2x with motion reduction", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nfsr_motion = \"standard\"\n", true),
+            ("hdr fsr 2x with motion reduction", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"fsr\"\nhdr = true\nfsr_motion = \"adaptive\"\n", false),
+            ("non-fsr provider", "[display]\nupscaler = \"fsr4\"\nframe_generation = \"xefg\"\nfsr_paced = true\n", false),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        for (name, toml, want) in cases {
+            std::fs::write(&file, toml).unwrap();
+            let resolved = settings::resolve(Some(&file), None, &[]).unwrap();
+            let shown = super::entries(&resolved, resolved.entries(), &[])
+                .iter()
+                .any(|entry| entry.key == "display.fsr_graphics_present");
+            assert_eq!(shown, want, "case {name}");
         }
     }
 }

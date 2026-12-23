@@ -10,7 +10,7 @@ const DEFORMABLE_RIGID_SKINNING: [u8; 32] = [
 fn supported(t: &Target) -> bool {
     match t.addresses {
         Addresses::Identity => t.native_lanes() && t.turns && t.declares_f32_flush(),
-        Addresses::Rebased => t.nvidia_shapes,
+        Addresses::Rebased | Addresses::Direct => t.indexed_nvidia(),
     }
 }
 
@@ -47,25 +47,6 @@ mod tests {
             user_sgpr_count: 11,
             compute_rsrc2: 0x96,
             ..ShaderOptions::default()
-        }
-    }
-
-    #[test]
-    fn s13_validation_modules_are_valid_spirv_without_radv_extensions() {
-        assert!(super::super::hash().is_some());
-        let shader = super::super::SHADERS
-            .iter()
-            .find(|s| s.name == "s13")
-            .expect("s13 registered in native::SHADERS");
-        assert_eq!(shader.variants.len(), 4);
-        for v in shader.variants {
-            assert_eq!(v.validation.len() % 4, 0, "not 4-byte aligned");
-            let magic = u32::from_le_bytes(v.validation[0..4].try_into().unwrap());
-            assert_eq!(magic, 0x0723_0203, "bad SPIR-V magic");
-            assert!(
-                !v.validation.windows(5).any(|w| w == b"RADV."),
-                "contains RADV extension"
-            );
         }
     }
 

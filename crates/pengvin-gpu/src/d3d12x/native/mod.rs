@@ -15,11 +15,13 @@ enum Architecture {
 
 impl Architecture {
     fn of(target: &Target) -> Option<Self> {
-        if !target.fast_shaders {
+        if !target.fast_shaders && !target.automatic_shaders {
             return None;
         }
+        if target.indexed_nvidia() {
+            return Some(Self::Nvidia);
+        }
         match (target.nvidia_shapes, target.addresses, target.descriptors) {
-            (true, Addresses::Rebased, Descriptors::Indexed) => Some(Self::Nvidia),
             (false, Addresses::Identity, Descriptors::Raw) => Some(match target.gfx {
                 HostGfx::Gfx10_1 => return None,
                 HostGfx::Gfx10_3 => Self::Rdna2,
@@ -34,13 +36,15 @@ impl Architecture {
 struct Shader {
     architectures: &'static [Architecture],
     name: &'static str,
-    selector: &'static [u8],
     stage: ShaderStage,
     matches: fn(&[u8], &ShaderOptions) -> bool,
+    // Physical local size for kernels that process the same logical group with more lanes.
+    workgroup_size: Option<[u32; 3]>,
     lds_dwords: u32,
     uses_raw_desc: bool,
     uses_demote: bool,
     explicit: bool,
+    automatic: bool,
     variants: &'static [Variant],
 }
 
@@ -187,30 +191,56 @@ macro_rules! modules {
     };
 }
 
+mod animated_foliage;
+mod cascade;
+mod compute;
+mod deferred_textured_alpha_clip_mesh;
+mod deferred_textured_alpha_clip_pixel;
+mod deferred_textured_terrain_normal_tint_mesh;
+mod fluid_projection;
+mod foliage;
+mod prop_foliage_deferred_mesh_gfx103;
+mod radix_scatter;
+mod ray_bin_offsets;
+mod s13;
+mod temporal_resolve;
+mod terrain_material;
+mod vehicle;
+mod vehicle_nodeform_gfx103;
+mod vehicle_nodeform_pixel;
+mod vehicle_pixel;
+mod vehicle_skin4_gfx103;
+
 macro_rules! shaders {
+    (@group) => { None };
+    (@group $group:expr) => { Some($group) };
+    (@check compute::$program:ident) => { |code, opts| compute::$program.matches(code, opts) };
+    (@check $module:ident::$check:ident) => { $module::$check };
     ($($name:ident($($build:tt)*) {
         stage: $stage:ident $(($lanes:ident, $math:ident))?,
         $(literal_samplers: [$($sampler:expr),* $(,)?],)?
-        matches: $selector:ident::$check:ident,
+        matches: $module:ident::$check:ident,
         architectures: $architectures:expr,
+        $(workgroup_size: $group:expr,)?
         lds_dwords: $lds_dwords:expr,
         uses_raw_desc: $uses_raw_desc:expr,
         $(uses_demote: $uses_demote:expr,)?
         $(explicit: $explicit:expr,)?
+        $(automatic: $automatic:expr,)?
     })*) => {
-        $(mod $selector;)*
         static SHADERS: &[Shader] = &[
             $(Shader {
                 name: stringify!($name),
-                selector: include_bytes!(concat!(stringify!($selector), ".rs")),
                 stage: ShaderStage::$stage,
-                matches: $selector::$check,
+                matches: shaders!(@check $module::$check),
                 variants: variants!($stage $(($lanes, $math))?, modules, $name, [$($($sampler),*)?]),
                 architectures: $architectures,
+                workgroup_size: shaders!(@group $($group)?),
                 lds_dwords: $lds_dwords,
                 uses_raw_desc: $uses_raw_desc,
                 uses_demote: false $(|| $uses_demote)?,
                 explicit: false $(|| $explicit)?,
+                automatic: false $(|| $automatic)?,
             },)*
         ];
     };
@@ -218,7 +248,7 @@ macro_rules! shaders {
 
 include!("registry.rs");
 
-pub(super) use temporal_resolve::{fix_low_gi, needs_low_gi_fix};
+pub(super) use temporal_resolve::fix_low_gi;
 
 static PAIRS: &[Pair] = &[
     Pair {
@@ -248,6 +278,7 @@ fn select_shader(
     if code.is_empty()
         || opts.entry_point != "main"
         || opts.dispatch_threads
+        || opts.stage == ShaderStage::Mesh && opts.target.mesh_via_compute
         || opts.mesh_draws
         || opts.variants.is_some()
         || opts.harness.is_some()
@@ -265,13 +296,18 @@ fn select_shader(
         _ => PushLayout::Plain,
     };
     if shader.stage != opts.stage
+        || (opts.target.automatic_shaders && !shader.automatic)
         || !shader.architectures.contains(&architecture)
         || !(shader.matches)(code, opts)
     {
         return None;
     }
+    let addresses = match architecture {
+        Architecture::Nvidia => Addresses::Rebased,
+        _ => opts.target.addresses,
+    };
     let variant = shader.variants.iter().find(|v| {
-        v.addresses == opts.target.addresses
+        v.addresses == addresses
             && v.push == push
             && v.wave64
                 .is_none_or(|wave| opts.wave64 && wave == opts.target.wave64)
@@ -291,29 +327,6 @@ fn select_in(shaders: &'static [Shader], code: &[u8], opts: &ShaderOptions) -> O
 
 pub(super) fn select(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
     select_in(SHADERS, code, opts)
-}
-
-pub(super) fn lighting_outputs(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
-    let architecture = Architecture::of(&opts.target)?;
-    SHADERS.iter().filter(|shader| shader.explicit && shader.stage == ShaderStage::Compute)
-        .find_map(|shader| select_shader(shader, architecture, code, opts))
-}
-
-pub(super) fn could_match_pair(
-    target: &Target,
-    producer_stage: ShaderStage,
-    producer_len: usize,
-    pixel_len: usize,
-) -> bool {
-    let Some(architecture) = Architecture::of(target) else {
-        return false;
-    };
-    PAIRS.iter().any(|pair| {
-        pair.architectures.contains(&architecture)
-            && pair.producer_stage == producer_stage
-            && pair.producer_len == producer_len
-            && pair.pixel_len == pixel_len
-    })
 }
 
 fn select_pair_in(
@@ -361,17 +374,14 @@ pub(super) fn select_pair(
     )
 }
 
-pub(super) fn hash() -> Option<blake3::Hash> {
+pub(super) fn hash(automatic: bool) -> Option<blake3::Hash> {
     if SHADERS.is_empty() {
         return None;
     }
     let mut h = blake3::Hasher::new();
-    h.update(include_bytes!("mod.rs"));
-    h.update(include_bytes!("registry.rs"));
-    for shader in SHADERS {
+    for shader in SHADERS.iter().filter(|s| !automatic || s.automatic) {
         h.update(shader.name.as_bytes());
         h.update(&[0]);
-        h.update(blake3::hash(shader.selector).as_bytes());
         for variant in shader.variants {
             h.update(variant.hash.as_bytes());
         }
@@ -380,6 +390,15 @@ pub(super) fn hash() -> Option<blake3::Hash> {
 }
 
 impl Module {
+    pub(super) fn sm120(&self) -> Option<(&'static str, &'static [u8], &'static [LiteralSamplerSlot])> {
+        let data: &[u8] = match self.shader.name {
+            "final_gather_nvidia" => include_bytes!(concat!(env!("OUT_DIR"), "/gather.sm120")),
+            "final_gather_transmission_nvidia" => include_bytes!(concat!(env!("OUT_DIR"), "/transmission.sm120")),
+            _ => return None,
+        };
+        (!data.is_empty()).then_some((self.shader.name, data, self.variant.samplers))
+    }
+
     pub(super) fn hash(&self) -> blake3::Hash {
         **self.variant.hash
     }
@@ -401,7 +420,7 @@ impl Module {
                 .map(u32::from_le_bytes)
                 .collect(),
             entry_point: opts.entry_point.clone(),
-            workgroup_size: opts.workgroup_size,
+            workgroup_size: self.shader.workgroup_size.unwrap_or(opts.workgroup_size),
             lds_dwords: self.shader.lds_dwords,
             uses_raw_desc: self.shader.uses_raw_desc
                 && self.variant.addresses == Addresses::Identity
@@ -416,10 +435,23 @@ impl Module {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use pengvin_shader::spirv::{HashedPixelReads, MeshTopology};
 
     use super::*;
+
+    #[test]
+    fn validation_modules_are_valid_spirv_without_radv_extensions() {
+        assert!(hash(false).is_some());
+        for shader in SHADERS {
+            for v in shader.variants {
+                assert_eq!(v.validation.len() % 4, 0, "{}: not 4-byte aligned", shader.name);
+                let magic = u32::from_le_bytes(v.validation[0..4].try_into().unwrap());
+                assert_eq!(magic, 0x0723_0203, "{}: bad SPIR-V magic", shader.name);
+                assert!(!v.validation.windows(5).any(|w| w == b"RADV."), "{}: contains RADV extension", shader.name);
+            }
+        }
+    }
 
     fn rdna2_target() -> Target {
         Target {
@@ -479,37 +511,6 @@ mod tests {
             ps_output_kinds: [0; 8],
             ..ShaderOptions::default()
         }
-    }
-
-    #[test]
-    fn pair_prefilter_rejects_unrelated_lengths_stages_and_architectures() {
-        let rdna2 = rdna2_target();
-        assert!(could_match_pair(&rdna2, ShaderStage::Mesh, 4376, 4760));
-        // Opaque sibling 42dc (8b014792 + 7982bf49: 4376 B + 4376 B) ruled out before shader_options.
-        assert!(!could_match_pair(&rdna2, ShaderStage::Mesh, 4376, 4376));
-        assert!(!could_match_pair(&rdna2, ShaderStage::Vertex, 4376, 4760));
-        assert!(!could_match_pair(&rdna2, ShaderStage::Mesh, 4380, 4760));
-
-        let rdna3 = Target {
-            gfx: HostGfx::Gfx11,
-            ..rdna2
-        };
-        assert!(!could_match_pair(&rdna3, ShaderStage::Mesh, 4376, 4760));
-
-        let rdna4 = Target {
-            gfx: HostGfx::Gfx12,
-            ..rdna2
-        };
-        assert!(could_match_pair(&rdna4, ShaderStage::Mesh, 4376, 4760));
-        assert!(!could_match_pair(&rdna4, ShaderStage::Mesh, 4376, 4376));
-
-        let nvidia = Target {
-            nvidia_shapes: true,
-            addresses: Addresses::Rebased,
-            descriptors: Descriptors::Indexed,
-            ..rdna2
-        };
-        assert!(!could_match_pair(&nvidia, ShaderStage::Mesh, 4376, 4760));
     }
 
     #[test]
@@ -601,6 +602,141 @@ mod tests {
             },
         ] {
             assert!(select(&mesh, &s19_ms_opts(target), &pixel, &s19_ps_opts(target)).is_none());
+        }
+    }
+
+    pub(super) fn vehicle_target() -> pengvin_shader::Target {
+        pengvin_shader::Target { storage_input_output16: false, ..crate::vk::host::nvidia_target() }
+    }
+
+    pub(in crate::d3d12x) fn nvidia_vehicle_opts(vgprs: u16) -> ShaderOptions {
+        ShaderOptions {
+            stage: ShaderStage::Mesh,
+            vgprs,
+            target: vehicle_target(),
+            float_mode: 0xc0,
+            user_sgpr_count: 17,
+            lds_bytes: 512,
+            workgroup_size: [128, 1, 1],
+            ngg_es_verts: 128,
+            mesh_max_vertices: 128,
+            mesh_max_primitives: 128,
+            vs_pos_format: 4,
+            vs_out_config: 14,
+            ps_in_control: 8,
+            ps_input_cntl: vec![0, 1, 2, 3, 0x404, 0x0308_0005, 0x0308_0006, 0x0308_0007],
+            pixel_reads: HashedPixelReads(Some([0x3f1f, 0x3f0f, 0x1f07, 0x0f07])),
+            ..ShaderOptions::default()
+        }
+    }
+
+    pub(in crate::d3d12x) fn select_vehicle(code: &[u8], opts: &ShaderOptions) -> Option<Module> {
+        // Keep the registry and ABI checks, skipping the title program digests.
+        static VEHICLES: LazyLock<Vec<Shader>> = LazyLock::new(|| {
+            SHADERS
+                .iter()
+                .filter_map(|s| Some(Shader {
+                    matches: match s.name {
+                        "vehicle_nvidia" => |_, opts| vehicle::matches_abi(opts, 72),
+                        "vehicle_skin4_nvidia" => |_, opts| vehicle::matches_abi(opts, 80),
+                        "vehicle_nodeform_nvidia" => |_, opts| vehicle_nodeform_gfx103::matches_abi(opts),
+                        _ => return None,
+                    },
+                    ..*s
+                }))
+                .collect()
+        });
+        select_in(&VEHICLES, code, opts)
+    }
+
+    #[test]
+    fn nvidia_vehicle_meshes_select_their_rebased_modules() {
+        let mut nodeform = nvidia_vehicle_opts(72);
+        nodeform.vs_out_config = 16;
+        nodeform.ps_in_control = 9;
+        nodeform.ps_input_cntl.push(0x0308_0008);
+        nodeform.pixel_reads = HashedPixelReads(Some([0x1fe1f, 0x1fe0f, 0x1fe07, 0x7e07]));
+        let vehicle: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vehicle_nvidia.rebased.spv"));
+        let skin4 = include_bytes!(concat!(env!("OUT_DIR"), "/vehicle_skin4_nvidia.rebased.spv"));
+        let no_deform = include_bytes!(concat!(env!("OUT_DIR"), "/vehicle_nodeform_nvidia.rebased.spv"));
+        for (opts, expected) in [
+            (nvidia_vehicle_opts(72), vehicle),
+            (nvidia_vehicle_opts(80), skin4),
+            (nodeform, no_deform),
+        ] {
+            let selected = select_vehicle(&[1], &opts).unwrap();
+            assert!(selected.variant.bytes == expected, "wrong module {selected:?}");
+        }
+    }
+
+    #[test]
+    fn ray_bin_offsets_require_fixed_waves_and_the_grid_table() {
+        // The hardware replay checks the program identity. Exercise the real
+        // architecture gates and binaries without the program digest.
+        static OFFSETS: LazyLock<Vec<Shader>> = LazyLock::new(|| {
+            SHADERS
+                .iter()
+                .filter(|s| s.name.starts_with("ray_bin_offsets"))
+                .map(|s| Shader {
+                    matches: ray_bin_offsets::matches_abi,
+                    ..*s
+                })
+                .collect()
+        });
+        let rdna = |gfx| Target {
+            gfx,
+            fast_shaders: true,
+            gfx11_native_buffers: true,
+            ..rdna2_target()
+        };
+        let opts = ShaderOptions {
+            target: crate::vk::host::nvidia_target(),
+            vgprs: 24,
+            float_mode: 0xc0,
+            compute_rsrc2: 0x8c,
+            user_sgpr_count: 6,
+            table_cbvs: vec![ray_bin_offsets::GRID].into(),
+            ..ShaderOptions::default()
+        };
+        let code = [0; 768];
+        for (target, lanes, shared) in [
+            (rdna(HostGfx::Gfx10_3), 512, 1040),
+            (rdna(HostGfx::Gfx11), 64, 0),
+            (rdna(HostGfx::Gfx12), 512, 1040),
+            (opts.target, 64, 40),
+        ] {
+            let opts = ShaderOptions {
+                target,
+                ..opts.clone()
+            };
+            let module = select_in(&OFFSETS, &code, &opts).unwrap();
+            let compiled = module.compile(&opts);
+            assert_eq!(compiled.workgroup_size, [lanes, 1, 1]);
+            assert_eq!(compiled.lds_dwords, shared);
+            assert!(compiled.wave64);
+            assert!(!pengvin_shader::spirv::independent_lanes(&compiled.words));
+            // OpExecutionMode LocalSize must agree with the physical size.
+            assert!(compiled.words.windows(6).any(|w| {
+                w[0] == (6 << 16 | 16) && w[2] == 17 && w[3..] == compiled.workgroup_size
+            }));
+        }
+
+        let mutations: &[fn(&mut ShaderOptions)] = &[
+            |o| o.target.nvidia_shapes = false,
+            |o| o.target.addresses = Addresses::Identity,
+            |o| o.target.descriptors = Descriptors::Raw,
+            |o| o.target.wave64 = Wave64::Native,
+            |o| o.wave64 = false,
+            |o| o.workgroup_size[0] = 32,
+            |o| o.table_cbvs.0[0].table_offset_dwords += 1,
+        ];
+        for mutate in mutations {
+            let mut changed = opts.clone();
+            mutate(&mut changed);
+            assert!(
+                !ray_bin_offsets::matches_abi(&code, &changed),
+                "accepted {changed:?}"
+            );
         }
     }
 }

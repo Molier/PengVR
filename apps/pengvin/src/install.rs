@@ -1,14 +1,19 @@
+use std::fs::File;
+use std::io::{self, Seek};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pengvin_core::paths;
+use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::revision;
 use crate::run::Reporter;
 use crate::run::failure::{At, Failure};
 use crate::setup::tool;
 
-pub mod kerosene;
 pub mod steam;
 
 const EXE: &str = "pengvin";
@@ -31,11 +36,13 @@ pub fn current() -> PathBuf {
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The checkout this program was built from, as install.sh's. Cheat Menu, Villain Wear and
-    /// Kerosene are built from it into the mods folders that switch them on, unless an earlier
+    /// The checkout this program was built from, as install.sh's. Cheat Menu, Villain Wear and the
+    /// other mods PengVIn builds are built from it into the mods folders that switch them on, unless an earlier
     /// build of the same source is kept; one switched off waits until a player switches it on.
     #[arg(long, value_name = "FOLDER")]
     pub source: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "source")]
+    staged: bool,
     /// What install.sh passed before mods were built on demand: Kerosene's folder (mods/kerosene)
     /// of the checkout, from which it had built every mod beside this program.
     #[arg(long, value_name = "FOLDER", hide = true)]
@@ -104,61 +111,175 @@ pub(crate) fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-fn in_use() -> Vec<PathBuf> {
+fn in_use() -> impl Iterator<Item = PathBuf> {
     std::fs::read_dir("/proc")
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|process| std::fs::read_link(process.path().join("exe")).ok())
         .filter_map(|exe| exe.parent().map(Path::to_path_buf))
-        .collect()
 }
 
-fn prune(keep: &Path) {
-    let real = |folder: &Path| std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-    let (keep, running) = (real(keep), in_use());
-    for version in std::fs::read_dir(versions()).into_iter().flatten().flatten() {
-        let folder = real(&version.path());
-        if folder != keep && !running.contains(&folder) {
-            let _ = std::fs::remove_dir_all(folder);
+struct Folder(OwnedFd);
+
+impl Folder {
+    fn open(parent: impl AsFd, path: impl rustix::path::Arg) -> io::Result<Self> {
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(Self(at::openat(parent, path, flags, Mode::empty())?))
+    }
+
+    fn ensure(parent: impl AsFd, path: &Path) -> io::Result<Self> {
+        match at::mkdirat(&parent, path, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(Errno::EXIST) => Self::open(parent, path),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn contains(&self, name: &str, kind: FileType) -> io::Result<bool> {
+        match at::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == kind => Ok(true),
+            Ok(_) => Err(Errno::INVAL.into()),
+            Err(Errno::NOENT) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn copy_exe(&self, mut input: File, partial: &str) -> io::Result<()> {
+        input.rewind()?;
+        let mode = input.metadata()?.permissions().mode() & 0o777;
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let mut output = File::from(at::openat(&self.0, partial, flags, Mode::from_raw_mode(mode))?);
+        io::copy(&mut input, &mut output)
+            .and_then(|_| output.set_permissions(std::fs::Permissions::from_mode(mode)))
+            .and_then(|_| {
+                drop(output);
+                at::renameat(&self.0, partial, &self.0, EXE).map_err(Into::into)
+            })
+            .inspect_err(|_| {
+                let _ = at::unlinkat(&self.0, partial, AtFlags::empty());
+            })
+    }
+
+    fn prune(&self, active: &Self, keep: impl IntoIterator<Item = PathBuf>) {
+        let Ok(active) = at::fstat(&active.0) else { return };
+        let mut kept = vec![active];
+        kept.extend(keep.into_iter().filter_map(|path| at::stat(path).ok()));
+        self.clear(Some(&kept));
+    }
+
+    fn clear(&self, versions: Option<&[at::Stat]>) {
+        let Ok(entries) = Dir::read_from(&self.0) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let Ok(stat) = at::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) else { continue };
+            let keep = |target: at::Stat| versions.is_some_and(|files| {
+                files.iter().any(|s| (s.st_dev, s.st_ino) == (target.st_dev, target.st_ino))
+            });
+            let flags = match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory => {
+                    let Ok(child) = Self::open(&self.0, name) else { continue };
+                    if versions.is_some() && at::fstat(&child.0).map_or(true, keep) {
+                        continue;
+                    }
+                    child.clear(None);
+                    AtFlags::REMOVEDIR
+                }
+                FileType::Symlink if versions.is_some() => {
+                    if at::statat(&self.0, name, AtFlags::empty()).is_ok_and(keep) {
+                        continue;
+                    }
+                    AtFlags::empty()
+                }
+                _ if versions.is_some() => continue,
+                _ => AtFlags::empty(),
+            };
+            let _ = at::unlinkat(&self.0, name, flags);
         }
     }
 }
 
+fn unique_temp_suffix() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}.{seq}", std::process::id())
+}
+
 pub fn install(args: &Args) -> Result<Installed, Failure> {
     let exe = std::env::current_exe().at("this program's own file")?;
+    let mut input = File::open(&exe).at(exe.display())?;
     let mut hasher = blake3::Hasher::new();
-    hasher
-        .update_reader(std::fs::File::open(&exe).at(exe.display())?)
-        .at(exe.display())?;
+    hasher.update_reader(&mut input).at(exe.display())?;
     let name = format!("{}-{}", short(revision::COMMIT), &hasher.finalize().to_hex()[..8]);
-    let folder = versions().join(&name);
+    let versions_dir = versions();
+    std::fs::create_dir_all(paths::data_home()).at(versions_dir.display())?;
+    let builds = Folder::ensure(at::CWD, &versions_dir).at(versions_dir.display())?;
+    let folder = versions_dir.join(&name);
     let to = folder.join(EXE);
-    if !to.is_file() {
-        std::fs::create_dir_all(&folder).at(folder.display())?;
-        let partial = folder.join(".partial");
-        std::fs::copy(&exe, &partial).at(partial.display())?;
-        std::fs::rename(&partial, &to).at(to.display())?;
+    let build = Folder::ensure(&builds.0, Path::new(&name)).at(folder.display())?;
+    if !build.contains(EXE, FileType::RegularFile).at(to.display())? {
+        build.copy_exe(input, &format!(".partial.{}", unique_temp_suffix())).at(to.display())?;
     }
+    let mut checkout = args.checkout();
+    if let Some((source, _)) = &mut checkout && args.staged {
+        let staging = paths::data_home().join("staging/source");
+        let stored = folder.join("source");
+        if source.canonicalize().at(source.display())? != staging.canonicalize().at(staging.display())? {
+            return Err(Failure::Source("The update folder changed.".into()));
+        }
+        let exists = build.contains("source", FileType::Directory).at(stored.display())?;
+        crate::mod_builds::Source::verified(if exists { stored.clone() } else { staging.clone() })
+            .map_err(|why| Failure::Source(why.to_string()))?;
+        if !exists {
+            at::renameat(at::CWD, &staging, &build.0, "source")
+                .map_err(io::Error::from)
+                .at(stored.display())?;
+        }
+        *source = stored;
+    }
+    let previous = std::fs::canonicalize(current()).ok();
+    shortcut(&current().join(EXE))?;
+    activate(&folder)?;
     // The Mods page lists the default mods folder once the install made it, with the mods it offers to build.
     let _ = std::fs::create_dir_all(paths::mods());
     // The mods are extra: whatever happens to them, the install stands.
-    if let Some((source, adopt)) = args.checkout() {
+    if let Some((source, adopt)) = checkout {
         crate::mod_builds::install(&crate::mod_builds::Source::installer(source), &mods_folders(), adopt.as_deref());
     }
-    let link = current();
-    let next = link.with_file_name(".current");
-    let _ = std::fs::remove_file(&next);
-    std::os::unix::fs::symlink(Path::new("versions").join(&name), &next).at(next.display())?;
-    shortcut(&link.join(EXE))?;
-    std::fs::rename(&next, &link).at(link.display())?;
-    prune(&folder);
+    builds.prune(&build, in_use().chain(previous));
     let commit = short(revision::COMMIT).to_owned();
     Ok(Installed {
         channel: channel_of(&folder, &commit),
         commit,
         exe: to,
     })
+}
+
+fn activate(folder: &Path) -> Result<(), Failure> {
+    let link = current();
+    let next = link.with_file_name(format!(".current.{}", unique_temp_suffix()));
+    let version = folder.file_name().ok_or_else(|| Failure::Source("Missing build ID".into()))?;
+    std::os::unix::fs::symlink(Path::new("versions").join(version), &next).at(next.display())?;
+    std::fs::rename(&next, &link).inspect_err(|_| {
+        let _ = std::fs::remove_file(&next);
+    }).at(link.display())
+}
+
+pub fn roll_back(failed: &Path) -> bool {
+    let Ok(_lock) = crate::mod_builds::lock() else { return false };
+    let Ok(previous) = std::env::current_exe().and_then(std::fs::canonicalize) else { return false };
+    let Some(folder) = previous.parent() else { return false };
+    if previous == failed || !previous.is_file() || !versions().canonicalize().is_ok_and(|v| Some(v.as_path()) == folder.parent())
+        || !installed().is_some_and(|active| active.exe == failed) || activate(folder).is_err()
+    {
+        return false;
+    }
+    if let Ok(source) = crate::mod_builds::Source::of_running() {
+        crate::mod_builds::install(&source, &mods_folders(), None);
+    }
+    true
 }
 
 fn desktop_home() -> PathBuf {
@@ -193,7 +314,7 @@ struct Distrobox {
 impl Distrobox {
     fn current() -> Option<Self> {
         let name = std::env::var("CONTAINER_ID").ok().filter(|name| !name.is_empty())?;
-        if !Path::new("/run/.containerenv").exists() && !Path::new("/.dockerenv").exists() {
+        if !tool::in_container() {
             return None;
         }
         // A rootful box is entered through sudo, which a menu entry cannot answer.
@@ -292,19 +413,74 @@ pub enum Channel {
     Unstable,
 }
 
-fn installer(mode: &str, channel: Channel) -> Command {
+/// Where updates come from: Radicle, or another git host. Only Radicle's are signed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Host {
+    #[default]
+    Radicle,
+    GitHub,
+    GitLab,
+    Custom,
+}
+
+/// How a git host is fetched from.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fetch {
+    #[default]
+    Git,
+    Gh,
+    Custom,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UpdateSource {
+    pub host: Host,
+    /// The repository's address.
+    pub address: String,
+    pub fetch: Fetch,
+    /// For a custom fetch: bash, given the mirror folder and the address, fills the mirror's main and unstable.
+    pub command: String,
+}
+
+impl UpdateSource {
+    fn args(&self) -> Result<Vec<String>, Failure> {
+        let address = self.address.trim();
+        let address = match self.host {
+            Host::Radicle => return Ok(Vec::new()),
+            _ if address.is_empty() => return Err(Failure::Requirement("Add the update address first".into())),
+            _ => address,
+        };
+        let fetch = match self.fetch {
+            Fetch::Git => "git",
+            Fetch::Gh => "gh",
+            Fetch::Custom if self.command.trim().is_empty() => {
+                return Err(Failure::Requirement("Add the fetch command first".into()));
+            }
+            Fetch::Custom => self.command.trim(),
+        };
+        Ok(vec![format!("--host={address}"), format!("--fetch={fetch}")])
+    }
+}
+
+fn installer(mode: &str, channel: Channel, source: &UpdateSource) -> Result<Command, Failure> {
     let mut command = Command::new("bash");
     command.args(["-c", include_str!("../../../install.sh"), "install.sh", mode]);
     if channel == Channel::Unstable {
         command.arg("--unstable");
     }
-    command
+    command.args(source.args()?);
+    Ok(command)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Build {
     pub commit: String,
     pub date: String,
     pub subject: String,
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,14 +489,74 @@ pub struct Offer {
     pub notes: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Releases {
     pub offer: Option<Offer>,
+    pub installed_notes: String,
     pub previous: Vec<Build>,
 }
 
-pub fn available(channel: Channel, refresh: bool) -> Result<Releases, Failure> {
+fn is_commit(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Combines a commit's subject and body the way `git show --format=%B` does, for places that do
+/// not already show the subject beside the notes.
+fn full_notes(subject: &str, body: &str) -> String {
+    let subject = subject.trim();
+    let body = body.trim();
+    match (subject.is_empty(), body.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => subject.to_owned(),
+        (true, false) => body.to_owned(),
+        (false, false) => format!("{subject}\n\n{body}"),
+    }
+}
+
+/// `install.sh --check --history` prints the newest release ID on its own line, then one NUL-ended
+/// record per build: commit, date, subject and body, split by tabs.
+fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
+    let (newest, history) = text.split_once('\n').unwrap_or((text, ""));
+    let newest = newest.trim_end_matches('\r');
+    if !is_commit(newest) {
+        return Err(Failure::Fetch("Invalid signed release ID".into()));
+    }
+    let mut offer = (current != short(newest)).then(|| Offer {
+        commit: short(newest).to_owned(),
+        notes: String::new(),
+    });
+    let mut installed_notes = String::new();
+    let mut previous = Vec::new();
+    for record in history.split('\0') {
+        let mut fields = record.trim_start_matches('\n').splitn(4, '\t');
+        let (Some(commit), Some(date), Some(subject)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if !is_commit(commit) {
+            continue;
+        }
+        let body = fields.next().unwrap_or_default().trim();
+        if short(commit) == current {
+            installed_notes = full_notes(subject, body);
+        } else if commit == newest {
+            if let Some(offer) = &mut offer {
+                offer.notes = full_notes(subject, body);
+            }
+        } else {
+            previous.push(Build {
+                commit: commit.to_owned(),
+                date: date.to_owned(),
+                subject: subject.to_owned(),
+                notes: body.to_owned(),
+            });
+        }
+    }
+    Ok(Releases { offer, installed_notes, previous })
+}
+
+pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Result<Releases, Failure> {
     let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
-    let mut command = installer("--check", channel);
+    let mut command = installer("--check", channel, source)?;
     if refresh {
         command.arg("--refresh");
     }
@@ -333,37 +569,7 @@ pub fn available(channel: Channel, refresh: bool) -> Result<Releases, Failure> {
             Failure::Fetch(why)
         });
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let (history, notes) = text.split_once('\0').unwrap_or((&text, ""));
-    let mut lines = history.lines();
-    let newest = lines.next().unwrap_or_default();
-    if newest.len() != 40 || !newest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(Failure::Fetch("Invalid signed release ID".into()));
-    }
-    let previous = lines
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let commit = fields.next()?;
-            if commit.len() != 40
-                || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || short(commit) == current.commit
-            {
-                return None;
-            }
-            Some(Build {
-                commit: commit.to_owned(),
-                date: fields.next()?.to_owned(),
-                subject: fields.next()?.to_owned(),
-            })
-        })
-        .collect();
-    Ok(Releases {
-        offer: (current.commit != short(newest)).then(|| Offer {
-            commit: short(newest).to_owned(),
-            notes: notes.trim().to_owned(),
-        }),
-        previous,
-    })
+    parse_history(&String::from_utf8_lossy(&output.stdout), &current.commit)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,12 +581,13 @@ pub enum Updated {
 pub fn update(
     reporter: &Reporter,
     channel: Channel,
+    source: &UpdateSource,
     restore: Option<&str>,
     clean_builds: bool,
 ) -> Result<Updated, Failure> {
     let previous = installed();
-    reporter.note("update: syncing with Radicle");
-    let mut command = installer("--update", channel);
+    reporter.note(if source.host == Host::Radicle { "update: syncing with Radicle" } else { "update: fetching from the chosen update host" });
+    let mut command = installer("--update", channel, source)?;
     if let Some(commit) = restore {
         command.arg(format!("--restore={commit}"));
     }
@@ -483,6 +690,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_update_source_becomes_the_installer_arguments() {
+        let args = |host, address: &str, fetch, command: &str| {
+            UpdateSource { host, address: address.into(), fetch, command: command.into() }.args().map_err(|f| f.message().to_owned())
+        };
+        assert_eq!(args(Host::Radicle, "ignored", Fetch::Gh, ""), Ok(vec![]));
+        assert_eq!(
+            args(Host::GitHub, " https://github.com/owner/repo ", Fetch::Git, ""),
+            Ok(vec!["--host=https://github.com/owner/repo".into(), "--fetch=git".into()])
+        );
+        assert!(args(Host::GitHub, " ", Fetch::Gh, "").is_err());
+        assert_eq!(
+            args(Host::GitLab, "https://gitlab.com/a/b", Fetch::Custom, " my-fetch "),
+            Ok(vec!["--host=https://gitlab.com/a/b".into(), "--fetch=my-fetch".into()])
+        );
+        assert!(args(Host::GitLab, "", Fetch::Git, "").is_err());
+        assert!(args(Host::Custom, "https://x/y", Fetch::Custom, "").is_err());
+    }
+
+    #[test]
     fn only_an_unstable_record_of_this_build_counts_as_unstable() {
         let full = "0123456789abcdef0123456789abcdef01234567";
         let other = "fedcba9876543210fedcba9876543210fedcba98";
@@ -516,5 +742,163 @@ mod tests {
         for (name, distrobox, expected) in cases {
             assert_eq!(launch(exe, distrobox).unwrap(), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn prune_unlinks_symlinks_without_deleting_targets_and_keeps_active_versions() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let versions_dir = root.path().join("versions");
+        let outside_dir = root.path().join("outside");
+        std::fs::create_dir_all(&versions_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let precious = outside_dir.join("precious.txt");
+        std::fs::write(&precious, b"do not delete").unwrap();
+
+        let keep_dir = versions_dir.join("keep-build");
+        let running_dir = versions_dir.join("running-build");
+        let old_dir = versions_dir.join("old-build");
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        std::fs::create_dir_all(&running_dir).unwrap();
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("pengvin"), b"old").unwrap();
+
+        let link_outside = versions_dir.join("link-outside");
+        let link_keep = versions_dir.join("link-keep");
+        let broken_link = versions_dir.join("broken-link");
+        let stray_file = versions_dir.join("notes.txt");
+        let nested_link = old_dir.join("nested-link");
+        std::os::unix::fs::symlink(&outside_dir, &link_outside).unwrap();
+        std::os::unix::fs::symlink(&keep_dir, &link_keep).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), &broken_link).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, &nested_link).unwrap();
+        std::fs::write(&stray_file, b"keep unrelated regular file").unwrap();
+
+        let active = Folder::open(at::CWD, &keep_dir).unwrap();
+        Folder::open(at::CWD, &versions_dir).unwrap().prune(&active, [running_dir.clone()]);
+
+        assert!(precious.is_file(), "symlink target contents must never be deleted");
+        assert_eq!(std::fs::read(&precious).unwrap(), b"do not delete");
+        assert!(link_outside.symlink_metadata().is_err(), "stale symlink itself should be unlinked");
+        assert!(broken_link.symlink_metadata().is_err(), "dangling symlink should be unlinked");
+        assert!(!old_dir.exists(), "stale version directory should be removed");
+        assert!(stray_file.is_file(), "unrelated regular files in versions/ must be skipped");
+        assert_eq!(std::fs::read(&stray_file).unwrap(), b"keep unrelated regular file");
+        assert!(keep_dir.is_dir(), "kept version directory must remain");
+        assert!(running_dir.is_dir(), "running version directory must remain");
+        assert!(link_keep.symlink_metadata().is_ok(), "symlink pointing to kept version must remain");
+    }
+
+    #[test]
+    fn prune_rejects_symlinked_versions_root_and_copy_rejects_symlink_dest() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let external = root.path().join("external");
+        let external_sub = external.join("subdir");
+        std::fs::create_dir_all(&external_sub).unwrap();
+        let external_file = external.join("important.txt");
+        let external_nested = external_sub.join("nested.txt");
+        std::fs::write(&external_file, b"untouched").unwrap();
+        std::fs::write(&external_nested, b"also untouched").unwrap();
+
+        let versions_link = root.path().join("versions");
+        std::os::unix::fs::symlink(&external, &versions_link).unwrap();
+        assert!(Folder::ensure(at::CWD, &versions_link).is_err());
+
+        assert!(external_file.is_file(), "symlinked versions/ must not delete external files");
+        assert!(external_nested.is_file(), "symlinked versions/ must not delete external subdirectories");
+        assert!(versions_link.symlink_metadata().is_ok());
+
+        let folder = Folder::open(at::CWD, root.path()).unwrap();
+        let src = root.path().join("src_bin");
+        std::fs::write(&src, b"elf-payload").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = root.path().join("victim.txt");
+        std::fs::write(&target, b"original").unwrap();
+        let partial_link = root.path().join(".partial.symlink");
+        std::os::unix::fs::symlink(&target, &partial_link).unwrap();
+        assert!(folder.copy_exe(File::open(&src).unwrap(), ".partial.symlink").is_err(), "must not follow pre-existing symlink");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+        folder.copy_exe(File::open(&src).unwrap(), ".partial.fresh").unwrap();
+        let fresh = root.path().join(EXE);
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"elf-payload");
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    const NEWEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const INSTALLED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const OLDER_WITH_NOTES: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const OLDER_PLAIN: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+    fn history_record(commit: &str, subject: &str, body: &str) -> String {
+        format!("{commit}\t2026-12-16\t{subject}\t{body}\0")
+    }
+
+    #[test]
+    fn parse_history_extracts_notes_for_offered_installed_and_previous_builds() {
+        let text = format!(
+            "{NEWEST}\n{}{}{}{}",
+            history_record(NEWEST, "# PengVIn 0.3.1", "- Added A.\n- Fixed B.\n"),
+            history_record(INSTALLED, "# PengVIn 0.3.0", "- Mine.\n\n- Tabbed\tline\n"),
+            history_record(OLDER_WITH_NOTES, "# PengVIn 0.2.9", "- Earlier change.\n"),
+            history_record(OLDER_PLAIN, "- Hotfix.", ""),
+        );
+        let releases = parse_history(&text, short(INSTALLED)).expect("parse history");
+        assert_eq!(
+            releases.offer,
+            Some(Offer {
+                commit: short(NEWEST).to_owned(),
+                notes: "# PengVIn 0.3.1\n\n- Added A.\n- Fixed B.".to_owned(),
+            })
+        );
+        assert_eq!(releases.installed_notes, "# PengVIn 0.3.0\n\n- Mine.\n\n- Tabbed\tline");
+        assert_eq!(
+            releases.previous,
+            vec![
+                Build {
+                    commit: OLDER_WITH_NOTES.to_owned(),
+                    date: "2026-12-16".to_owned(),
+                    subject: "# PengVIn 0.2.9".to_owned(),
+                    notes: "- Earlier change.".to_owned(),
+                },
+                Build {
+                    commit: OLDER_PLAIN.to_owned(),
+                    date: "2026-12-16".to_owned(),
+                    subject: "- Hotfix.".to_owned(),
+                    notes: String::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_history_handles_up_to_date_single_line_and_unknown_installed_builds() {
+        let up_to_date = format!(
+            "{INSTALLED}\n{}{}",
+            history_record(INSTALLED, "- Keep updates working.", ""),
+            history_record(OLDER_WITH_NOTES, "Old", "- Body.\n"),
+        );
+        let releases = parse_history(&up_to_date, short(INSTALLED)).expect("up to date");
+        assert_eq!(releases.offer, None);
+        assert_eq!(releases.installed_notes, "- Keep updates working.");
+        assert_eq!(releases.previous.len(), 1);
+        assert_eq!(releases.previous[0].notes, "- Body.");
+
+        // Installed build from another channel (absent from this branch's history) leaves installed_notes empty.
+        let other_channel = format!(
+            "{NEWEST}\n{}not-a-hash\t2026-12-16\tBad\tbody\0{}",
+            history_record(NEWEST, "- Hotfix.", ""),
+            history_record(OLDER_PLAIN, "Old", ""),
+        );
+        let releases = parse_history(&other_channel, "ffffffffffff").expect("other channel");
+        assert_eq!(
+            releases.offer,
+            Some(Offer { commit: short(NEWEST).to_owned(), notes: "- Hotfix.".to_owned() })
+        );
+        assert!(releases.installed_notes.is_empty());
+        assert_eq!(releases.previous.len(), 1);
+        assert_eq!(releases.previous[0].commit, OLDER_PLAIN);
+
+        assert!(parse_history("short-hash\n", short(INSTALLED)).is_err());
     }
 }

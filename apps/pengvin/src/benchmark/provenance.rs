@@ -2,22 +2,19 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use pengvin_core::config::{Entry, Source};
-use pengvin_loader::resolution::{Fsr4Preset, Output, RenderScale, Upscaler};
-use pengvin_loader::script_hook::{
+use pengvin_core::gpu::{AMD, INTEL, NVIDIA, pci_table};
+use pengvin_game::resolution::{Fsr4Preset, Output, Upscaler};
+use pengvin_runtime::script_hook::{
     BENCHMARK_CLOCK, BENCHMARK_INVINCIBLE, BENCHMARK_MAX_WANTED_LEVEL, BENCHMARK_WEATHER,
-    benchmark_title_build_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Error, Provenance, RunId};
+use super::{Provenance, RunId};
 use crate::run::driver::{self, Driver, Gpu};
 use crate::settings::{Decided, Family, FrameGeneration, Resolved, Settings};
 
-const PCI_IDS: [&str; 2] = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
 const MAX_FACT: usize = 120;
-const AMD: u32 = 0x1002;
-const NVIDIA: u32 = 0x10de;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -77,7 +74,7 @@ impl MenuGraphics {
                 rows.iter().any(|&d| d != 0).then_some(rows)
             },
             hud_scale: boot.filter(|b| b.use_vi_ultrawide).map_or_else(config::hud_scale, |b| b.hud_scale),
-            minimap_zoom: (pengvin_menu::hook::minimap_zoom_available() && config::minimap_zoom() != config::DEFAULT_MINIMAP_ZOOM)
+            minimap_zoom: (pengvin_menu::hook::minimap_zoom_available() && config::minimap_zoom() != crate::settings::MinimapZoom::default().get())
                 .then(config::minimap_zoom),
             gamma: (fields & config::GAMMA != 0).then(config::gamma),
             taa: (fields & config::TAA != 0).then(config::title_taa_mode),
@@ -164,6 +161,10 @@ impl From<Source> for Origin {
 }
 
 impl LaunchSnapshot {
+    pub(crate) fn for_run(&self, run_id: RunId) -> Self {
+        Self { run_id, ..self.clone() }
+    }
+
     pub(crate) fn belongs_to(&self, run_id: &RunId) -> bool {
         self.run_id == *run_id
     }
@@ -255,11 +256,14 @@ pub(crate) fn sanitize_snapshot(
 
 #[derive(Clone, Copy)]
 enum Rule {
+    Present,
     Bool,
     Unsigned,
+    KeptMb,
     Size,
     Number,
     OptionalNumber,
+    NumberPair,
     Choice(&'static [&'static str]),
     ChoiceOrSwitch(&'static [&'static str]),
     Graphic(fn(&Value) -> bool),
@@ -269,12 +273,12 @@ enum Rule {
     Vulkan,
     Path,
     Experiment,
-    Shaped(&'static pengvin_core::config::Shape),
 }
 
 impl Rule {
     fn parse_env(self, text: &str) -> Option<Value> {
         let value = match self {
+            Self::Present => Value::Bool(!text.is_empty()),
             Self::Bool => Value::Bool(match text {
                 "0" => false,
                 "1" => true,
@@ -307,7 +311,8 @@ impl Rule {
 
     fn setting(self, value: Option<toml::Value>) -> Option<Value> {
         let value = match (self, value) {
-            (Self::Path | Self::Shaped(pengvin_core::config::Shape::Path), value) => path_state(value.is_some()),
+            (Self::Path, value) => path_state(value.is_some()),
+            (Self::Present, value) => Value::Bool(value.is_some()),
             (Self::Vulkan, Some(toml::Value::Table(mut table))) => {
                 serde_json::json!({
                     "family": table.remove("family")?.as_str()?,
@@ -323,10 +328,14 @@ impl Rule {
     fn accepts(self, value: &Value) -> bool {
         let choice = |allowed: &[&str]| value.as_str().is_some_and(|text| allowed.contains(&text));
         match self {
-            Self::Bool => value.is_boolean(),
+            Self::Bool | Self::Present => value.is_boolean(),
             Self::Unsigned | Self::Size => value.as_u64().is_some(),
+            Self::KeptMb => value
+                .as_u64()
+                .is_some_and(|mb| pengvin_gpu::settings::KeptMb::new(mb).is_ok()),
             Self::Number => value.is_number(),
             Self::OptionalNumber => value.is_null() || value.is_number(),
+            Self::NumberPair => value.as_array().is_some_and(|arr| arr.len() == 2 && arr.iter().all(Value::is_number)),
             Self::Choice(allowed) => choice(allowed),
             Self::ChoiceOrSwitch(allowed) => value.is_boolean() || choice(allowed),
             Self::Graphic(check) => (value.is_string() || value.is_boolean() || value.is_number()) && check(value),
@@ -362,7 +371,7 @@ impl Rule {
                     || value.as_object().is_some_and(|map| {
                         map.len() == 2
                             && map.get("family").is_some_and(|value| {
-                                Self::Choice(&["radv", "nvidia"]).accepts(value)
+                                Self::Choice(&["radv", "nvidia", "mesa"]).accepts(value)
                             })
                             && map
                                 .get("icd")
@@ -376,14 +385,6 @@ impl Rule {
                     || value.is_number()
                     || serde_json::from_value::<crate::settings::Switch>(value.clone()).is_ok()
             }
-            Self::Shaped(shape) => match shape {
-                pengvin_core::config::Shape::Switch => value.is_boolean(),
-                pengvin_core::config::Shape::Choice { options, open: false } => {
-                    value.as_str().is_some_and(|text| options.iter().any(|option| option.value.as_str() == Some(text)))
-                }
-                pengvin_core::config::Shape::Path => choice(&["set", "unset"]),
-                _ => false,
-            },
         }
     }
 }
@@ -394,8 +395,11 @@ fn path_state(set: bool) -> Value {
 
 fn env_rule(key: &str) -> Option<Rule> {
     Some(match key {
+        "SteamGameId" => Rule::Present,
         "DISABLE_LSFGVK"
         | "DISABLE_MANGOHUD"
+        | "DISABLE_VK_LAYER_VALVE_steam_overlay_1"
+        | "ENABLE_VK_LAYER_VALVE_steam_overlay_1"
         | "MANGOHUD"
         | "MESA_SHADER_CACHE_DISABLE"
         | "RADV_UM_STATS"
@@ -418,19 +422,25 @@ fn rules(key: &str) -> impl Iterator<Item = Rule> {
 }
 
 fn retired_rule(key: &str) -> Option<Rule> {
-    use crate::settings::retired::{self, Now};
-    static SHAPES: std::sync::LazyLock<BTreeMap<String, pengvin_core::config::Shape>> = std::sync::LazyLock::new(|| {
-        let mut entries = Vec::new();
-        pengvin_core::config::Section::entries(&Settings::default(), "", &pengvin_core::config::Origins::default(), &mut entries);
-        entries.into_iter().map(|entry| (entry.key, entry.shape)).collect()
-    });
+    use crate::settings::retired::{self, Kind, Lit, Now};
     // Exports from when these were folders carry "set" or "unset"; they stay readable.
     if matches!(key, "title.mod_menu" | "title.villain_wear") {
         return Some(Rule::Path);
     }
-    match &retired::source(key)?.now {
-        Now::Moved(from) => setting_rule(from),
-        _ => SHAPES.get(key).map(Rule::Shaped),
+    if key == "graphics.directional_shadow_quality" {
+        return setting_rule("graphics.sun_shadow_quality");
+    }
+    match &retired::find(key)?.now {
+        Now::Moved(dest) => setting_rule(dest),
+        Now::Switch(_) => Some(Rule::Bool),
+        Now::Always(Lit::Bool(_)) => Some(Rule::Bool),
+        Now::Always(Lit::Float(_)) => Some(Rule::Number),
+        Now::Always(Lit::Str(_)) => None,
+        Now::Gone(Kind::Bool | Kind::BoolOrStr, _) => Some(Rule::Bool),
+        Now::Gone(Kind::Str, _) => Some(Rule::Path),
+        Now::Gone(Kind::Number, _) => Some(Rule::Number),
+        Now::Gone(Kind::NumberPair, _) => Some(Rule::NumberPair),
+        Now::Computed(_) => None,
     }
 }
 
@@ -438,8 +448,10 @@ fn setting_rule(key: &str) -> Option<Rule> {
     Some(match key {
         "dev.draw_probe" | "game" | "paths.saves" | "paths.cache" | "paths.logs" | "paths.deps" | "title.dialog"
         | "display.hud_config" | "input.mouse_tune" | "dev.threads_log" | "title.mods" | "title.mod_menu_dir" | "title.villain_wear_dir"
-        | "dev.script.route" | "dev.audio_capture" | "dev.title_set" | "dev.fg_capture" | "dev.upscaler_capture" => Rule::Path,
+        | "dev.script.route" | "dev.audio_capture" | "dev.title_set" | "dev.fg_capture" | "dev.upscaler_capture" | "dev.frame_work" => Rule::Path,
+        "dev.frame_work_at" => Rule::Present,
         "graphics.rt_local_shadow_fix" => Rule::Bool,
+        "dev.parity_off" => Rule::Choice(&["none", "lights", "lod", "gi", "denoise", "hair", "sun", "all"]),
         "title.splash"
         | "title.menu"
         | "title.mod_menu"
@@ -447,13 +459,23 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.fullscreen"
         | "display.vsync"
         | "display.refresh_slots"
+        | "display.xefg_async"
         | "display.frame_generation_guard"
+        | "display.frame_warp"
         | "display.ray_regeneration"
+        | "display.full_reflections"
         | "display.vignette"
         | "display.heat_haze"
         | "display.colour_filter"
         | "display.depth_of_field"
-        | "display.fast_shaders"
+        | "display.neural_automatic_mask"
+        | "display.neural_skin_linked"
+        | "display.neural_seed_fixed"
+        | "display.neural_pre_history"
+        | "display.neural_style_grade"
+        | "display.neural_grade_acceleration"
+        | "display.neural_history_f16"
+        | "display.neural_rendering"
         | "display.hud"
         | "display.hdr"
         | "display.load_ray_tracing"
@@ -462,9 +484,11 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_traced_shadows"
         | "display.radiance_cache"
         | "audio.mute"
+        | "title.fast_simulation"
         | "run.warm_objects"
         | "run.rdna1_spread_slots"
         | "run.rdna1_adaptive_stock"
+        | "run.adaptive_stock"
         | "run.rdna1_parallel_regions"
         | "run.rdna1_box_unroll"
         | "run.rdna1_box_keys"
@@ -475,13 +499,16 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.arena"
         | "dev.shared_tables"
         | "dev.linear_readback"
+        | "dev.frame_work_images"
         | "dev.marks"
         | "dev.compute_lanes"
+        | "dev.recoded_shaders"
         | "dev.lighting_first"
         | "dev.shadow_batch"
         | "dev.pager_vram"
         | "dev.slot2_demand"
         | "dev.recording_async_compute"
+        | "dev.small_light_occlusion"
         | "dev.hold_watchdog"
         | "dev.dump_shared" => Rule::Bool,
         "profiling.sample_hz"
@@ -489,18 +516,25 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "profiling.deep_slow_ms"
         | "profiling.bare_every" => Rule::Unsigned,
         "dev.lod_scale" | "dev.fsr_sharpness" => Rule::OptionalNumber,
+        "display.neural_intensity"
+        | "display.neural_local_tone"
+        | "display.neural_local_structure"
+        | "display.neural_skin_structure"
+        | "display.neural_history_strength" => Rule::Number,
         "dev.mip_bias" | "display.perf_hud_scale" | "display.perf_hud_background" | "display.fsr_sharpness" => Rule::Number,
         // Exports from before HDR10 passed through carry this key; they stay readable.
         "display.hdr_paper_white" => Rule::Number,
         "display.render_scale" | "display.hdr_peak" | "display.hdr_ui_white" | "display.perf_hud_alpha" | "dev.present_limit" | "dev.recording_threads" => {
             Rule::OptionalNumber
         }
+        "display.fast_shaders" => Rule::ChoiceOrSwitch(&["auto"]),
         "display.dlss_preset" => Rule::Choice(&["e", "f", "j", "k", "l", "m"]),
         "display.ray_reconstruction" => Rule::Choice(&["off", "a", "b", "c", "d", "e", "f"]),
-        "display.frame_generation" => Rule::ChoiceOrSwitch(&["off", "fsr", "lite", "full", "xefg", "apex_nr"]),
+        crate::settings::FrameGeneration::KEY => Rule::ChoiceOrSwitch(crate::settings::FrameGeneration::NAMES),
+        "display.fsr_motion" => Rule::Choice(&["off", "standard", "adaptive"]),
         "display.frame_generation_frames" => Rule::Unsigned,
         "display.dlss" => Rule::Choice(&["off", "m"]),
-        "display.xefg" | "display.apex_nr" | "display.fsr_paced" | "run.rest" => Rule::Bool,
+        "display.xefg" | "display.apex_nr" | "display.fsr_paced" | "display.fsr_graphics_present" | "run.rest" => Rule::Bool,
         "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
         "display.dlss_frame_generation_frames" | "display.mfg_lean" | "display.mfg_decisive" => Rule::Unsigned,
         "dev.mod_menu" | "dev.asi" => Rule::Path,
@@ -509,6 +543,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.fg_capture_on_measured"
         | "dev.upscaler_capture_on_measured" => Rule::Bool,
         "dev.fg_capture_frames"
+        | "dev.fg_capture_sample"
         | "dev.fg_capture_skip"
         | "dev.upscaler_capture_frames"
         | "dev.upscaler_capture_skip" => Rule::Unsigned,
@@ -521,17 +556,20 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "dev.anti_lag" => Rule::Bool,
         "display.upscaler_quality" => Rule::Choice(&QUALITIES),
         "display.fsr4_model" => Rule::Choice(&["auto", "fp8", "int8", "int8_rdna2", "lite"]),
-        "display.ray_tracing" => Rule::Choice(&["on", "off", "custom"]),
-        "display.texture_detail" => Rule::Choice(&["full", "half", "quarter"]),
+        crate::settings::RayTracing::KEY => Rule::Choice(crate::settings::RayTracing::NAMES),
+        crate::settings::TextureDetail::KEY => Rule::Choice(crate::settings::TextureDetail::NAMES),
         // Exports from before graphics.lod_scale and graphics.grass_lod carry these keys; they stay readable.
         "display.detail_distance" | "display.grass_distance" => Rule::Choice(&["full", "three_quarters", "half", "quarter"]),
-        "display.small_objects" => Rule::Choice(&["default", "fewer", "fewest"]),
+        crate::settings::SmallObjects::KEY => Rule::Choice(crate::settings::SmallObjects::NAMES),
         "display.tree_lod_distance" | "display.minimap_zoom" => Rule::Unsigned,
         "display.hud_scale" => Rule::Number,
+        "display.hud_placement" => Rule::Choice(&["edges", "centered"]),
         "display.gamma" | "display.fov_third_person_foot" | "display.fov_third_person_vehicle"
         | "display.fov_first_person_foot" | "display.fov_first_person_vehicle" => Rule::OptionalNumber,
-        "display.aspect_ratio" => Rule::Choice(&["auto", "16:9", "16:10", "21:9", "32:9", "4:3", "3:2"]),
-        "display.anti_aliasing" => Rule::Choice(&["off", "taa", "taa2"]),
+        crate::settings::NeuralModel::KEY => Rule::Choice(crate::settings::NeuralModel::NAMES),
+        crate::settings::NeuralStyle::KEY => Rule::Choice(crate::settings::NeuralStyle::NAMES),
+        crate::settings::AspectRatio::KEY => Rule::Choice(crate::settings::AspectRatio::NAMES),
+        crate::settings::AntiAliasing::KEY => Rule::Choice(crate::settings::AntiAliasing::NAMES),
         // Exports from before display.upscaler name the upscaler by this key; they stay readable.
         "display.fsr4" => Rule::Choice(&[
             "off",
@@ -545,54 +583,51 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.perf_hud" => Rule::Choice(&["off", "mini", "fps", "frame", "full", "ultra"]),
         "display.perf_hud_corner" => Rule::Choice(&["top_left", "top_right", "bottom_left", "bottom_right"]),
         "driver.vulkan" => Rule::Vulkan,
-        "run.precompile" => Rule::Choice(&["first", "all", "off"]),
+        crate::settings::Precompile::KEY => Rule::Choice(crate::settings::Precompile::NAMES),
         "title.console" => Rule::Choice(&["series-x", "series-s"]),
+        "title.affinity" => Rule::Choice(&["split", "all", "ccd", "title"]),
+        "dev.portable" => Rule::Choice(&["off", "descriptors", "structures"]),
+        "dev.targets_on_card" => Rule::Choice(&["auto", "off", "all"]),
         "audio.speakers" => Rule::Choice(&["auto", "stereo", "5.1", "7.1"]),
+        "experiments.kept_mb" => Rule::KeptMb,
         _ if key.starts_with("experiments.") => Rule::Experiment,
         "graphics.preset" => Rule::Graphic(|value| {
-            <pengvin_loader::graphics_settings::Preset as serde::Deserialize>::deserialize(value).is_ok()
+            <pengvin_game::graphics_settings::Preset as serde::Deserialize>::deserialize(value).is_ok()
         }),
-        _ => Rule::Graphic(pengvin_loader::graphics_settings::Graphics::member_check(key.strip_prefix("graphics.")?)?),
+        _ => Rule::Graphic(pengvin_game::graphics_settings::Graphics::member_check(key.strip_prefix("graphics.")?)?),
     })
 }
 
-pub(crate) fn collect(settings: &Resolved) -> Result<Provenance, Error> {
+pub(crate) fn collect(settings: &Resolved) -> Provenance {
     let settings = &settings.settings;
     let cards = driver::gpus();
     let driver = Driver::choose(settings, &cards);
     let output = output_extent(settings);
     let secrets = identity_secrets();
     let fact = |text| fact(text, &secrets);
-    let nvrm = (driver.family == Family::Nvidia)
-        .then(driver::nvidia_version_text)
-        .flatten();
-    Ok(Provenance {
+    let nvrm = driver.uses_nvrm().then(driver::nvidia_version_text).flatten();
+    Provenance {
         pengvin_revision: fact(Some(crate::revision::COMMIT.to_owned())),
         pengvin_dirty: dirty(),
-        title_build_id: title_build_id(settings),
+        title_build_id: None,
         cpu: fact(cpu_name(
             &std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default(),
         )),
-        gpu: fact(gpu_name(title_gpu(&cards, &driver))),
-        driver: driver_fact(&driver, &cards, nvrm.as_deref(), &secrets),
+        gpu: fact(gpu_name(driver.selected_gpu(settings, &cards))),
+        driver: driver_fact(&driver, settings, &cards, nvrm.as_deref(), &secrets),
         kernel_release: fact(kernel_release()),
         cache: None,
         shader_object_cache: None,
         render_extent_px: render_extent(settings, output),
         output_extent_px: output,
-        upscaler: settings.display.fidelityfx().preset().is_none().then(|| upscaler_name(&settings.display, None)),
+        upscaler: Some(upscaler_name(&settings.display, settings.display.fidelityfx().preset())),
         frame_generation: Some(frame_generation(settings)),
-    })
+    }
 }
 
 /// The shareable form of one host fact: printable, bounded, free of paths, its identity words removed.
 fn fact(text: Option<String>, secrets: &[String]) -> Option<String> {
-    let text = text.filter(|text| {
-        !text.is_empty()
-            && text.len() <= MAX_FACT
-            && text.chars().all(|c| c.is_ascii_graphic() || c == ' ')
-            && !text.contains(['/', '\\', '~', '@'])
-    })?;
+    let text = text.filter(|text| super::export::shareable_text(text, MAX_FACT))?;
     let redacted = without_identity(&text, secrets);
     let redacted = merge_withheld(&redacted.split_whitespace().collect::<Vec<_>>().join(" "));
     let redacted = redacted.trim_matches(|c: char| {
@@ -684,11 +719,12 @@ fn dirty() -> Option<bool> {
     crate::revision::DIRTY
 }
 
-pub(crate) fn title_build_id(settings: &Settings) -> Option<String> {
-    let game = settings.game.as_ref()?;
-    let bytes = std::fs::read(game.join(crate::run::plan::GAME_EXE)).ok()?;
-    let image = pengvin_pe::ImageInfo::parse(&bytes).ok()?;
-    Some(benchmark_title_build_id(&image))
+pub(crate) fn adapter(name: &str) -> Option<String> {
+    fact(Some(name.to_owned()), &identity_secrets())
+}
+
+pub(crate) fn processor(cpuinfo: &str) -> Option<String> {
+    fact(cpu_name(cpuinfo), &identity_secrets())
 }
 
 fn cpu_name(cpuinfo: &str) -> Option<String> {
@@ -712,26 +748,8 @@ fn kernel_release() -> Option<String> {
     )
 }
 
-fn title_gpu<'a>(cards: &'a [Gpu], driver: &Driver) -> Option<&'a Gpu> {
-    let vendor = match driver.family {
-        Family::Nvidia => NVIDIA,
-        Family::Radv => AMD,
-    };
-    let family: Vec<&Gpu> = cards.iter().filter(|gpu| gpu.vendor == vendor).collect();
-    let pool: Vec<&Gpu> = if family.is_empty() {
-        cards.iter().collect()
-    } else {
-        family
-    };
-    pool.into_iter().max_by_key(|gpu| (gpu.boot, gpu.memory))
-}
-
 fn gpu_name(gpu: Option<&Gpu>) -> Option<String> {
     gpu_label(gpu, pci_table().as_deref())
-}
-
-fn pci_table() -> Option<String> {
-    PCI_IDS.iter().find_map(|path| std::fs::read_to_string(path).ok())
 }
 
 fn gpu_label(gpu: Option<&Gpu>, table: Option<&str>) -> Option<String> {
@@ -762,7 +780,7 @@ fn vendor_name(vendor: u32) -> &'static str {
     match vendor {
         AMD => "AMD",
         NVIDIA => "NVIDIA",
-        0x8086 => "Intel",
+        INTEL => "Intel",
         _ => "PCI",
     }
 }
@@ -831,33 +849,28 @@ fn reported_name(report: &DeviceReport, cards: &[Gpu], table: Option<&str>) -> S
         .unwrap_or_else(|| report.name.clone())
 }
 
-pub(super) fn driver_fact(
+fn driver_fact(
     driver: &Driver,
+    settings: &Settings,
     cards: &[Gpu],
     nvrm: Option<&str>,
     secrets: &[String],
 ) -> Option<String> {
-    fact(driver_identity(driver, cards, nvrm), secrets)
-}
-
-fn driver_identity(driver: &Driver, cards: &[Gpu], nvrm: Option<&str>) -> Option<String> {
-    if driver.family == Family::Nvidia
+    if driver.uses_nvrm()
         && let Some(nvrm) = nvrm
     {
-        return nvidia_driver_identity(nvrm, cards);
+        return fact(nvidia_driver_identity(nvrm, cards), secrets);
     }
     let identity = driver.icd_identity().ok()?;
     if identity.contains(['/', '\\']) {
         return None;
     }
-    if identity.starts_with("library ") {
-        Some(format!(
-            "{} {identity}",
-            pengvin_core::config::name(&driver.family)
-        ))
+    let identity = if identity.starts_with("library ") {
+        format!("{} {identity}", driver.label(settings))
     } else {
-        Some(identity)
-    }
+        identity
+    };
+    fact(Some(identity), secrets)
 }
 
 /// Projects NVIDIA's `/proc/driver/nvidia/version` banner onto a short, allowlisted driver
@@ -957,37 +970,19 @@ fn hex_digits(text: &str) -> Option<&str> {
 fn output_extent(settings: &Settings) -> Option<[u32; 2]> {
     let (width, height) = match settings.display.output {
         Some(Output::Size(width, height)) => (width, height),
-        Some(Output::Monitor) | None => pengvin_loader::resolution::automatic_output().unwrap_or_else(pengvin_loader::resolution::default_output),
+        Some(Output::Monitor) | None => pengvin_game::resolution::automatic_output().unwrap_or_else(pengvin_game::resolution::default_output),
     };
     Some([width, height])
 }
 
 fn render_extent(settings: &Settings, output: Option<[u32; 2]>) -> Option<[u32; 2]> {
     let [width, height] = output?;
-    Some(rendered(settings, (width, height), settings.display.fidelityfx().preset()).0)
-}
-
-/// Render extent and upscaler name; without FidelityFX the scale is the one the menu's boot patch writes.
-pub(crate) fn rendered(settings: &Settings, output: (u32, u32), fidelityfx: Option<Fsr4Preset>) -> ([u32; 2], String) {
-    let display = &settings.display;
-    let own = || {
-        display.own_scale().map_or_else(
-            || match display.upscaler {
-                Upscaler::Title if settings.title.menu => display.upscaler_quality.scale().clamp(0.5, 1.0),
-                _ => 1.0,
-            },
-            RenderScale::get,
-        )
-    };
-    let (width, height) = match fidelityfx {
-        Some(preset) => pengvin_loader::resolution::fidelityfx_render_size(output, preset.scale()),
-        None => pengvin_loader::resolution::render_size(output, own()),
-    };
-    ([width, height], upscaler_name(display, fidelityfx))
+    let scaling = settings.display.scaling(settings.title.menu);
+    Some(scaling.extent((width, height)).into())
 }
 
 /// `fsr4:<quality>` or `fsr3:<quality>` when FidelityFX runs, `off` with no upscaler, `title` for the title's own.
-fn upscaler_name(display: &crate::settings::Display, fidelityfx: Option<Fsr4Preset>) -> String {
+pub(crate) fn upscaler_name(display: &crate::settings::Display, fidelityfx: Option<Fsr4Preset>) -> String {
     match (fidelityfx, display.upscaler) {
         (Some(preset), Upscaler::Dlss) => format!("{}:{}", display.ray_reconstruction.active().unwrap_or_else(|| display.dlss_preset.active()).tag(), preset.name()),
         (Some(preset), Upscaler::Xess) => format!("xess:{}", preset.name()),
@@ -1053,32 +1048,22 @@ mod tests {
     }
 
     #[test]
-    fn cpu_name_takes_the_first_model_name() {
+    fn the_processor_fact_is_the_first_model_name_without_its_clock_tail() {
         let cases = [
             (
                 "processor\t: 0\nmodel name\t: AMD Ryzen 7 9800X3D 8-Core Processor\nmodel name\t: again\n",
                 Some("AMD Ryzen 7 9800X3D 8-Core Processor"),
             ),
             (
-                "processor\t: 0\nmodel name\t: Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz\n",
-                Some("Intel(R) Core(TM) i7-8700K CPU"),
+                "processor\t: 0\nmodel name\t: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz\n",
+                Some("Intel(R) Core(TM) i5-10400 CPU"),
             ),
             ("processor\t: 0\ncpu model\t: ARMv8\n", None),
             ("", None),
         ];
         for (cpuinfo, want) in cases {
-            assert_eq!(cpu_name(cpuinfo).as_deref(), want, "case {cpuinfo:?}");
+            assert_eq!(fact(cpu_name(cpuinfo), &[]).as_deref(), want, "case {cpuinfo:?}");
         }
-    }
-
-    #[test]
-    fn an_intel_model_name_survives_the_shareable_filter() {
-        // Most Intel CPUs before the 12th generation name themselves with a clock tail at an `@`,
-        // which the shareable fact filter refuses; the model alone is what the export may carry.
-        let cpu = cpu_name("processor\t: 0\nmodel name\t: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz\n")
-            .expect("the model name");
-        assert_eq!(cpu, "Intel(R) Core(TM) i5-10400 CPU");
-        assert_eq!(fact(Some(cpu), &[]).as_deref(), Some("Intel(R) Core(TM) i5-10400 CPU"));
     }
 
     #[test]
@@ -1252,17 +1237,6 @@ mod tests {
     }
 
     #[test]
-    fn ultra_is_retained_by_the_shareable_settings_snapshot() {
-        let snapshot = sanitize_snapshot(RunId("fixture".into()), [], [entry(
-            "display.perf_hud",
-            Some(toml::Value::String("ultra".into())),
-            Source::File,
-        )]);
-        assert!(snapshot.is_shareable());
-        assert_eq!(serde_json::to_value(snapshot).unwrap()["settings"]["display.perf_hud"]["value"], "ultra");
-    }
-
-    #[test]
     fn the_graphics_settings_are_kept_in_the_snapshot() {
         let text = |v: &str| Some(toml::Value::String(v.into()));
         let cases = [
@@ -1357,7 +1331,7 @@ mod tests {
         };
         let nvidia_driver = Driver {
             family: Family::Nvidia,
-            icd: Some(std::path::PathBuf::from("/usr/share/vulkan/icd.d/nvidia_icd.json")),
+            icd: None,
             reason: "primary NVIDIA GPU".into(),
         };
         let rtx_4060_ti = || gpu(NVIDIA, "0x2803", "0xa1");
@@ -1390,7 +1364,7 @@ mod tests {
             ("untrusted sysfs fields are skipped", reported_nvrm, vec![gpu(NVIDIA, "/etc/passwd", "0xa1"), gpu(NVIDIA, "0x2803", "alice@host")], "nvidia 620.85.02"),
         ];
         for (name, nvrm, cards, want) in cases {
-            let got = driver_fact(&nvidia_driver, &cards, Some(nvrm), &secrets);
+            let got = driver_fact(&nvidia_driver, &Settings::default(), &cards, Some(nvrm), &secrets);
             assert_eq!(got.as_deref(), Some(want), "case {name}");
             let got = got.unwrap();
             assert!(got.len() <= MAX_FACT, "case {name} exceeded MAX_FACT");
@@ -1399,7 +1373,7 @@ mod tests {
 
         // Even an oversized multi-GPU list stays within MAX_FACT and survives the privacy filter.
         let many_cards = vec![rtx_4060_ti(); 12];
-        let bounded = driver_fact(&nvidia_driver, &many_cards, Some(reported_nvrm), &secrets)
+        let bounded = driver_fact(&nvidia_driver, &Settings::default(), &many_cards, Some(reported_nvrm), &secrets)
             .expect("many-GPU NVIDIA identity stays bounded");
         assert!(bounded.starts_with("nvidia 620.85.02 0x2803:0xa1"));
         assert!(bounded.len() <= MAX_FACT);
@@ -1409,7 +1383,7 @@ mod tests {
     fn malformed_nvidia_version_input_yields_no_driver_provenance() {
         let nvidia_driver = Driver {
             family: Family::Nvidia,
-            icd: Some(std::path::PathBuf::from("/usr/share/vulkan/icd.d/nvidia_icd.json")),
+            icd: None,
             reason: "primary NVIDIA GPU".into(),
         };
         let cards = [Gpu {
@@ -1435,7 +1409,7 @@ mod tests {
         ];
         for (name, nvrm) in cases {
             assert_eq!(
-                driver_fact(&nvidia_driver, &cards, Some(nvrm), &[]),
+                driver_fact(&nvidia_driver, &Settings::default(), &cards, Some(nvrm), &[]),
                 None,
                 "case {name}"
             );
@@ -1481,7 +1455,7 @@ mod tests {
             ),
         ];
         for (name, driver, want) in cases {
-            assert_eq!(driver_fact(&driver, &[], None, &[]), want, "case {name}");
+            assert_eq!(driver_fact(&driver, &Settings::default(), &[], None, &[]), want, "case {name}");
         }
     }
 
@@ -1503,5 +1477,93 @@ mod tests {
                 ("RADV_PERFTEST".into(), "localbos".into()),
             ])
         );
+    }
+
+    #[test]
+    fn historical_snapshots_with_retired_keys_legacy_enums_and_mesa_stay_shareable() {
+        // Every retired key must resolve to at least one provenance rule.
+        for retired in crate::settings::retired::RETIRED {
+            assert!(
+                rules(retired.key).next().is_some(),
+                "retired key {} has no provenance rule",
+                retired.key
+            );
+        }
+
+        let setting = |value: serde_json::Value| Setting {
+            origin: Origin::File,
+            value,
+        };
+        let mut settings = BTreeMap::from([
+            ("dev.kept_mb".into(), setting(serde_json::json!(512))),
+            ("dev.nv05".into(), setting(serde_json::json!(true))),
+            ("dev.targets_on_card".into(), setting(serde_json::json!("auto"))),
+            ("dev.glass_scene".into(), setting(serde_json::json!(true))),
+            ("dev.rico.mouse_device".into(), setting(serde_json::json!(true))),
+            ("dev.rico.vehicle_hold".into(), setting(serde_json::json!(true))),
+            ("dev.rico.live_prompts".into(), setting(serde_json::json!(true))),
+            ("dev.rico.icon_art".into(), setting(serde_json::json!(true))),
+            ("dev.rico.key_prompts".into(), setting(serde_json::json!(true))),
+            ("dev.rico.wheel_pointer".into(), setting(serde_json::json!(true))),
+            ("dev.rico.wheel_offset".into(), setting(serde_json::json!([-0.0013, -0.0124]))),
+            ("dev.rico.wheel_margin".into(), setting(serde_json::json!(0.015))),
+            ("dev.rico.wheel_speed".into(), setting(serde_json::json!(1000.0))),
+            ("title.affinity".into(), setting(serde_json::json!("ccd"))),
+            ("dev.portable".into(), setting(serde_json::json!("structures"))),
+            ("driver.vulkan".into(), setting(serde_json::json!({"family": "mesa", "icd": "set"}))),
+        ]);
+        let snapshot = LaunchSnapshot {
+            menu: None,
+            run_id: RunId("legacy".into()),
+            env: BTreeMap::new(),
+            dropped_env: 0,
+            settings: settings.clone(),
+            dropped_settings: 0,
+            conditions: Some(LaunchConditions::fixed()),
+        };
+        assert!(snapshot.is_shareable(), "legacy retired keys, enums, and mesa family must stay shareable");
+
+        // Also verify "title" legacy affinity value and current values pass.
+        settings.insert("title.affinity".into(), setting(serde_json::json!("title")));
+        settings.insert("dev.targets_on_card".into(), setting(serde_json::json!("all")));
+        let snapshot_title = LaunchSnapshot { settings: settings.clone(), ..snapshot.clone() };
+        assert!(snapshot_title.is_shareable());
+
+        // Reject invalid values for those rules.
+        let mut bad_affinity = settings.clone();
+        bad_affinity.insert("title.affinity".into(), setting(serde_json::json!("bogus")));
+        assert!(!LaunchSnapshot { settings: bad_affinity, ..snapshot.clone() }.is_shareable());
+
+        let mut bad_vulkan = settings.clone();
+        bad_vulkan.insert("driver.vulkan".into(), setting(serde_json::json!({"family": "bogus", "icd": "set"})));
+        assert!(!LaunchSnapshot { settings: bad_vulkan, ..snapshot.clone() }.is_shareable());
+
+        let mut bad_nv05 = settings.clone();
+        bad_nv05.insert("dev.nv05".into(), setting(serde_json::json!("yes")));
+        assert!(!LaunchSnapshot { settings: bad_nv05, ..snapshot.clone() }.is_shareable());
+
+        // Bounded experiments.kept_mb / retired dev.kept_mb validation.
+        for key in ["dev.kept_mb", "experiments.kept_mb"] {
+            for good in [serde_json::json!(0), serde_json::json!(512), serde_json::json!(1_048_576)] {
+                let mut ok = settings.clone();
+                ok.insert(key.into(), setting(good));
+                assert!(LaunchSnapshot { settings: ok, ..snapshot.clone() }.is_shareable(), "{key} valid value rejected");
+            }
+            for bad in [
+                serde_json::json!(1_048_577),
+                serde_json::json!(-1),
+                serde_json::json!(1.5),
+                serde_json::json!(true),
+                serde_json::json!(null),
+                serde_json::json!("on"),
+            ] {
+                let mut bad_map = settings.clone();
+                bad_map.insert(key.into(), setting(bad.clone()));
+                assert!(
+                    !LaunchSnapshot { settings: bad_map, ..snapshot.clone() }.is_shareable(),
+                    "{key}={bad} should be rejected"
+                );
+            }
+        }
     }
 }

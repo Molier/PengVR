@@ -158,6 +158,17 @@ pub struct Info {
     pub method: Method,
 }
 
+/// What [`Table::around`] answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Around {
+    /// The space held for the title that the address is in.
+    pub held: Option<Range<usize>>,
+    /// The end of the nearest reservation or hold that ends at or before the address; 0 if none.
+    pub before: usize,
+    /// The start of the nearest reservation or hold after the address; `usize::MAX` if none.
+    pub after: usize,
+}
+
 /// Bytes of committed memory that is a reservation's own, touched or not, by whom the reservation
 /// is for. A page that shows a store is the store's and is not here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -240,6 +251,8 @@ pub struct Table {
     holds: Vec<Range<usize>>,
     reservations: BTreeMap<usize, Held>,
     runs: BTreeMap<usize, Run>,
+    // Store changes have their own boundaries: adjacent mappings can merge into one run.
+    store_changes: BTreeMap<usize, u64>,
     stores: Vec<Option<stores::Stored>>,
     pins: Vec<pins::Hold>,
     next_hold: u64,
@@ -371,6 +384,7 @@ impl Table {
             holds: Vec::new(),
             reservations: BTreeMap::new(),
             runs: BTreeMap::new(),
+            store_changes: BTreeMap::new(),
             stores: Vec::new(),
             pins: Vec::new(),
             next_hold: 0,
@@ -522,6 +536,8 @@ impl Table {
                 }
             }
         };
+        // reserved rows have no store writes to drain until `record` bumps the generation on map.
+        self.store_changes.insert(base, Self::store_generation());
         self.reservations.insert(
             base,
             Held {
@@ -560,6 +576,7 @@ impl Table {
 
     fn forget(&mut self, base: usize, end: usize) {
         bits::gone(base..end);
+        self.store_changes.extract_if(base..end, |_, _| true).for_each(drop);
         let held = self.reservations.remove(&base);
         if held.is_some_and(|held| held.watch.is_some()) {
             dirty::released();
@@ -613,6 +630,7 @@ impl Table {
         for at in [range.start, range.end] {
             if at > base && at < held.end {
                 self.cut(at);
+                self.cut_store_change(at);
                 let end = self
                     .reservations
                     .range(..at)
@@ -807,10 +825,16 @@ impl Table {
                 // (`holding` checked it) and that are not committed, so nothing else lives there.
                 let got =
                     unsafe { libc::mmap(start as *mut c_void, n, access.bits(), flags, -1, 0) };
-                if got as usize == start
-                    && let Some(watch) = held.watch
-                {
-                    refused = dirty::committed(start, run.end, watch, access);
+                if got as usize == start {
+                    if let Some(watch) = held.watch {
+                        refused = dirty::committed(start, run.end, watch, access);
+                    } else if n >= (2 << 20) {
+                        // SAFETY: `start..start + n` was just mapped anonymously and is not
+                        // watched for 4 KiB dirty tracking; `MADV_HUGEPAGE` is a best-effort hint.
+                        unsafe {
+                            libc::madvise(start as *mut c_void, n, libc::MADV_HUGEPAGE);
+                        }
+                    }
                 }
                 (got as usize == start).then_some(()).ok_or_else(Refused::kernel)
             };
@@ -983,6 +1007,29 @@ impl Table {
             .map(|(&base, _)| base)
     }
 
+    /// What the table has around `at`: the hold `at` is in, and the nearest reservation or hold
+    /// edges on either side of it.
+    pub fn around(&self, at: usize) -> Around {
+        let ends = self
+            .reservations
+            .range(..=at)
+            .rev()
+            .map(|(_, held)| held.end)
+            .take(2)
+            .chain(self.holds.iter().map(|hold| hold.end));
+        let starts = self
+            .reservations
+            .range(at.saturating_add(1)..)
+            .map(|(&base, _)| base)
+            .take(1)
+            .chain(self.holds.iter().map(|hold| hold.start));
+        Around {
+            held: self.holds.iter().find(|hold| hold.contains(&at)).cloned(),
+            before: ends.filter(|&end| end <= at).max().unwrap_or(0),
+            after: starts.filter(|&start| start > at).min().unwrap_or(usize::MAX),
+        }
+    }
+
     pub fn query(&self, at: usize) -> Option<Info> {
         let reservation = self.reservation(at)?;
         let (&start, run) = self.runs.range(..=at).next_back()?;
@@ -1115,6 +1162,13 @@ pub fn transact<R>(mut change: impl FnMut(&mut Table) -> R) -> R {
     }
 }
 
+/// Runs `f` with the table held: no change through the table (a mapping, a protection) runs
+/// meanwhile. `f` must not ask the table for anything, it would wait for itself.
+pub fn with_table_held<R>(f: impl FnOnce() -> R) -> R {
+    let (_held, _inside) = table();
+    f()
+}
+
 pub fn hold(space: Range<usize>) -> Result<(), String> {
     transact(|table| table.hold(space.clone()))
 }
@@ -1151,6 +1205,10 @@ pub fn next_reservation(at: usize) -> Option<usize> {
     transact(|table| table.next_reservation(at))
 }
 
+pub fn around(at: usize) -> Around {
+    transact(|table| table.around(at))
+}
+
 pub const WALKED: usize = 256;
 
 pub fn rows() -> Vec<Row> {
@@ -1169,4 +1227,4 @@ pub fn holds() -> Vec<Range<usize>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

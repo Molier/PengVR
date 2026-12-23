@@ -1,8 +1,9 @@
+use crate::spirv::cfg::Cond;
 use std::collections::HashMap;
 
 use crate::gfx10::{Encoding, Fields, Instruction, Operand};
 
-use super::builder::SpirvBuilder;
+use super::builder::Builder;
 use super::cfg::{Cfg, Region};
 use super::ops::*;
 use super::pcrel::{self, CodeReads, Root};
@@ -207,7 +208,7 @@ impl Vars {
         self.payload_bytes.div_ceil(4)
     }
 
-    fn global(b: &mut SpirvBuilder, slot: &mut Option<u32>, sc: u32, dwords: u32) -> u32 {
+    fn global(b: &mut Builder, slot: &mut Option<u32>, sc: u32, dwords: u32) -> u32 {
         if let Some(v) = *slot {
             return v;
         }
@@ -220,12 +221,12 @@ impl Vars {
         v
     }
 
-    fn payload(&mut self, b: &mut SpirvBuilder) -> u32 {
+    fn payload(&mut self, b: &mut Builder) -> u32 {
         let dwords = self.payload_dwords() + 1;
         Self::global(b, &mut self.payload, SC_TASK_PAYLOAD_WORKGROUP_EXT, dwords)
     }
 
-    fn array(&mut self, b: &mut SpirvBuilder, space: Space) -> (u32, u32) {
+    fn array(&mut self, b: &mut Builder, space: Space) -> (u32, u32) {
         match space {
             Space::Launch => (
                 Self::global(b, &mut self.launch, SC_WORKGROUP, LAUNCH_BYTES / 4),
@@ -246,7 +247,7 @@ impl Vars {
         }
     }
 
-    fn element(&mut self, b: &mut SpirvBuilder, space: Space, index: u32) -> u32 {
+    fn element(&mut self, b: &mut Builder, space: Space, index: u32) -> u32 {
         let (var, sc) = self.array(b, space);
         let u32_ty = b.ty_u32();
         let last = b.const_u32((self.bytes(space) / 4).saturating_sub(1));
@@ -255,14 +256,14 @@ impl Vars {
         b.access_chain(ptr_ty, var, &[i])
     }
 
-    fn payload_element(&mut self, b: &mut SpirvBuilder, index: u32) -> u32 {
+    fn payload_element(&mut self, b: &mut Builder, index: u32) -> u32 {
         let var = self.payload(b);
         let u32_ty = b.ty_u32();
         let ptr_ty = b.ty_ptr(SC_TASK_PAYLOAD_WORKGROUP_EXT, u32_ty);
         b.access_chain(ptr_ty, var, &[index])
     }
 
-    fn offset(&self, b: &mut SpirvBuilder, space: Space, addr: u32, bytes: u32) -> (u32, u32) {
+    fn offset(&self, b: &mut Builder, space: Space, addr: u32, bytes: u32) -> (u32, u32) {
         let u32_ty = b.ty_u32();
         let bool_ty = b.ty_bool();
         let inside = match self.bytes(space).checked_sub(bytes) {
@@ -276,7 +277,7 @@ impl Vars {
         (off, inside)
     }
 
-    pub fn pointer(&mut self, b: &mut SpirvBuilder, space: Space, addr: u32) -> u32 {
+    pub fn pointer(&mut self, b: &mut Builder, space: Space, addr: u32) -> u32 {
         let u32_ty = b.ty_u32();
         let off = b.emit_res(OP_U_CONVERT, u32_ty, &[addr]);
         let two = b.const_u32(2);
@@ -284,7 +285,7 @@ impl Vars {
         self.element(b, space, index)
     }
 
-    pub fn load(&mut self, b: &mut SpirvBuilder, space: Space, addr: u32, bytes: u32, scalar: bool) -> u32 {
+    pub fn load(&mut self, b: &mut Builder, space: Space, addr: u32, bytes: u32, scalar: bool) -> u32 {
         let u32_ty = b.ty_u32();
         let bool_ty = b.ty_bool();
         let zero = b.const_u32(0);
@@ -326,7 +327,7 @@ impl Vars {
         b.select(u32_ty, inside, value, zero)
     }
 
-    pub fn store(&mut self, b: &mut SpirvBuilder, space: Space, addr: u32, bytes: u32, value: u32) {
+    pub fn store(&mut self, b: &mut Builder, space: Space, addr: u32, bytes: u32, value: u32) {
         let u32_ty = b.ty_u32();
         let u64_ty = b.ty_u64();
         let bool_ty = b.ty_bool();
@@ -392,13 +393,13 @@ impl Vars {
         b.label(merge_lbl);
     }
 
-    fn barrier(b: &mut SpirvBuilder) {
+    fn barrier(b: &mut Builder) {
         let wg = b.const_u32(SCOPE_WORKGROUP);
         let sem = b.const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY);
         b.emit(OP_CONTROL_BARRIER, &[wg, wg, sem]);
     }
 
-    fn leader(b: &mut SpirvBuilder, lane: u32, body: impl FnOnce(&mut SpirvBuilder)) {
+    fn leader(b: &mut Builder, lane: u32, body: impl FnOnce(&mut Builder)) {
         let bool_ty = b.ty_bool();
         let zero = b.const_u32(0);
         let first = b.emit_res(OP_I_EQUAL, bool_ty, &[lane, zero]);
@@ -412,7 +413,7 @@ impl Vars {
         b.label(merge_lbl);
     }
 
-    pub fn prologue(&mut self, b: &mut SpirvBuilder, lane: u32) {
+    pub fn prologue(&mut self, b: &mut Builder, lane: u32) {
         let zero = b.const_u32(0);
         let mut slots = Vec::new();
         for k in 0..LAUNCH_BYTES / 4 {
@@ -427,7 +428,7 @@ impl Vars {
         Self::barrier(b);
     }
 
-    pub fn epilogue(&mut self, b: &mut SpirvBuilder, lane: u32) {
+    pub fn epilogue(&mut self, b: &mut Builder, lane: u32) {
         let u32_ty = b.ty_u32();
         let bool_ty = b.ty_bool();
         Self::barrier(b);
@@ -451,7 +452,7 @@ impl Vars {
             b.label(pre);
             b.branch(header);
             b.label(header);
-            b.emit(OP_PHI, &[u32_ty, i, lane, pre, next, cont]);
+            b.define(OP_PHI, u32_ty, i, &[lane, pre, next, cont]);
             let more = b.emit_res(OP_U_LESS_THAN, bool_ty, &[i, end]);
             b.loop_merge(merge, cont);
             b.branch_cond(more, body, merge);
@@ -462,7 +463,7 @@ impl Vars {
             b.store(to, v);
             b.branch(cont);
             b.label(cont);
-            b.emit(OP_I_ADD, &[u32_ty, next, i, step]);
+            b.define(OP_I_ADD, u32_ty, next, &[i, step]);
             b.branch(header);
             b.label(merge);
         }
@@ -479,7 +480,7 @@ impl Vars {
         b.emit(OP_EMIT_MESH_TASKS_EXT, &[x, y, one, payload]);
     }
 
-    pub fn launched(&mut self, b: &mut SpirvBuilder) -> u32 {
+    pub fn launched(&mut self, b: &mut Builder) -> u32 {
         let u32_ty = b.ty_u32();
         let at = b.const_u32(self.payload_dwords());
         let hidden = self.payload_element(b, at);
@@ -513,7 +514,7 @@ fn zero_addr(inst: &Instruction) -> Option<Operand> {
 fn group_broadcast<'a>(cfg: &'a Cfg, item: &Region) -> Option<&'a [Instruction]> {
     let Region::If {
         header: 0,
-        cond_op: "s_cbranch_scc1",
+        cond_op: Cond::Op("s_cbranch_scc1"),
         then_body,
         else_body: Some(other),
     } = item
@@ -688,7 +689,6 @@ pub(crate) fn mesh_plan<'a>(
     items: &[Region],
     opts: &ShaderOptions,
 ) -> Option<MeshPlan<'a>> {
-    crate::dependencies::record(1);
     if cfg.uses_dynamic_vgprs
         || opts.vgprs != 0 && cfg.max_vgpr > opts.vgprs
         || opts.workgroup_size != [128, 1, 1]
@@ -702,14 +702,33 @@ pub(crate) fn mesh_plan<'a>(
     Some(MeshPlan { group, exports, counts })
 }
 
+pub(super) struct PairedMesh {
+    pub compare: usize,
+    pub indices: [Operand; 3],
+}
+
+// Splitting at barriers breaks up both sides of the exchange. Keep its proof
+// and the guest compare offset, then borrow the unchanged exports after splitting.
+pub(super) fn paired_mesh(cfg: &Cfg, opts: &ShaderOptions) -> Option<PairedMesh> {
+    if !(opts.nvk_mesh() || opts.target.nvidia_shapes && opts.target.uniform_mesh_outputs)
+        || opts.target.mesh_via_compute || opts.probe.is_some() || opts.ngg_es_verts == 0
+    {
+        return None;
+    }
+    let Region::Seq(items) = cfg.structure().ok()? else { return None };
+    let plan = mesh_plan(cfg, &items, opts)?;
+    let super::exact::Counts::Exact(indices) = plan.counts? else { return None };
+    let [.., Region::If { header, .. }, _, _, _] = items.as_slice() else { return None };
+    Some(PairedMesh { compare: cfg.blocks[*header].insts.last()?.offset, indices })
+}
+
 pub(crate) struct ExportGuard<'a> {
     pub count: Operand,
     pub lane: Operand,
     pub body: &'a [Instruction],
 }
 
-fn mesh_exports<'a>(cfg: &'a Cfg, seq: &[Region]) -> Option<[ExportGuard<'a>; 2]> {
-    crate::dependencies::record(2);
+pub(super) fn mesh_exports<'a>(cfg: &'a Cfg, seq: &[Region]) -> Option<[ExportGuard<'a>; 2]> {
     let [.., vertices, primitives, Region::End(end)] = seq else {
         return None;
     };
@@ -726,7 +745,7 @@ fn mesh_exports<'a>(cfg: &'a Cfg, seq: &[Region]) -> Option<[ExportGuard<'a>; 2]
     let guard = |item: &Region, prim: bool| {
         let Region::If {
             header,
-            cond_op: "s_cbranch_execz",
+            cond_op: Cond::Op("s_cbranch_execz"),
             then_body,
             else_body: Some(body),
         } = item

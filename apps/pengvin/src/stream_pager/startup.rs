@@ -8,6 +8,7 @@ use super::{
     map_len,
 };
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use pengvin_game::hooks::{StreamPager, StreamedChunks};
 use pengvin_gpu::pager_vram::{self, Pressure};
@@ -30,10 +31,14 @@ static SLAB_FREES_CAUGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 struct Runtime {
     base: usize,
     pager: &'static StreamPager,
+    integrated: bool,
     streamed: &'static StreamedChunks,
     drift: crate::settings::PagerDrift,
     owner: Mutex<Option<StreamPagerOwner<ProviderBacking>>>,
+    title_budget: AtomicU64,
 }
+
+static STREAM_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The process's exit code when NV05 refuses the boot windows.
 const REFUSED_EXIT: i32 = 3;
@@ -72,7 +77,7 @@ fn refuse(refusal: Refusal, a: usize, b: usize, size: usize) -> ! {
         code = REFUSED_EXIT,
         "NV05 refused the pager boot windows: {refusal}; the process ends"
     );
-    pengvin_core::logging::flush();
+    crate::logging::flush();
     std::process::exit(REFUSED_EXIT)
 }
 
@@ -89,6 +94,16 @@ impl Runtime {
 
     fn write(&self, rva: usize, value: usize) {
         unsafe { (self.addr(rva) as *mut usize).write_volatile(value) }
+    }
+
+    fn window_a_of(&self, at: usize) -> Option<usize> {
+        let p = self.pager;
+        let (a, b, size) = (self.read(p.window_a), self.read(p.window_b), self.read(p.window_size));
+        if (b..b + size).contains(&at) {
+            Some(at - b + a)
+        } else {
+            (a..a + size).contains(&at).then_some(at)
+        }
     }
 
     fn init(&self, window_size: u64, pool_size: u64) -> bool {
@@ -116,9 +131,21 @@ impl Runtime {
             size = %format_args!("{size:#x}"),
             "NV05 pager boot arguments"
         );
+        let shared = crate::shared_memory::machine();
         let owner = match boot_windows(a, b, size).and_then(|(cpu, card)| {
-            let budget = self.read(p.budget) as u64;
-            let cap = backing_cap(pool_size, budget, size);
+            let title_budget = self.read(p.budget) as u64;
+            self.title_budget.store(title_budget, Ordering::Relaxed);
+            let budget = shared.map_or(title_budget, |machine| machine.stream_budget(title_budget));
+            if budget != title_budget {
+                STREAM_LIMIT.store(budget, Ordering::Relaxed);
+                self.write(p.budget, budget as usize);
+                tracing::info!(
+                    title_mib = title_budget >> 20,
+                    budget_mib = budget >> 20,
+                    "NV05 pager: the GPU shares the machine's RAM, so the title's streaming budget is held to what the machine has"
+                );
+            }
+            let cap = backing_cap(pool_size.min(budget), budget, size);
             tracing::info!(
                 window_size_mib = window_size >> 20,
                 pool_mib = pool_size >> 20,
@@ -139,6 +166,8 @@ impl Runtime {
         let mut owner = owner;
         if self.drift == crate::settings::PagerDrift::Off && a == b {
             tracing::warn!("NV05 pager: CPU and GPU share one window, keeping placed chunks in RAM");
+        } else if self.drift == crate::settings::PagerDrift::Off && shared.is_some() {
+            tracing::info!("NV05 pager: the GPU's memory is the machine's RAM, keeping placed chunks in RAM");
         } else {
             assert!(
                 owner.keep_kinds_apart(Box::new(reuse_fence)) && owner.pager.host_mut().place_in_vram(),
@@ -220,7 +249,7 @@ const PREGROW: [(pengvin_game::pager::Kind, usize); 2] = [
 ];
 
 fn load_stock(runtime: &Runtime) -> usize {
-    if pengvin_gpu::device_vendor_id() != Some(0x1002) {
+    if runtime.integrated || pengvin_gpu::device_vendor_id() != Some(0x1002) {
         return 0;
     }
     let (backed, cap) = {
@@ -273,7 +302,9 @@ fn start_pool_maker() {
             }
             let mut grown = [0usize; 2];
             let mut stopped = [false; 2];
-            loop {
+            let mut until_sample = 0;
+            let mut low_gtt = false;
+            'pregrow: loop {
                 let mut progressed = false;
                 for (i, &(kind, target)) in PREGROW.iter().enumerate() {
                     // Four GPU blocks for each CPU block, as the footprints are shared.
@@ -285,14 +316,21 @@ fn start_pool_maker() {
                             stopped[i] = true;
                             break;
                         }
-                        // Made before the hold: with the driver's allocation inside it, this loop
-                        // took the lock again before a waiting title thread woke, and the loader
-                        // got no chunk until the whole growth was done (9.8 s with RAM scarce,
-                        // which ran into the title's 30 s hang watchdog).
+                        if until_sample == 0 {
+                            if !pager_vram::can_pregrow_pools(runtime.integrated) {
+                                low_gtt = true;
+                                break 'pregrow;
+                            }
+                            until_sample = pager_vram::SPARE_BLOCKS;
+                        }
+                        // Made before the hold: with the driver's allocation inside it, this loop took the lock
+                        // again before a waiting title thread woke, and the loader got no chunk until the whole
+                        // growth was done (9.8 s with RAM scarce, into the title's 30 s hang watchdog).
                         super::backing::ready_block();
                         let mut owner = super::held::hold(Holder::Grow, &runtime.owner);
                         let Some(owner) = owner.as_mut() else { break };
                         if owner.pager.host_mut().pregrow(kind) {
+                            until_sample -= 1;
                             grown[i] += super::backing::GRAIN;
                             progressed = true;
                         } else {
@@ -305,21 +343,19 @@ fn start_pool_maker() {
                 }
             }
             let extra = load_stock(runtime);
-            let mut stock = super::backing::StockPlan::new(
-                pengvin_gpu::device_generation(),
-                crate::settings::get().run.rdna1_adaptive_stock,
-            );
-            stock.refill(extra);
+            let mut stock = super::backing::StockPlan::new(crate::settings::get().run.adaptive_stock);
+            stock.refill(extra, runtime.integrated);
             let ([_, ready], _) = super::backing::stock_counts();
             tracing::info!(
                 cpu_mib = grown[0] >> 20,
+                low_gtt,
                 gpu_mib = grown[1] >> 20,
                 ready_mib = (ready * super::backing::GRAIN) >> 20,
                 ms = started.elapsed().as_millis() as u64,
                 "NV05: the backing is grown ahead of the hand-outs"
             );
             loop {
-                if stock.refill(0) == 0 {
+                if !stock.refill(0, runtime.integrated) {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
             }
@@ -334,7 +370,33 @@ const RECLAIM_TICKS: u32 = 5;
 const RECLAIM_PER_HOLD: usize = 8;
 const RECLAIM_PER_TICK: usize = 64;
 
+fn reclaim_vram_now() -> bool {
+    let Some(runtime) = RUNTIME.get() else {
+        return false;
+    };
+    let mut reclaimed = 0usize;
+    loop {
+        let unbound = match runtime.owner.try_lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(owner) => owner
+                    .pager
+                    .host_mut()
+                    .reclaim_vram(std::time::Instant::now(), RECLAIM_PER_HOLD, Pressure::Drain),
+                None => break,
+            },
+            Err(_) => break,
+        };
+        reclaimed += unbound;
+        if unbound < RECLAIM_PER_HOLD {
+            break;
+        }
+    }
+    let freed = pager_vram::release_free_slabs(0, usize::MAX);
+    reclaimed > 0 || freed > 0
+}
+
 fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
+    pengvin_gpu::um::set_vram_reclaimer(reclaim_vram_now);
     let spawned = std::thread::Builder::new()
         .name("pengvin-pager-reclaim".into())
         .spawn(move || {
@@ -377,9 +439,6 @@ fn start_vram_reclaimer(runtime: &'static Runtime, pager_card: bool) {
     }
 }
 
-/// The trimmer: a thread of ours that gives unused backing back once the footprint is past its
-/// cap, down to nine tenths of it, idle longest first: each pool is taken out under the owner's
-/// lock and hidden and freed with no lock held (a show over it meanwhile waits for the hide).
 fn start_trimmer() {
     let spawned = std::thread::Builder::new()
         .name("pengvin-pager-trim".into())
@@ -399,20 +458,23 @@ fn start_trimmer() {
             };
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                if !over(10) {
+                let over_cap = over(10);
+                let limit = if over_cap { 0 } else { pager_vram::cold_pool_limit(runtime.integrated) };
+                if !over_cap && limit == 0 {
                     continue;
                 }
-                while over(9) {
+                loop {
                     let candidates = {
                         let owner = super::held::hold(Holder::Trim, &runtime.owner);
                         let Some(owner) = owner.as_ref() else { break };
-                        owner.pager.host().trim_candidates(64)
+                        let backing = owner.pager.host();
+                        if over_cap { backing.trim_candidates(64) } else { backing.cold_blocks(limit) }
                     };
                     if candidates.is_empty() {
                         break;
                     }
                     for victim in candidates {
-                        if !over(9) {
+                        if over_cap && !over(9) {
                             break;
                         }
                         // Taken out under the owner's lock, hidden and freed outside it: a title
@@ -436,11 +498,50 @@ fn start_trimmer() {
                             }
                         }
                     }
+                    if !over_cap || !over(9) {
+                        break;
+                    }
                 }
             }
         });
     if let Err(why) = spawned {
         tracing::warn!(%why, "NV05: the backing trimmer's thread could not start");
+    }
+}
+
+static BACKED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn stream() -> Option<crate::shared_memory::Stream> {
+    let runtime = RUNTIME.get()?;
+    let title_budget = runtime.title_budget.load(Ordering::Relaxed);
+    if title_budget == 0 {
+        return None;
+    }
+    if let Ok(owner) = runtime.owner.try_lock()
+        && let Some(owner) = owner.as_ref()
+    {
+        BACKED.store(owner.pager.host().backed().0 as u64, Ordering::Relaxed);
+    }
+    Some(crate::shared_memory::Stream { backed: BACKED.load(Ordering::Relaxed), title_budget })
+}
+
+pub(crate) fn hold_stream(budget: u64) {
+    let Some(runtime) = RUNTIME.get() else { return };
+    let title_budget = runtime.title_budget.load(Ordering::Relaxed);
+    let Some(window) = ARENA.get().map(|arena| arena.len()) else { return };
+    if title_budget == 0 {
+        return;
+    }
+    STREAM_LIMIT.store(budget, Ordering::Relaxed);
+    let p = runtime.pager;
+    let shown = budget.min(title_budget).max(runtime.read(p.used) as u64);
+    if runtime.read(p.budget) as u64 != shown {
+        runtime.write(p.budget, shown as usize);
+    }
+    if let Ok(mut owner) = runtime.owner.try_lock()
+        && let Some(owner) = owner.as_mut()
+    {
+        owner.pager.host_mut().set_cap(backing_cap(budget, budget, window));
     }
 }
 
@@ -528,7 +629,7 @@ impl Counters for TitleCounters<'_> {
     }
 
     fn budget(&self) -> u64 {
-        self.0.read(self.0.pager.budget) as u64
+        (self.0.read(self.0.pager.budget) as u64).min(STREAM_LIMIT.load(Ordering::Relaxed))
     }
 
     fn starve(&mut self) {
@@ -555,66 +656,34 @@ extern "win64" fn init(window_size: u64, pool_size: u64) -> u64 {
 }
 
 extern "win64" fn alloc_map(_commands: usize, map: *mut u8) -> u64 {
+    let len = unsafe { resource_map_len(map) };
+    let bytes = unsafe { std::slice::from_raw_parts_mut(map, len) };
     // The chunk an external request's or a texture dictionary's allocation announced on this
     // thread: the card never reads it from its own memory, so it goes to a CPU block.
-    let ram = if super::ledger::on() {
-        // SAFETY: the map the title passed, live for this call.
-        let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
-        super::external::takes_map(bytes)
-    } else {
-        None
-    };
+    let ram = if super::ledger::on() { super::external::takes_map(bytes) } else { None };
     let in_ram = ram.is_some();
     let given = RUNTIME
         .get()
         .unwrap()
-        .with_owner(Holder::Alloc, |owner, counters| {
-            let len = unsafe { resource_map_len(map) };
-            let bytes = unsafe { std::slice::from_raw_parts_mut(map, len) };
-            u64::from(owner.allocate(counters, bytes, in_ram))
-        });
-    if given != 0
-        && let Some(store) = ram
-    {
-        // SAFETY: the map the title passed, live for this call.
-        let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
-        let size = super::ledger::map_chunks(bytes).iter().map(|&(_, size)| size as u64).sum();
-        super::external::handed_out_in_ram(store, false, size);
+        .with_owner(Holder::Alloc, |owner, counters| owner.allocate(counters, bytes, in_ram));
+    if !given {
+        return 0;
     }
-    if given != 0 {
-        // SAFETY: the map the title passed, live for this call, its destinations just written.
-        let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
-        super::lifetimes::handed(bytes, in_ram);
+    let chunks = || super::map_chunks(bytes).into_iter().flatten();
+    if let Some(store) = ram {
+        super::external::handed_out_in_ram(store, false, chunks().map(|(_, size)| size).sum());
     }
-    if given != 0 && super::ledger::on() {
-        // SAFETY: the map the title passed, live for this call, its destinations just written.
-        let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
-        // A map's physical chunks (after its virtual ones) go to blocks in card memory, but an
-        // external allocation's and a texture dictionary's.
-        let virtuals = usize::from(bytes[0]);
-        for (i, (at, size)) in super::ledger::map_chunks(bytes).into_iter().enumerate() {
-            super::ledger::handed_out(at, size, i >= virtuals && !in_ram);
-        }
-    }
-    given
+    super::lifetimes::handed(bytes, in_ram);
+    1
 }
 
 extern "win64" fn free_map(_commands: usize, map: *const u8) {
-    // SAFETY: as in `alloc_map`.
-    super::lifetimes::freed(unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) });
-    if super::ledger::on() {
-        // SAFETY: as in `alloc_map`; the chunks stay the title's until the owner takes them.
-        let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
-        for (at, size) in super::ledger::map_chunks(bytes) {
-            super::ledger::releasing(at, size);
-        }
-    }
+    let bytes = unsafe { std::slice::from_raw_parts(map, resource_map_len(map)) };
+    super::lifetimes::freed(bytes);
     RUNTIME
         .get()
         .unwrap()
         .with_owner(Holder::Free, |owner, counters| {
-            let len = unsafe { resource_map_len(map) };
-            let bytes = unsafe { std::slice::from_raw_parts(map, len) };
             let report = owner.release(counters, bytes);
             tell_refused_release(bytes, report.as_ref(), owner);
         });
@@ -718,9 +787,6 @@ extern "win64" fn allocate_range(size: u64) -> u64 {
         at
     });
     RANGES[usize::from(at.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Some(a) = at {
-        super::ledger::handed_out(a, size as usize, false);
-    }
     at.map_or(0, |a| window_b_of(runtime, a) as u64)
 }
 
@@ -732,7 +798,6 @@ extern "win64" fn free_range(at: u64, size: u64) {
         .wrapping_sub(runtime.read(p.window_b))
         .wrapping_add(runtime.read(p.window_a));
     RANGES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    super::ledger::releasing(a, size as usize);
     runtime.with_owner(Holder::RangeFree, |owner, counters| {
         let report = owner.release_range(counters, a, size);
         let mut map = [0u8; 40];
@@ -756,17 +821,7 @@ extern "win64" fn range_busy(at: usize, len: usize) -> bool {
     let (Some(runtime), Some(allocations)) = (RUNTIME.get(), ALLOCATIONS.get()) else {
         return false;
     };
-    let p = runtime.pager;
-    let (a, b, size) = (
-        runtime.read(p.window_a),
-        runtime.read(p.window_b),
-        runtime.read(p.window_size),
-    );
-    let start = if (b..b + size).contains(&at) {
-        at - b + a
-    } else if (a..a + size).contains(&at) {
-        at
-    } else {
+    let Some(start) = runtime.window_a_of(at) else {
         return false;
     };
     BUSY_ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -828,17 +883,7 @@ extern "win64" fn record_mapping(journal: *const MappingJournal, op: u32, at: us
         );
         // Operations 1 and 2 map pool pages at the range (+0x221bad0 takes pages from the pool
         // for them), 3 to 5 unmap: the range's pages are backed or let go accordingly.
-        let p = runtime.pager;
-        let (a, b, size) = (
-            runtime.read(p.window_a),
-            runtime.read(p.window_b),
-            runtime.read(p.window_size),
-        );
-        let start = if (b..b + size).contains(&at) && a != b {
-            at - b + a
-        } else {
-            at
-        };
+        let start = runtime.window_a_of(at).unwrap_or(at);
         let map = matches!(op, 1 | 2);
         if matches!(op, 1..=5) {
             let changed = owner.pager.host_mut().map_pages(start, len, map);
@@ -874,9 +919,6 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
     {
         super::external::handed_out_in_ram(store, true, size);
     }
-    // A physical tiny chunk is a map's, in a block in card memory as the map's others, but an
-    // external allocation's and a texture dictionary's.
-    super::ledger::handed_out(at, size as usize, class != 0 && !in_ram);
     at
 }
 
@@ -884,9 +926,6 @@ extern "win64" fn allocate_tiny(slab: *mut u8, size: u64, _alignment: usize) -> 
 // a tiny range handed out directly by the replacement goes through NV05.
 extern "win64" fn release_tiny(slab: usize, at: usize) {
     let runtime = RUNTIME.get().unwrap();
-    if ARENA.get().is_some_and(|arena| arena.contains(&at)) {
-        super::ledger::releasing(at, 1);
-    }
     let disposition = runtime.with_owner(Holder::TinyFree, |owner, counters| {
         let disposition = owner.release_tiny(counters, at);
         if disposition == Some(false) {
@@ -1068,11 +1107,11 @@ fn pager_entries(base: usize, p: &StreamPager) -> [Entry<'static>; 8] {
 }
 
 fn prepare(
-    hash: &str,
+    verified: pengvin_game::hooks::VerifiedHooks,
     image: &dyn pengvin_game::hooks::Image,
     base: usize,
 ) -> anyhow::Result<(&'static StreamPager, &'static StreamedChunks)> {
-    let (pager, streamed) = super::preflight(hash, image)?;
+    let (pager, streamed) = super::preflight(verified)?;
     for (rva, len) in [
         (pager.window_a, 8),
         (pager.window_b, 8),
@@ -1145,8 +1184,8 @@ struct Plan {
 /// Checks the image and names what [`install`] places, the place-count calls and the title-writes
 /// group among them. Nothing is written: the table is checked here, before `replace_all` rewrites
 /// any call, as a check after it would find the rewritten calls.
-fn plan(hash: &str, image: &dyn pengvin_game::hooks::Image, base: usize) -> anyhow::Result<Plan> {
-    let (pager, streamed) = prepare(hash, image, base)?;
+fn plan(verified: pengvin_game::hooks::VerifiedHooks, image: &dyn pengvin_game::hooks::Image, base: usize) -> anyhow::Result<Plan> {
+    let (pager, streamed) = prepare(verified, image, base)?;
     let entries = pager_entries(base, pager);
     let mut calls = [
         (
@@ -1177,7 +1216,7 @@ fn plan(hash: &str, image: &dyn pengvin_game::hooks::Image, base: usize) -> anyh
         with: with as usize,
     })
     .to_vec();
-    let hooks = pengvin_game::hooks::for_build(hash, image)?;
+    let hooks = verified.get();
     let p = hooks
         .place_count
         .as_ref()
@@ -1213,12 +1252,13 @@ fn plan(hash: &str, image: &dyn pengvin_game::hooks::Image, base: usize) -> anyh
 /// The exact retail image is mapped at base and no thread can execute it
 /// until the caller has handled this result. An error must abort launch.
 pub(crate) unsafe fn install(
-    hash: &str,
+    verified: pengvin_game::hooks::VerifiedHooks,
     image: &dyn pengvin_game::hooks::Image,
     base: usize,
     drift: crate::settings::PagerDrift,
+    integrated: bool,
 ) -> anyhow::Result<()> {
-    let plan = plan(hash, image, base)?;
+    let plan = plan(verified, image, base)?;
     anyhow::ensure!(
         RUNTIME.get().is_none(),
         "NV05 startup was already installed"
@@ -1246,9 +1286,11 @@ pub(crate) unsafe fn install(
         .set(Runtime {
             base,
             pager: plan.pager,
+            integrated,
             streamed: plan.streamed,
             drift,
             owner: Mutex::new(None),
+            title_budget: AtomicU64::new(0),
         })
         .is_err()
     {
@@ -1365,7 +1407,7 @@ mod tests {
             for m in &all {
                 image.0[m.rva..m.rva + m.expected.len()].copy_from_slice(&m.expected);
             }
-            let (pager, streamed) = crate::stream_pager::preflight(pengvin_game::RETAIL_BLAKE3, &image).unwrap();
+            let (pager, streamed) = crate::stream_pager::preflight(pengvin_game::identify(pengvin_game::RETAIL_BLAKE3).unwrap().verify(&image).unwrap()).unwrap();
             let globals = [pager.window_a, pager.window_b, pager.block_totals[1], pager.peak, pager.budget];
             let end = globals.into_iter().max().unwrap().max(streamed.slab_free_slot) + 8;
             if image.0.len() < end {
@@ -1387,8 +1429,8 @@ mod tests {
     fn the_title_writes_group_is_checked_before_nv05_rewrites_a_call() {
         let base = 0x1_4000_0000;
         let mut image = Retail::at(base);
-        let hash = pengvin_game::RETAIL_BLAKE3;
-        let planned = plan(hash, &image, base).unwrap();
+        let build = pengvin_game::identify(pengvin_game::RETAIL_BLAKE3).unwrap();
+        let planned = plan(build.verify(&image).unwrap(), &image, base).unwrap();
         let vram = &planned.vram;
         assert_eq!(vram.writes.sites().len(), 10);
         assert_eq!(
@@ -1411,7 +1453,7 @@ mod tests {
             let at = c.at - base;
             image.0[at + 1..at + 5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         }
-        assert!(plan(hash, &image, base).is_err());
+        assert!(build.verify(&image).is_err());
     }
 
     #[test]

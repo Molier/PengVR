@@ -66,6 +66,10 @@ pub fn request_input_poll() {
 pub enum SettingsAcceptInput {
     Enter,
     PadA,
+    KeyF,
+    PadX,
+    KeyDelete,
+    PadY,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,34 +88,52 @@ pub struct SettingsAcceptPress {
 
 type SettingsAcceptFocus = fn() -> Result<SettingsAcceptTarget, &'static str>;
 
-#[derive(Clone, Copy, Default)]
+/// One key and one pad button, and which of them a press holds from the title.
+#[derive(Clone, Copy)]
 struct SettingsAcceptCapture {
-    enter: bool,
-    pad_a: bool,
+    key: u8,
+    button: u32,
+    held: [bool; 2],
 }
 
 impl SettingsAcceptCapture {
     fn filter(self, keys: &mut Vec<KeyState>, pads: &mut [Option<PadState>; PADS]) {
-        if self.enter {
-            keys.retain(|key| key.virtual_key != LANDING_ACCEPT_KEY);
+        if self.held[0] {
+            keys.retain(|key| key.virtual_key != self.key);
         }
-        if self.pad_a {
+        if self.held[1] {
             for pad in pads.iter_mut().flatten() {
-                pad.buttons &= !A;
+                pad.buttons &= !self.button;
             }
         }
     }
 }
 
-#[derive(Default)]
 struct SettingsAccept {
+    inputs: [SettingsAcceptInput; 2],
     down: [bool; 2],
     captured: SettingsAcceptCapture,
     focus: Option<SettingsAcceptFocus>,
     pending: VecDeque<SettingsAcceptPress>,
 }
 
+impl Default for SettingsAccept {
+    fn default() -> Self {
+        Self::new(LANDING_ACCEPT_KEY, A, [SettingsAcceptInput::Enter, SettingsAcceptInput::PadA])
+    }
+}
+
 impl SettingsAccept {
+    fn new(key: u8, button: u32, inputs: [SettingsAcceptInput; 2]) -> Self {
+        Self {
+            inputs,
+            down: [false; 2],
+            captured: SettingsAcceptCapture { key, button, held: [false; 2] },
+            focus: None,
+            pending: VecDeque::new(),
+        }
+    }
+
     fn set_capture(&mut self, focus: Option<SettingsAcceptFocus>) {
         self.focus = focus;
         for SettingsAcceptPress { input, target } in self.pending.drain(..) {
@@ -126,30 +148,30 @@ impl SettingsAccept {
     }
 
     fn poll(&mut self, keys: &[KeyState], pad_buttons: [u32; PADS]) -> SettingsAcceptCapture {
+        let (key, button) = (self.captured.key, self.captured.button);
         let down = [
-            keys.iter().any(|key| key.virtual_key == LANDING_ACCEPT_KEY),
-            pad_buttons.iter().any(|buttons| buttons & A != 0),
+            keys.iter().any(|k| k.virtual_key == key),
+            pad_buttons.iter().any(|buttons| buttons & button != 0),
         ];
         let previous = std::mem::replace(&mut self.down, down);
-        self.captured.enter &= down[0];
-        self.captured.pad_a &= down[1];
+        for (held, &down) in self.captured.held.iter_mut().zip(&down) {
+            *held &= down;
+        }
 
         if let Some(focus) = self.focus
             && down.iter().zip(previous).any(|(&held, was_held)| held && !was_held)
         {
             match focus() {
                 Ok(target) => {
-                    for (device, input, captured) in [
-                        (0, SettingsAcceptInput::Enter, &mut self.captured.enter),
-                        (1, SettingsAcceptInput::PadA, &mut self.captured.pad_a),
-                    ] {
+                    for device in 0..2 {
                         if down[device] && !previous[device] {
-                            *captured = true;
+                            self.captured.held[device] = true;
+                            let input = self.inputs[device];
                             self.pending.push_back(SettingsAcceptPress { input, target });
                         }
                     }
                 }
-                Err(reason) => tracing::debug!(target: "pengvin_menu", reason, "PengVIn settings accept passed to title"),
+                Err(reason) => tracing::debug!(target: "pengvin_menu", key, button, reason, "PengVIn settings accept passed to title"),
             }
         }
         self.captured
@@ -159,25 +181,77 @@ impl SettingsAccept {
 static SETTINGS_ACCEPT: LazyLock<Mutex<SettingsAccept>> =
     LazyLock::new(|| Mutex::new(SettingsAccept::default()));
 
+/// X and F, the title's Restore Default, on the rows `focus` claims.
+static SETTINGS_RENAME: LazyLock<Mutex<SettingsAccept>> = LazyLock::new(|| {
+    Mutex::new(SettingsAccept::new(b'F', X, [SettingsAcceptInput::KeyF, SettingsAcceptInput::PadX]))
+});
+
+/// Y and Delete, the title's Restore All, on the rows `focus` claims.
+static SETTINGS_DELETE: LazyLock<Mutex<SettingsAccept>> = LazyLock::new(|| {
+    Mutex::new(SettingsAccept::new(VK_DELETE, Y, [SettingsAcceptInput::KeyDelete, SettingsAcceptInput::PadY]))
+});
+const VK_DELETE: u8 = 0x2e;
+
+pub fn capture_settings_delete(focus: Option<SettingsAcceptFocus>) {
+    lock(&SETTINGS_DELETE).set_capture(focus);
+}
+
+pub fn pop_settings_delete_press() -> Option<SettingsAcceptPress> {
+    lock(&SETTINGS_DELETE).pending.pop_front()
+}
+
 pub fn capture_settings_accept(focus: Option<SettingsAcceptFocus>) {
     lock(&SETTINGS_ACCEPT).set_capture(focus);
 }
 
+pub fn capture_settings_rename(focus: Option<SettingsAcceptFocus>) {
+    lock(&SETTINGS_RENAME).set_capture(focus);
+}
+
+pub fn pop_settings_rename_press() -> Option<SettingsAcceptPress> {
+    lock(&SETTINGS_RENAME).pending.pop_front()
+}
+
 /// Back (Esc, Backspace, pad B) on the settings page, held from the title while `hold` says so: the menu asks
-/// first. `release_settings_back` then sends the title one scripted Esc.
+/// first. `release_settings_back` then sends one fresh Back press after the alert closes.
 #[derive(Default)]
 struct SettingsBack {
     hold: Option<fn() -> bool>,
     down: bool,
     held: bool,
     presses: u32,
-    release_until: Option<Instant>,
+    replay: Option<BackReplay>,
+}
+
+enum BackReplay {
+    Waiting(Instant),
+    Pressed(Instant),
 }
 
 const BACK_KEYS: [u8; 2] = [0x1B, 0x08];
+// A tap while the alert is dismissing is consumed by that alert, and B may
+// still be held from choosing Next Launch. Wait for a neutral input first.
+const ALERT_CLOSE: Duration = Duration::from_millis(350);
 const BACK_TAP: Duration = Duration::from_millis(72);
 
 impl SettingsBack {
+    fn replaying(&mut self, now: Instant, accepting: bool) -> bool {
+        match self.replay {
+            Some(BackReplay::Waiting(after)) => {
+                if self.down || accepting || now < after {
+                    return false;
+                }
+                self.replay = Some(BackReplay::Pressed(now + BACK_TAP));
+                true
+            }
+            Some(BackReplay::Pressed(end)) if now < end => true,
+            _ => {
+                self.replay = None;
+                false
+            }
+        }
+    }
+
     /// Whether this poll's Back is held from the title.
     fn poll(&mut self, back_key: bool, pad_buttons: [u32; PADS]) -> bool {
         let down = back_key || pad_buttons.iter().any(|buttons| buttons & B != 0);
@@ -197,6 +271,7 @@ pub fn capture_settings_back(hold: Option<fn() -> bool>) {
     let mut back = lock(&SETTINGS_BACK);
     back.hold = hold;
     back.presses = 0;
+    back.replay = None;
 }
 
 /// Whether Back was held since the last call.
@@ -205,7 +280,18 @@ pub fn take_settings_back_press() -> bool {
 }
 
 pub fn release_settings_back() {
-    lock(&SETTINGS_BACK).release_until = Some(Instant::now() + BACK_TAP);
+    let mut back = lock(&SETTINGS_BACK);
+    if back.hold.is_some() {
+        back.replay = Some(BackReplay::Waiting(Instant::now() + ALERT_CLOSE));
+    }
+}
+
+/// Until when a scripted Enter stays down on the boot screen: it continues to the title's launch load.
+static LANDING_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Continues past the boot screen, as Enter there does.
+pub fn press_landing_accept() {
+    *lock(&LANDING_PRESS) = Some(Instant::now() + BACK_TAP);
 }
 
 pub fn pop_settings_accept_press() -> Option<SettingsAcceptPress> {
@@ -269,18 +355,6 @@ fn exit_keys(bound: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Callers pass the host's own pads, before any script is merged in.
-fn exit_trigger<'a>(
-    down: &[u8],
-    pause: &[u8],
-    host_pads: impl IntoIterator<Item = &'a PadState>,
-) -> bool {
-    pause.iter().any(|vk| down.contains(vk))
-        || host_pads
-            .into_iter()
-            .any(|pad| pad.buttons & (MENU | VIEW) == (MENU | VIEW))
-}
-
 #[derive(Default)]
 struct HoldExit {
     since: Option<Instant>,
@@ -288,7 +362,7 @@ struct HoldExit {
 }
 
 impl HoldExit {
-    const HOLD: Duration = pengvin_core::exit_sign::HOLD;
+    const HOLD: Duration = crate::exit_sign::HOLD;
 
     fn update(&mut self, down: bool, now: Instant) -> bool {
         if !down {
@@ -354,7 +428,7 @@ fn pc_keyboard(keys: &[KeyState], driving: bool) -> PadState {
     pad
 }
 
-use pengvin_loader::mods::Pad as PadState;
+use pengvin_runtime::mods::{Pad as PadState, PadVendor};
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
@@ -382,32 +456,21 @@ fn title_pad(state: pengvin_linux::input::ControllerState) -> PadState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
-trait Source: Send {
-    fn pads(&mut self) -> [Option<PadState>; PADS];
-    fn keys(&mut self) -> Vec<KeyState>;
-    fn rumble(&mut self, slot: usize, low: u16, high: u16);
-    fn marked(&mut self) -> Vec<u8> {
-        Vec::new()
-    }
-
-    fn landing_shortcut_down(&self) -> bool {
-        false
-    }
-
-    fn sony_slots(&mut self) -> [bool; PADS] {
-        [false; PADS]
-    }
-
-    /// The slots whose pad is labelled as a Nintendo Switch pad is.
-    fn nintendo_slots(&mut self) -> [bool; PADS] {
-        [false; PADS]
-    }
-
-    fn own_buttons(&mut self) -> [u32; PADS];
+struct Sample {
+    pads: [Option<PadState>; PADS],
+    own: [u32; PADS],
+    vendors: [PadVendor; PADS],
+    keys: Vec<KeyState>,
+    marked: Vec<u8>,
+    landing_key: bool,
+    host_focused: Option<(u64, bool)>,
+    host_keys: Option<(u64, Vec<u8>)>,
 }
 
-static SONY_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static NINTENDO_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+trait Source: Send {
+    fn sample(&mut self) -> Sample;
+    fn rumble(&mut self, low: u16, high: u16, owner: Option<u64>);
+}
 
 fn merged(a: PadState, b: PadState) -> PadState {
     let further = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
@@ -489,6 +552,19 @@ fn pad_claims(seen: &mut PadSeen, now: Option<&PadState>) -> bool {
     claims
 }
 
+// Cue-ball placement ignores a push when either component is exactly zero. Match the
+// centre of a signed 16-bit stick (0 in -32768..32767, with Y inverted) on the other
+// axis only while moving. A released stick must still report exact zero.
+fn cue_ball_stick(mut pad: PadState) -> PadState {
+    const CENTRE: f32 = 1.0 / u16::MAX as f32;
+    match (pad.left_x, pad.left_y) {
+        (0.0, y) if y != 0.0 => pad.left_x = CENTRE,
+        (x, 0.0) if x != 0.0 => pad.left_y = -CENTRE,
+        _ => {}
+    }
+    pad
+}
+
 fn with_held_axes(pad: PadState, [lx, ly, rx, ry, lt, rt]: [f32; 6]) -> PadState {
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
     PadState {
@@ -507,20 +583,22 @@ fn with_held_axes(pad: PadState, [lx, ly, rx, ry, lt, rt]: [f32; 6]) -> PadState
 /// a quick spin kept the camera zooming for seconds after the wheel stopped).
 const PHONE_WHEEL_NOTCH_US: u64 = 150_000;
 
-fn phone_zoom(held: (u32, u64), active: bool, wheel: i32, now: u64) -> (u32, u64) {
+fn phone_wheel(held: (u32, u64), active: bool, grid: bool, wheel: i32, now: u64) -> (u32, u64) {
     if !active {
         return (0, 0);
     }
     if wheel == 0 {
         return if now < held.1 { held } else { (0, 0) };
     }
-    (if wheel > 0 { UP } else { DOWN }, now + PHONE_WHEEL_NOTCH_US)
+    // The title wraps left and right between rows, including the short last row.
+    let (up, down) = if grid { (LEFT, RIGHT) } else { (UP, DOWN) };
+    (if wheel > 0 { up } else { down }, now + PHONE_WHEEL_NOTCH_US)
 }
 
 fn arrows_dpad(keys: &[KeyState]) -> u32 {
     [(0x25u8, LEFT), (0x26, UP), (0x27, RIGHT), (0x28, DOWN)]
         .into_iter()
-        .filter(|&(vk, _)| !pengvin_loader::keyboard_events::move_key(vk))
+        .filter(|&(vk, _)| !rico::keyboard_events::move_key(vk))
         .filter(|&(vk, _)| keys.iter().any(|k| k.virtual_key == vk))
         .fold(0, |bits, (_, bit)| bits | bit)
 }
@@ -792,10 +870,10 @@ struct State {
     steer: Steer,
     menu_stepper: mouse::MenuStepper,
     wheel_stick: mouse::WheelStick,
-    flick: pengvin_loader::turn::Flick,
+    flick: rico::turn::Flick,
     /// Latched scroll wheel key (0x81 up / 0x82 down) and expiry timestamp (us).
     wheel_hold: (u8, u64),
-    /// With the phone up, the d-pad button the wheel holds (UP / DOWN) and until when.
+    /// With the phone up, the d-pad button the wheel holds and until when.
     phone_wheel: (u32, u64),
     zoom_hold: (u8, u64),
     radio_tabs: (i32, f32, u64, u64),
@@ -805,10 +883,13 @@ pub(crate) struct Hub {
     object: Object,
     devices: [Device; DEVICES],
     source: Mutex<Box<dyn Source>>,
+    pending_rumble: AtomicU64,
+    rumble_owner: fn() -> Option<u64>,
     state: Mutex<State>,
     returned: Condvar,
 }
 
+#[track_caller]
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -827,7 +908,7 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn with(source: Box<dyn Source>) -> &'static Hub {
+    fn with(source: Box<dyn Source>, rumble_owner: fn() -> Option<u64>) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -835,6 +916,8 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
+            pending_rumble: AtomicU64::new(0),
+            rumble_owner,
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -862,7 +945,7 @@ impl Hub {
     }
 
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::with(source);
+        let hub = Hub::with(source, x11_host::rumble_owner);
         hub.poll();
         let polling = crate::title_thread::spawn("pengvin-input-poll", move || {
             loop {
@@ -884,28 +967,36 @@ impl Hub {
         lock(&self.state)
     }
 
+    fn drain_pending_rumble(&self, source: &mut dyn Source) {
+        while let pending @ 1.. = self.pending_rumble.swap(0, Ordering::AcqRel) {
+            let owner = (self.rumble_owner)();
+            if let Some((low, high)) = queued_levels(pending, owner) {
+                source.rumble(low, high, owner);
+            }
+        }
+    }
+
     fn poll(&self) {
-        let (mut pads, own, mut keys, mut marked, landing_key) = {
+        let Sample {
+            mut pads,
+            own,
+            vendors,
+            mut keys,
+            mut marked,
+            landing_key,
+            host_focused,
+            host_keys,
+        } = {
             let mut source = lock(&self.source);
-            let pads = source.pads();
-            let own = source.own_buttons();
-            let keys = source.keys();
-            let marked = source.marked();
-            let sony = source
-                .sony_slots()
-                .iter()
-                .enumerate()
-                .fold(0u8, |bits, (slot, &s)| bits | (u8::from(s) << slot));
-            SONY_SLOTS.store(sony, Ordering::Relaxed);
-            let nintendo = source
-                .nintendo_slots()
-                .iter()
-                .enumerate()
-                .fold(0u8, |bits, (slot, &n)| bits | (u8::from(n) << slot));
-            NINTENDO_SLOTS.store(nintendo, Ordering::Relaxed);
-            (pads, own, keys, marked, source.landing_shortcut_down())
+            let sample = source.sample();
+            self.drain_pending_rumble(&mut **source);
+            sample
         };
         let captured = lock(&SETTINGS_ACCEPT).poll(&keys, own);
+        captured.filter(&mut keys, &mut pads);
+        let captured = lock(&SETTINGS_RENAME).poll(&keys, own);
+        captured.filter(&mut keys, &mut pads);
+        let captured = lock(&SETTINGS_DELETE).poll(&keys, own);
         captured.filter(&mut keys, &mut pads);
         {
             let mut back = lock(&SETTINGS_BACK);
@@ -915,13 +1006,30 @@ impl Hub {
                     pad.buttons &= !B;
                 }
             }
-            if back.release_until.is_some_and(|end| Instant::now() < end) {
+            if back.replay.is_some() {
+                let accepting = keys.iter().any(|k| k.virtual_key == 0x0d)
+                    || pads.iter().flatten().any(|pad| pad.buttons & A != 0);
+                if back.replaying(Instant::now(), accepting) {
+                    // Use Backspace, which mirrors to B. Escape mirrors to Menu.
+                    if let Some(pad) = pads.iter_mut().flatten().next() {
+                        pad.buttons |= B;
+                    }
+                    if !keys.iter().any(|k| k.virtual_key == 0x08) {
+                        keys.push(KeyState {
+                            scan_code: pengvin_win32::keys::scan_code(0x08),
+                            virtual_key: 0x08,
+                            ..KeyState::default()
+                        });
+                    }
+                }
+            }
+            if lock(&LANDING_PRESS).is_some_and(|end| Instant::now() < end) {
                 keys.push(KeyState {
-                    scan_code: pengvin_win32::keys::scan_code(PAUSE_DISMISS_KEY),
-                    virtual_key: PAUSE_DISMISS_KEY,
+                    scan_code: pengvin_win32::keys::scan_code(LANDING_ACCEPT_KEY),
+                    virtual_key: LANDING_ACCEPT_KEY,
                     ..KeyState::default()
                 });
-                marked.push(PAUSE_DISMISS_KEY);
+                marked.push(LANDING_ACCEPT_KEY);
             }
         }
         if cfg!(feature = "diagnostics") {
@@ -936,10 +1044,10 @@ impl Hub {
             }
             *was = own;
         }
-        let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
+        let in_menu = rico::keyboard_events::capture().menu;
         pengvin_gpu::splash::first_screen(in_menu);
         report_frontend_menu(in_menu);
-        let landing = poll_landing_benchmark(landing_key, in_menu, &keys, &pads);
+        let landing = poll_landing(landing_key, in_menu, &keys, &pads);
         let landing_accept = landing.apply_keys(&mut keys, &mut marked);
         {
             static CONFIRM_WAS: pengvin_probe::Mutex<[bool; PADS + 1]> =
@@ -959,11 +1067,28 @@ impl Hub {
         }
         let dismissal = benchmark_pause_dismissal(&keys);
         let benchmark_escape = dismissal.apply_key(&mut keys, &mut marked);
-        let polled = Polled { pads, keys, marked: &marked, benchmark_escape, landing_accept };
+        // Sample the host pointer before taking `hub.state` so blocking X11 round-trips never hold it.
+        let keys_hint = host_keys.as_ref().map(|(seq, down)| (*seq, down.as_slice()));
+        let mouse = if mouse::native_input() {
+            MouseSample::Native(mouse::read_native_with(host_focused, keys_hint))
+        } else {
+            let pad_keys: Vec<KeyState> =
+                keys.iter().copied().filter(|k| !marked.contains(&k.virtual_key)).collect();
+            MouseSample::Fallback(mouse::read_with(&pad_keys, host_focused, keys_hint))
+        };
+        let polled = Polled {
+            pads,
+            vendors,
+            keys,
+            marked: &marked,
+            benchmark_escape,
+            landing_accept,
+            mouse: Some(mouse),
+        };
         let events = self.state().poll(&self.devices, polled);
         dismissal.finish(
-            pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed),
-            pengvin_loader::script_hook::request_benchmark,
+            rico::keyboard_events::capture().menu,
+            pengvin_runtime::script_hook::request_benchmark,
         );
         self.deliver(events);
     }
@@ -1003,45 +1128,54 @@ impl Hub {
     }
 }
 
+enum MouseSample {
+    Native(mouse::NativeMouse),
+    Fallback(PadState),
+}
+
 struct Polled<'a> {
     pads: [Option<PadState>; PADS],
+    vendors: [PadVendor; PADS],
     keys: Vec<KeyState>,
     marked: &'a [u8],
     benchmark_escape: bool,
     landing_accept: bool,
+    mouse: Option<MouseSample>,
 }
 
 impl State {
     fn poll(&mut self, devices: &[Device; DEVICES], polled: Polled<'_>) -> Vec<Event> {
-        let Polled { pads, keys, marked, benchmark_escape, landing_accept } = polled;
+        let Polled { pads, vendors, keys, marked, benchmark_escape, landing_accept, mouse } = polled;
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let mut keys = keys;
-        // Marked scripted keys reach the keyboard only: the stand-in pad never sees them.
+        // Marked keys reach the keyboard only: the stand-in pad never sees them.
         let pad_keys: Vec<KeyState> =
             keys.iter().copied().filter(|k| !marked.contains(&k.virtual_key)).collect();
+        let route = rico::keyboard_events::capture();
         let mut stand_in = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
-            let mut nm = mouse::read_native();
-            if pengvin_loader::mods::is_active() {
-                if pengvin_loader::mods::mouse(nm.buttons, nm.raw, nm.wheel)
-                    || !crate::settings::settings().keyboard_mouse
-                {
-                    nm.buttons = 0;
-                    nm.raw = (0, 0);
-                    nm.stick = [0.0; 2];
-                    nm.wheel = 0;
-                } else if pengvin_loader::mods::wheel(nm.wheel) {
-                    nm.wheel = 0;
-                }
+            let mut nm = match mouse {
+                Some(MouseSample::Native(nm)) => nm,
+                _ => mouse::read_native(),
+            };
+            let mods = pengvin_runtime::mods::is_active();
+            let consumed = mods && pengvin_runtime::mods::mouse(nm.buttons, nm.raw, nm.wheel);
+            if consumed || !crate::settings::settings().keyboard_mouse {
+                nm = mouse::NativeMouse::default();
+            } else if mods && pengvin_runtime::mods::wheel(nm.wheel) {
+                nm.wheel = 0;
             }
-            let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
-            let in_map = pengvin_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
-            let in_wheel = pengvin_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
-            if !in_menu
+            if pengvin_runtime::phone::holds() {
+                (nm.buttons, nm.wheel) = pengvin_runtime::phone::mouse(nm.buttons, nm.wheel);
+            }
+            let in_menu = route.menu;
+            let in_map = route.map;
+            let in_wheel = route.wheel;
+            if (!in_menu || route.trigger_minigame)
                 && !in_wheel
-                && !pengvin_loader::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
-                && pengvin_loader::keyboard_events::partial_press_scroll(nm.wheel)
+                && !rico::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+                && rico::keyboard_events::partial_press_scroll(nm.wheel)
             {
                 nm.wheel = 0;
             }
@@ -1065,13 +1199,14 @@ impl State {
                 }
             }
 
-            let minigame = pengvin_loader::keyboard_events::IN_MINIGAME.load(Ordering::Relaxed);
-            let alt = pengvin_loader::turn::alt_view_stick(&mut self.flick, !in_menu && !in_wheel && !minigame);
+            let minigame = route.minigame();
+            let alt = rico::turn::alt_view_stick(&mut self.flick, !in_menu && !in_wheel && !minigame);
             let phone = !in_map && !in_menu && !in_wheel && !minigame && alt.is_none()
-                && !pengvin_loader::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+                && !rico::keyboard_events::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
                 && (nm.wheel != 0 || self.phone_wheel.0 != 0 || self.wheel_hold.0 != 0)
-                && pengvin_loader::keyboard_events::phone_up();
-            self.phone_wheel = phone_zoom(self.phone_wheel, phone, nm.wheel, now);
+                && rico::enabled() && route.phone;
+            let grid = phone && nm.wheel != 0 && rico::keyboard_events::phone_app_grid();
+            self.phone_wheel = phone_wheel(self.phone_wheel, phone, grid, nm.wheel, now);
             // Latched briefly so 20-30 FPS polls never miss notches (0x81/0x82 outside map).
             if !in_map && !phone {
                 if nm.wheel > 0 {
@@ -1115,7 +1250,7 @@ impl State {
             }
 
             let mut pad = PadState::default();
-            let radio = in_wheel && pengvin_loader::keyboard_events::radio_wheel_open();
+            let radio = in_wheel && rico::keyboard_events::radio_wheel_open();
             // A burst can outlast the wheel. Its remaining steps belong to this opening only.
             if !radio {
                 self.radio_tabs = Default::default();
@@ -1127,7 +1262,7 @@ impl State {
                 let (wx, wy) = if radio {
                     self.wheel_stick.clear();
                     (0.0, 0.0)
-                } else if pengvin_loader::rico_enabled() {
+                } else if rico::enabled() {
                     let entering = self.wheel_stick.is_clear();
                     let w = mouse::wheel_pointer_stick(entering);
                     self.wheel_stick.mark_open();
@@ -1137,29 +1272,28 @@ impl State {
                 };
                 pad.right_x = wx;
                 pad.right_y = wy;
-                if pengvin_loader::rico_enabled() && (wx != 0.0 || wy != 0.0) {
-                    pengvin_loader::keyboard_events::claim_pad_device();
+                if rico::enabled() && (wx != 0.0 || wy != 0.0) {
+                    rico::keyboard_events::claim_pad_device();
                 }
                 if radio {
                     if let Some(y) = self.radio_tab_stick(nm.wheel, now) {
                         pad.right_x = 0.0;
                         pad.right_y = y;
-                        if pengvin_loader::rico_enabled() {
-                            pengvin_loader::keyboard_events::claim_pad_device();
+                        if rico::enabled() {
+                            rico::keyboard_events::claim_pad_device();
                         }
                     }
                 }
             } else if in_menu {
                 self.wheel_stick.clear();
                 let step = mouse::menu_mouse_step();
-                let preview = pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Ordering::Relaxed);
-                if let Some(stick) = mouse::menu_stick(in_map, preview, step, nm.stick) {
+                if let Some(stick) = mouse::menu_stick(in_map, route.preview, step, nm.stick) {
                     self.menu_stepper.clear();
                     pad = stick;
-                    if pengvin_loader::rico_enabled()
+                    if rico::enabled()
                         && (nm.stick[0] != 0.0 || nm.stick[1] != 0.0)
                     {
-                        pengvin_loader::keyboard_events::claim_pad_device();
+                        rico::keyboard_events::claim_pad_device();
                     }
                     pad.left_trigger = zoom.0;
                     pad.right_trigger = zoom.1;
@@ -1174,10 +1308,10 @@ impl State {
                 let (x, y) = mouse::minigame_stick();
                 pad.right_x = x;
                 pad.right_y = y;
-                let (lx, ly) = pengvin_loader::keyboard_events::minigame_left();
+                let (lx, ly) = rico::keyboard_events::minigame_left();
                 if x != 0.0 || y != 0.0 || lx != 0.0 || ly != 0.0 {
-                    if pengvin_loader::rico_enabled() {
-                        pengvin_loader::keyboard_events::claim_pad_device();
+                    if rico::enabled() {
+                        rico::keyboard_events::claim_pad_device();
                     }
                     if cfg!(feature = "diagnostics") {
                         static SAID: pengvin_probe::Mutex<Option<Instant>> =
@@ -1190,7 +1324,7 @@ impl State {
                                 y,
                                 lx,
                                 ly,
-                                paired = !pengvin_loader::keyboard_events::pair_tap_active(),
+                                paired = !rico::keyboard_events::pair_tap_active(),
                                 "minigame: the mouse's right stick, the taps' left stick"
                             );
                         }
@@ -1204,26 +1338,26 @@ impl State {
                 pad.right_y = y;
                 // The pad is taken for the device in use only while the stick is pushed: locked
                 // on, the stick at rest comes every poll.
-                if pengvin_loader::rico_enabled() && (x != 0.0 || y != 0.0) {
-                    pengvin_loader::keyboard_events::claim_pad_device();
+                if rico::enabled() && (x != 0.0 || y != 0.0) {
+                    rico::keyboard_events::claim_pad_device();
                 }
             } else {
                 self.menu_stepper.clear();
                 self.wheel_stick.clear();
-                pengvin_loader::keyboard_events::give_back_pad_device();
+                rico::keyboard_events::give_back_pad_device();
                 pad.right_x = nm.stick[0];
                 pad.right_y = nm.stick[1];
-                if pengvin_loader::keyboard_events::arrows_are_dpad() {
+                if rico::keyboard_events::arrows_are_dpad() {
                     pad.buttons |= arrows_dpad(&keys);
                 }
                 pad.buttons |= self.phone_wheel.0;
             }
-            if pengvin_loader::keyboard_events::pair_tap_active() {
+            if rico::keyboard_events::pair_tap_active() {
                 pad.buttons |= RIGHT_STICK;
             }
             // A radio key in a vehicle: tapped, its d-pad button (one also on the HUD view: down; else left, the
             // next station); held, d-pad left (the radio menu).
-            let (tap, radio) = pengvin_loader::keyboard_events::radio_key_buttons();
+            let (tap, radio) = rico::keyboard_events::radio_key_buttons();
             pad.buttons |= match tap {
                 Some(0x3000) => UP,
                 Some(0x3001) => RIGHT,
@@ -1235,40 +1369,41 @@ impl State {
                 pad.buttons |= LEFT;
             }
             // The camera key tapped in a vehicle: the camera change's inputs go up when the tap is over.
-            pengvin_loader::keyboard_events::camera_key_poll();
-            with_held_axes(pad, pengvin_loader::keyboard_events::held_axes())
+            rico::keyboard_events::camera_key_poll();
+            with_held_axes(pad, rico::keyboard_events::held_axes())
         } else {
             self.radio_tabs = Default::default();
             self.phone_wheel = (0, 0);
-            self.steer.smooth(mouse::read(&pad_keys), now)
+            let pad = match mouse {
+                Some(MouseSample::Fallback(pad)) => pad,
+                _ => mouse::read(&pad_keys),
+            };
+            self.steer.smooth(pad, now)
         };
         {
             static SEEN: pengvin_probe::Mutex<[PadSeen; PADS]> =
                 pengvin_probe::Mutex::new([PadSeen::NONE; PADS]);
             let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
-            let sony = SONY_SLOTS.load(Ordering::Relaxed);
-            let nintendo = NINTENDO_SLOTS.load(Ordering::Relaxed);
             let mut claimed = None;
-            for (index, (slot, pad)) in seen.iter_mut().zip(pads.iter()).enumerate() {
+            for ((slot, pad), vendor) in seen.iter_mut().zip(pads.iter()).zip(vendors) {
                 if pad_claims(slot, pad.as_ref()) {
-                    use pengvin_loader::keyboard_events::PadKind;
-                    claimed = Some(if sony & (1 << index) != 0 {
-                        PadKind::PlayStation
-                    } else if nintendo & (1 << index) != 0 {
-                        PadKind::Nintendo
-                    } else {
-                        PadKind::Xbox
+                    use rico::keyboard_events::PadKind;
+                    claimed = Some(match vendor {
+                        PadVendor::PlayStation => PadKind::PlayStation,
+                        PadVendor::Switch => PadKind::Nintendo,
+                        _ => PadKind::Xbox,
                     });
                 }
             }
             if let Some(kind) = claimed {
-                if pengvin_loader::keyboard_events::IN_SHOP_PREVIEW.load(Ordering::Relaxed) {
+                if route.preview {
                     mouse::release_preview(&mut stand_in);
                 }
-                pengvin_loader::keyboard_events::pad_used(kind);
+                rico::keyboard_events::pad_used(kind);
             }
         }
         let pad = pads.into_iter().flatten().fold(stand_in, merged);
+        let pad = if route.cue_placement { cue_ball_stick(pad) } else { pad };
         self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         self.slots[KEYBOARD].benchmark_escape = benchmark_escape;
@@ -1389,6 +1524,16 @@ fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
     }
 }
 
+// A poll can publish both a device switch and the first press after the entry check.
+// Resolve that switch before returning the reading, without nesting the hub and binding locks.
+fn finish_reading(state: MutexGuard<'_, State>, hr: HRESULT) -> HRESULT {
+    drop(state);
+    if hr == S_OK {
+        rico::keyboard_events::flush_pending_reorder_if_owner();
+    }
+    hr
+}
+
 extern "win64" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
     tracing::warn!("input QueryInterface not implemented");
     fail(out, E_NOINTERFACE)
@@ -1407,6 +1552,10 @@ extern "win64" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    // Menu/gameplay fallback before taking `hub.state()` so pad-only players never wait on
+    // gameplay camera hooks; only flushes on the thread already identified by `rico`'s action
+    // activation hook so any secondary `GetCurrentReading` caller leaves `pending` armed.
+    rico::keyboard_events::flush_pending_reorder_if_owner();
     let hub = hub(this);
     let mut state = hub.state();
     if kind & GAMEPAD_KIND != 0
@@ -1465,7 +1614,7 @@ extern "win64" fn current_reading(
     {
         state.slots[i].read(sequence, now());
     }
-    hr
+    finish_reading(state, hr)
 }
 
 fn relative(
@@ -1514,7 +1663,7 @@ fn relative(
     if hr == S_OK && let Some(sequence) = read {
         state.slots[index].read(sequence, now());
     }
-    hr
+    finish_reading(state, hr)
 }
 extern "win64" fn next_reading(
     this: This,
@@ -1552,7 +1701,7 @@ extern "win64" fn temporal_reading(
     if hr == S_OK && let Some(sequence) = read {
         state.slots[index].read(sequence, now());
     }
-    hr
+    finish_reading(state, hr)
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1773,6 +1922,21 @@ pub fn set_rumble_strength(strength: crate::settings::RumbleStrength) {
     RUMBLE_STRENGTH.store(strength.get().to_bits(), Ordering::Relaxed);
 }
 
+// Keep both motors and their owner in one publication. Zero means empty, one in
+// the upper word means muted. The other tags hold the low 31 generation bits
+// for the interval between posting a request and draining it on the next poll.
+fn pack_rumble(low: u16, high: u16, owner: Option<u64>) -> u64 {
+    let tag = owner.map_or(1, |generation| generation as u32 | 0x8000_0000);
+    (u64::from(tag) << 32) | (u64::from(low) << 16) | u64::from(high)
+}
+
+fn queued_levels(pending: u64, owner: Option<u64>) -> Option<(u16, u16)> {
+    let levels = ((pending >> 16) as u16, pending as u16);
+    // A stop always reaches the device, even across a handoff.
+    (levels == (0, 0) || (owner.is_some() && pending == pack_rumble(levels.0, levels.1, owner)))
+        .then_some(levels)
+}
+
 // shortcut: trigger motors are dropped (XInput has none); the title sends trigger levels in slot 0x50.
 extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
@@ -1788,11 +1952,16 @@ extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     };
     let scale = rumble_strength().get();
     let speed = |level: f32| (level.clamp(0.0, 1.0) * scale * f32::from(u16::MAX)) as u16;
-    let mut source = lock(&device.hub().source);
-    for (slot, pad) in source.pads().into_iter().enumerate() {
-        if pad.is_some() {
-            source.rumble(slot, speed(low), speed(high));
-        }
+    let (low, high) = (speed(low), speed(high));
+    let hub = device.hub();
+    // Never stall a title thread behind `pengvin-input-poll`'s `Host::sample()` I/O: publish the
+    // latest levels and apply them immediately if `source` is free, else hand off to the poll thread.
+    let packed = pack_rumble(low, high, (hub.rumble_owner)());
+    hub.pending_rumble.store(packed, Ordering::Release);
+    if let Ok(mut source) = hub.source.try_lock() {
+        hub.drain_pending_rumble(&mut **source);
+    } else {
+        request_input_poll();
     }
 }
 extern "win64" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -1891,6 +2060,7 @@ extern "win64" fn gamepad_state(this: *const Reading, out: *mut PadState) -> boo
     };
     // SAFETY: the caller provides a writable PadState.
     unsafe { out.write(*state) };
+    rico::keyboard_events::controls::read(reading(this).device as usize, state.buttons, state.left_trigger, state.right_trigger);
     true
 }
 extern "win64" fn nothing(_: *const c_void) -> usize {
@@ -1985,10 +2155,10 @@ fn filter_pads(
                 *pad = PadState::default();
             } else {
                 pad.buttons &= !mask;
-                if mask & pengvin_loader::mods::PAD_MASK_LEFT_TRIGGER != 0 {
+                if mask & pengvin_runtime::mods::PAD_MASK_LEFT_TRIGGER != 0 {
                     pad.left_trigger = 0.0;
                 }
-                if mask & pengvin_loader::mods::PAD_MASK_RIGHT_TRIGGER != 0 {
+                if mask & pengvin_runtime::mods::PAD_MASK_RIGHT_TRIGGER != 0 {
                     pad.right_trigger = 0.0;
                 }
             }
@@ -2002,9 +2172,9 @@ fn script_slot_zero(
     mut pads: [Option<PadState>; PADS],
     drop_pads: bool,
     mirror_scripted: bool,
-    scripted: impl FnOnce() -> Vec<(u8, bool)>,
-    touring: Option<pengvin_loader::TourPad>,
-    downtown_nudge: bool,
+    scripted: &[(u8, bool)],
+    touring: Option<pengvin_runtime::TourPad>,
+    camera_nudge: bool,
 ) -> ([Option<PadState>; PADS], [u32; PADS]) {
     if drop_pads {
         pads = pads.map(|pad| pad.map(|_| PadState::default()));
@@ -2012,9 +2182,9 @@ fn script_slot_zero(
     let own = pads.map(|pad| pad.map_or(0, |p| p.buttons));
     if let Some(pad) = &mut pads[0] {
         if mirror_scripted {
-            mirror(pad, &scripted());
+            mirror(pad, scripted);
         }
-        if let Some(t) = touring.filter(|t| *t != pengvin_loader::TourPad::default()) {
+        if let Some(t) = touring.filter(|t| *t != pengvin_runtime::TourPad::default()) {
             pad.right_x = t.right_x;
             pad.right_y = t.right_y;
             pad.left_trigger = pad.left_trigger.max(t.left_trigger);
@@ -2022,7 +2192,7 @@ fn script_slot_zero(
             if t.left_shoulder {
                 pad.buttons |= LEFT_SHOULDER;
             }
-        } else if downtown_nudge && pad.right_x.abs() < 0.1 {
+        } else if camera_nudge && pad.right_x.abs() < 0.1 {
             pad.right_x = 0.5;
         }
     }
@@ -2132,12 +2302,22 @@ fn keyboard_only(down: &[(u8, bool)], real: impl Fn(u8) -> bool) -> Vec<u8> {
     only
 }
 
-fn title_keys(scripted: &[(u8, bool)], real: &[u8], keyboard_mouse: bool) -> (Vec<u8>, Vec<u8>) {
-    let real = if keyboard_mouse { real } else { &[] };
-    let marked = keyboard_only(scripted, |vk| real.contains(&vk));
+fn title_keys(
+    scripted: &[(u8, bool)],
+    real: &[u8],
+    keyboard_mouse: bool,
+    keyboard_to_title: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let real = if keyboard_mouse || keyboard_to_title { real } else { &[] };
+    let mut marked = keyboard_only(scripted, |vk| keyboard_mouse && real.contains(&vk));
     let mut down: Vec<u8> = scripted.iter().map(|&(vk, _)| vk).collect();
     for &vk in real {
         if !down.contains(&vk) {
+            // A mod can read the keyboard without driving the stand-in pad.
+            // A matching scripted key keeps its own choice of devices.
+            if !keyboard_mouse {
+                marked.push(vk);
+            }
             down.push(vk);
         }
     }
@@ -2228,7 +2408,7 @@ impl BenchmarkInputLatch {
         if focused {
             self.keys.retain(|key| keys.contains(key));
             for &key in keys.iter() {
-                let captured = (results_open && pengvin_loader::script_hook::benchmark_results_key(key))
+                let captured = (results_open && pengvin_runtime::script_hook::benchmark_results_key(key))
                     || (dismissing_pause && key == LANDING_ACCEPT_KEY);
                 if captured && !self.keys.contains(&key) {
                     self.keys.push(key);
@@ -2292,8 +2472,10 @@ const LANDING_START_LIMIT: Duration = Duration::from_secs(120);
 const LANDING_REASON: &str = "benchmark_landing_shortcut";
 
 #[derive(Default)]
-struct LandingBenchmark {
+struct Landing {
     page: Option<usize>,
+    benchmark: bool,
+    play: Option<LandingAccept>,
     shortcut_held: bool,
     shortcut_captured: bool,
     pending: Option<LandingRequest>,
@@ -2317,6 +2499,7 @@ enum LandingEvent {
     #[default]
     Idle,
     Armed,
+    Play,
     Pulse,
     Holding,
     Start,
@@ -2330,6 +2513,7 @@ struct LandingInput {
     in_menu: bool,
     back: bool,
     native_accept: bool,
+    manual: bool,
 }
 
 struct LandingPoll {
@@ -2346,14 +2530,23 @@ impl LandingPoll {
     }
 }
 
-impl LandingBenchmark {
+impl Landing {
     /// Nothing armed or held: outside the menu, a poll without the shortcut changes nothing.
     fn idle(&self) -> bool {
         self.pending.is_none() && !self.shortcut_held && !self.shortcut_captured
+            && !matches!(self.play, Some(LandingAccept::Holding(_)))
     }
 
-    fn attach(&mut self, page: usize) -> LandingEvent {
-        if self.page.replace(page) != Some(page) {
+    fn attach(&mut self, page: usize, benchmark: bool, skip: bool) -> LandingEvent {
+        self.benchmark = benchmark;
+        if skip && self.play.is_none() {
+            self.play = Some(LandingAccept::Waiting);
+        }
+        let previous = self.page.replace(page);
+        if previous != Some(page) {
+            if previous.is_some() {
+                self.play = Some(LandingAccept::Sent);
+            }
             let reason = match &self.pending {
                 Some(pending) if pending.accept == LandingAccept::Waiting => {
                     "landing_changed_before_accept"
@@ -2371,6 +2564,7 @@ impl LandingBenchmark {
             return LandingEvent::Idle;
         }
         self.page = None;
+        self.play = Some(LandingAccept::Sent);
         if self
             .pending
             .as_ref()
@@ -2396,13 +2590,18 @@ impl LandingBenchmark {
     fn poll(
         &mut self,
         input: LandingInput,
-        availability: impl FnOnce() -> pengvin_loader::script_hook::BenchmarkAvailability,
+        availability: impl FnOnce() -> pengvin_runtime::script_hook::BenchmarkAvailability,
     ) -> LandingPoll {
-        use pengvin_loader::script_hook::BenchmarkAvailability;
+        use pengvin_runtime::script_hook::BenchmarkAvailability;
 
-        let at_landing = self.page.is_some() && input.in_menu;
+        let at_landing = self.benchmark && self.page.is_some() && input.in_menu;
         self.shortcut_captured = input.shortcut_down && (at_landing || self.shortcut_captured);
         let held = std::mem::replace(&mut self.shortcut_held, input.shortcut_down);
+        // Yield to a manual choice, including the benchmark shortcut. A later
+        // landing or an alert must never receive a delayed confirmation.
+        if self.play.is_some() && (input.manual || input.shortcut_down || input.back || input.native_accept) {
+            self.play = Some(LandingAccept::Sent);
+        }
         let event = if self.pending.is_none()
             && input.shortcut_down
             && !held
@@ -2418,8 +2617,12 @@ impl LandingBenchmark {
                 left_menu: false,
             });
             LandingEvent::Armed
-        } else {
+        } else if self.pending.is_some() {
             self.poll_pending(input)
+        } else if let Some(play) = &mut self.play {
+            play.poll(input.now, input.in_menu && input.focused, LandingEvent::Play)
+        } else {
+            LandingEvent::Idle
         };
         LandingPoll {
             capture_shortcut: at_landing || self.shortcut_captured,
@@ -2445,22 +2648,7 @@ impl LandingBenchmark {
             pending.accept = LandingAccept::Sent;
             return LandingEvent::Idle;
         }
-        match pending.accept {
-            LandingAccept::Waiting if input.focused && !input.native_accept => {
-                pending.accept = LandingAccept::Holding(input.now + LANDING_ACCEPT_HOLD);
-                LandingEvent::Pulse
-            }
-            LandingAccept::Holding(until)
-                if input.focused && !input.native_accept && input.now < until =>
-            {
-                LandingEvent::Holding
-            }
-            LandingAccept::Holding(_) => {
-                pending.accept = LandingAccept::Sent;
-                LandingEvent::Idle
-            }
-            _ => LandingEvent::Idle,
-        }
+        pending.accept.poll(input.now, input.focused && !input.native_accept, LandingEvent::Pulse)
     }
 
     fn gameplay(&mut self, now: Instant, in_menu: bool, ready: bool) -> LandingEvent {
@@ -2478,9 +2666,26 @@ impl LandingBenchmark {
     }
 }
 
+impl LandingAccept {
+    fn poll(&mut self, now: Instant, ready: bool, press: LandingEvent) -> LandingEvent {
+        match *self {
+            Self::Waiting if ready => {
+                *self = Self::Holding(now + LANDING_ACCEPT_HOLD);
+                press
+            }
+            Self::Holding(until) if ready && now < until => LandingEvent::Holding,
+            Self::Holding(_) => {
+                *self = Self::Sent;
+                LandingEvent::Idle
+            }
+            _ => LandingEvent::Idle,
+        }
+    }
+}
+
 impl LandingEvent {
     fn apply_key(self, keys: &mut Vec<KeyState>, marked: &mut Vec<u8>) -> bool {
-        if !matches!(self, Self::Pulse | Self::Holding) {
+        if !matches!(self, Self::Play | Self::Pulse | Self::Holding) {
             return false;
         }
         keys.push(KeyState {
@@ -2494,20 +2699,21 @@ impl LandingEvent {
 
     fn finish(
         self,
-        request: impl FnOnce(pengvin_loader::script_hook::BenchmarkOrigin) -> Result<(), String>,
+        request: impl FnOnce(pengvin_runtime::script_hook::BenchmarkOrigin) -> Result<(), String>,
     ) {
         match self {
             Self::Idle | Self::Holding => {}
             Self::Armed => {
                 tracing::info!(target: HOST_LOG, reason = LANDING_REASON, "armed the landing benchmark request");
-                pengvin_loader::script_hook::arm_benchmark();
+                pengvin_runtime::script_hook::arm_benchmark();
             }
+            Self::Play => tracing::info!(target: HOST_LOG, "starting play from the landing page"),
             Self::Pulse => {
                 tracing::info!(target: HOST_LOG, reason = LANDING_REASON, "scripted Enter on the landing page")
             }
             Self::Start => {
                 tracing::info!(target: HOST_LOG, reason = LANDING_REASON, "landing departure reached gameplay");
-                if let Err(why) = request(pengvin_loader::script_hook::BenchmarkOrigin::Landing) {
+                if let Err(why) = request(pengvin_runtime::script_hook::BenchmarkOrigin::Landing) {
                     tracing::warn!(target: HOST_LOG, reason = LANDING_REASON, %why, "landing benchmark request refused");
                 }
             }
@@ -2518,68 +2724,73 @@ impl LandingEvent {
     }
 }
 
-static LANDING_BENCHMARK: LazyLock<Mutex<LandingBenchmark>> = LazyLock::new(Mutex::default);
-/// `LandingBenchmark::idle` after the last poll, so gameplay input skips the lock.
+static LANDING: LazyLock<Mutex<Landing>> = LazyLock::new(Mutex::default);
+/// `Landing::idle` after the last poll, so gameplay input skips the lock.
 static LANDING_IDLE: AtomicBool = AtomicBool::new(true);
 
-pub fn benchmark_landing_attached(page: usize) {
-    use pengvin_loader::script_hook::{benchmark_availability, observe_landing_gameplay};
+/// The title's Play page. The F6 shortcut and automatic play are independent.
+pub fn landing_attached(page: usize, benchmark: bool, skip: bool) {
+    use pengvin_runtime::script_hook::{benchmark_availability, observe_landing_gameplay};
 
-    observe_landing_gameplay(
-        landing_benchmark_armed,
-        landing_benchmark_awaits_gameplay,
-        confirm_landing_benchmark_gameplay,
-    );
-    let mut landing = lock(&LANDING_BENCHMARK);
-    let event = landing.attach(page);
-    pengvin_gpu::hud::set_landing_hint(Some(benchmark_availability()));
-    event.finish(pengvin_loader::script_hook::request_benchmark_from);
+    if benchmark {
+        observe_landing_gameplay(
+            landing_benchmark_armed,
+            landing_benchmark_awaits_gameplay,
+            confirm_landing_benchmark_gameplay,
+        );
+    }
+    let mut landing = lock(&LANDING);
+    let event = landing.attach(page, benchmark, skip);
+    if benchmark {
+        pengvin_runtime::hud::set_landing_hint(Some(benchmark_availability()));
+    }
+    event.finish(pengvin_runtime::script_hook::request_benchmark_from);
 }
 
-pub fn benchmark_landing_detached(page: usize) {
-    let mut landing = lock(&LANDING_BENCHMARK);
+pub fn landing_detached(page: usize) {
+    let mut landing = lock(&LANDING);
     if landing.page != Some(page) {
         return;
     }
     let event = landing.detach(page);
-    pengvin_gpu::hud::set_landing_hint(None);
-    event.finish(pengvin_loader::script_hook::request_benchmark_from);
+    pengvin_runtime::hud::set_landing_hint(None);
+    event.finish(pengvin_runtime::script_hook::request_benchmark_from);
 }
 
 fn landing_benchmark_armed() -> bool {
-    lock(&LANDING_BENCHMARK).pending.is_some()
+    lock(&LANDING).pending.is_some()
 }
 
 fn landing_benchmark_awaits_gameplay() -> bool {
-    lock(&LANDING_BENCHMARK)
+    lock(&LANDING)
         .pending
         .as_ref()
         .is_some_and(|pending| pending.left_menu)
 }
 
 fn confirm_landing_benchmark_gameplay(ready: bool) {
-    let event = lock(&LANDING_BENCHMARK).gameplay(
+    let event = lock(&LANDING).gameplay(
         Instant::now(),
-        pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Acquire),
+        rico::keyboard_events::capture().menu,
         ready,
     );
-    event.finish(pengvin_loader::script_hook::request_benchmark_from);
+    event.finish(pengvin_runtime::script_hook::request_benchmark_from);
 }
 
-fn poll_landing_benchmark(
+fn poll_landing(
     shortcut_down: bool,
     in_menu: bool,
     keys: &[KeyState],
     pads: &[Option<PadState>; PADS],
 ) -> LandingPoll {
-    use pengvin_loader::script_hook::{benchmark_availability, request_benchmark_from};
+    use pengvin_runtime::script_hook::{benchmark_availability, request_benchmark_from};
 
     if !in_menu && !shortcut_down && LANDING_IDLE.load(Ordering::Relaxed) {
         return LandingPoll { capture_shortcut: false, event: LandingEvent::Idle };
     }
     let key_held = |vk| keys.iter().any(|key| key.virtual_key == vk);
     let pad_held = |button| pads.iter().flatten().any(|pad| pad.buttons & button != 0);
-    let mut landing = lock(&LANDING_BENCHMARK);
+    let mut landing = lock(&LANDING);
     let poll = landing.poll(
         LandingInput {
             now: Instant::now(),
@@ -2588,10 +2799,14 @@ fn poll_landing_benchmark(
             in_menu,
             back: key_held(PAUSE_DISMISS_KEY) || pad_held(B),
             native_accept: key_held(LANDING_ACCEPT_KEY) || pad_held(A),
+            manual: !keys.is_empty() || pengvin_gpu::splash::modal_open()
+                || pads.iter().flatten().any(|pad| {
+                    pad.buttons != 0 || pad.left_x.abs() > 0.5 || pad.left_y.abs() > 0.5
+                }),
         },
         || {
             let availability = benchmark_availability();
-            pengvin_gpu::hud::set_landing_hint(Some(availability.clone()));
+            pengvin_runtime::hud::set_landing_hint(Some(availability.clone()));
             availability
         },
     );
@@ -2725,7 +2940,7 @@ fn benchmark_pause_dismissal(keys: &[KeyState]) -> PauseDismissalEvent {
         Instant::now(),
         pengvin_win32::window::focused(),
         keys.iter().any(|key| key.virtual_key == PAUSE_DISMISS_KEY),
-        pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed),
+        rico::keyboard_events::capture().menu,
         pages_open,
     )
 }
@@ -2749,7 +2964,7 @@ fn menu_clock(first_key: Duration) -> Option<Duration> {
     if *over {
         return None;
     }
-    let in_menu = pengvin_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
+    let in_menu = rico::keyboard_events::capture().menu;
     match (*since, in_menu) {
         (None, false) => None,
         (None, true) => {
@@ -2802,24 +3017,99 @@ fn scripted(benchmark_accept: bool) -> Vec<(u8, bool)> {
 /// Remember physical IDs so a benchmark or device switch stops only motors we started.
 #[derive(Default)]
 struct Rumble {
-    running: [Option<u64>; PADS],
+    // Physical device and keyboard takeover count when its motors started.
+    running: [Option<(u64, u64)>; PADS],
 }
 
 impl Rumble {
-    fn request(&mut self, slot: usize, id: u64, levels: (u16, u16), enabled: bool) -> bool {
-        let start = levels != (0, 0);
-        if start && !enabled {
-            return false;
-        }
-        self.running[slot] = start.then_some(id);
+    fn request(&mut self, slot: usize, id: u64, levels: (u16, u16), owner: Option<u64>) -> bool {
+        self.running[slot] = match (levels, owner) {
+            ((0, 0), _) => None,
+            (_, Some(generation)) => Some((id, generation)),
+            (_, None) => return false,
+        };
         true
     }
 
-    fn poll(&mut self, enabled: bool, mut stop: impl FnMut(u64)) {
-        if !enabled {
-            for id in self.running.iter_mut().filter_map(Option::take) {
+    fn poll(&mut self, owner: Option<u64>, mut stop: impl FnMut(u64)) {
+        for motor in &mut self.running {
+            if let Some((id, generation)) = *motor && owner != Some(generation) {
+                *motor = None;
                 stop(id);
             }
+        }
+    }
+}
+
+/// Each motor runs at the most the title or any mod asks (`input_more.rumble`). The title's levels
+/// come scaled by the player's rumble strength; mods' are scaled here.
+fn merge_rumble(title: (u16, u16), mods: (u16, u16), strength: f32) -> (u16, u16) {
+    let scale = |level: u16| (f32::from(level) * strength.clamp(0.0, 1.0)) as u16;
+    (title.0.max(scale(mods.0)), title.1.max(scale(mods.1)))
+}
+
+/// What each seat's motors were last sent, with the title's last levels and mods' last asked
+/// levels, so a mod's pulse starts and stops without the title asking again.
+#[derive(Default)]
+struct Shaking {
+    owner: Option<u64>,
+    title: (u16, u16),
+    mods: [(u16, u16); PADS],
+    sent: [Option<(u64, (u16, u16))>; PADS],
+}
+
+impl Shaking {
+    /// Levels for `slot`'s motors now.
+    fn levels(&self, slot: usize, strength: f32) -> (u16, u16) {
+        merge_rumble(self.title, self.mods[slot], strength)
+    }
+
+    /// The title asked for `title`: every seat gets it (raised by mods' requests), as before mods.
+    fn title(
+        &mut self,
+        title: (u16, u16),
+        seats: &[Option<u64>; PADS],
+        strength: f32,
+        mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
+    ) {
+        self.title = title;
+        for (slot, seat) in seats.iter().enumerate() {
+            if let Some(id) = *seat {
+                let levels = self.levels(slot, strength);
+                if send(slot, id, levels) {
+                    self.sent[slot] = Some((id, levels));
+                }
+            }
+        }
+    }
+
+    /// Mods' requests changed (`mods` from `mods::mod_rumble`): sends only to seats whose levels
+    /// differ from what they were last sent.
+    fn mods(
+        &mut self,
+        mods: [(u16, u16); pengvin_runtime::mods::MAX_PAD_SLOTS],
+        seats: &[Option<u64>; PADS],
+        strength: f32,
+        mut send: impl FnMut(usize, u64, (u16, u16)) -> bool,
+    ) {
+        for (slot, levels) in self.mods.iter_mut().enumerate() {
+            *levels = mods.get(slot).copied().unwrap_or_default();
+        }
+        for (slot, seat) in seats.iter().enumerate() {
+            let Some(id) = *seat else { continue };
+            let levels = self.levels(slot, strength);
+            let was = self.sent[slot].filter(|(sent_id, _)| *sent_id == id).map_or((0, 0), |(_, l)| l);
+            if levels != was && send(slot, id, levels) {
+                self.sent[slot] = Some((id, levels));
+            }
+        }
+    }
+
+    // Either a title request or a poll can be first after a keyboard takeover.
+    // A later mod pulse must not bring back the previous session's title levels.
+    fn set_owner(&mut self, owner: Option<u64>) {
+        if self.owner != owner {
+            *self = Self { owner, ..Self::default() };
         }
     }
 }
@@ -2836,42 +3126,37 @@ mod x11_host {
         pads: pengvin_linux::input::Controllers,
         pad_slots: [Option<u64>; PADS],
         rumble: Rumble,
-        own: [u32; PADS],
-        results_pad: PadState,
+        shaking: Shaking,
         results_nav: ResultsNav,
         benchmark_input: BenchmarkInputLatch,
-        marked: Vec<u8>,
         mark_held: bool,
-        benchmark_accept: bool,
-        landing_key: bool,
         exit: HoldExit,
         /// Keys mods hold down for the title.
         injected_keys: Vec<u8>,
     }
 
-    fn rumble_enabled() -> bool {
-        pengvin_loader::keyboard_events::pad_first()
-            && !pengvin_loader::script_hook::benchmark_controls_player()
+    pub(super) fn rumble_owner() -> Option<u64> {
+        let (pad, generation) = rico::keyboard_events::pad_ownership();
+        (pad && !pengvin_runtime::script_hook::benchmark_controls_player()).then_some(generation)
     }
 
     const MARK_KEY: u8 = 0x7B;
 
     impl Host {
-        fn held_exit(&mut self, connected: &[(u64, PadState)]) {
-            let focused = window::focused();
-            let down = if focused { window::keys_down() } else { Vec::new() };
-            let pause = exit_keys(&pengvin_loader::keyboard_events::pause_keys());
+        fn held_exit(&mut self, focused: bool, down: &[u8], physical: &[(u64, pengvin_linux::input::ControllerState)]) {
+            let pause = exit_keys(&rico::keyboard_events::pause_keys());
             static TOLD: std::sync::Once = std::sync::Once::new();
             TOLD.call_once(|| {
                 tracing::info!(target: HOST_LOG, ?pause, "the exit hold is on: the pause menu's keys and View+Menu");
             });
-            let trigger = focused
-                && exit_trigger(&down, &pause, connected.iter().map(|(_, pad)| pad));
+            const CHORD: u32 = pengvin_linux::input::MENU | pengvin_linux::input::VIEW;
+            let trigger = focused && (pause.iter().any(|key| down.contains(key))
+                || physical.iter().any(|(_, pad)| pad.buttons & CHORD == CHORD));
             if trigger && self.exit.since.is_none() {
                 tracing::info!(target: HOST_LOG, ?pause, "the exit is held: the title ends in 2 s unless it is let go");
             }
             let fired = self.exit.update(trigger, Instant::now());
-            pengvin_core::exit_sign::held(self.exit.since);
+            crate::exit_sign::held(self.exit.since);
             if fired {
                 tracing::info!(target: HOST_LOG, ?pause, "the exit was held; ending the title");
                 pengvin_win32::psm::end_title("the exit was held");
@@ -2880,22 +3165,34 @@ mod x11_host {
     }
 
     impl Source for Host {
-        fn pads(&mut self) -> [Option<PadState>; PADS] {
+        fn sample(&mut self) -> Sample {
+            let focus_seq = mouse::next_snapshot_seq();
             let focused = window::focused();
             let pad_active = focused || crate::settings::try_settings().is_some_and(|s| s.background_gamepad);
-            let host = self.pads.connected(pad_active);
+            let host = self.pads.in_use(pad_active);
             // The headset's controllers play whatever window has the focus.
             let vr = vixr_play::pad();
             let pad_active = pad_active || vr.is_some();
             // A sustained effect may have no further requests after the switch.
-            self.rumble.poll(rumble_enabled(), |id| {
+            let owner = rumble_owner();
+            self.shaking.set_owner(owner);
+            self.rumble.poll(owner, |id| {
                 if id == vixr_play::PAD_ID {
                     vixr_play::rumble(0, 0);
                 }
                 self.pads.rumble(id, 0, 0);
             });
-            self.held_exit(&host.iter().chain(&vr.map(|state| (vixr_play::PAD_ID, state)))
-                .map(|&(id, state)| (id, title_pad(state))).collect::<Vec<_>>());
+            let keys_seq = mouse::next_snapshot_seq();
+            let mut real = if focused { window::keys_down() } else { Vec::new() };
+            let host_keys = focused.then(|| (keys_seq, real.clone()));
+            let held: Vec<_> = host.iter().copied().chain(vr.map(|state| (vixr_play::PAD_ID, state))).collect();
+            self.held_exit(focused || vr.is_some(), &real, &held);
+            // Buttons the title never sees, per pad, for mods.
+            let extras: Vec<(u64, u32)> = if pengvin_runtime::mods::is_active() {
+                host.iter().map(|(id, state)| (*id, state.extras)).collect()
+            } else {
+                Vec::new()
+            };
             let mut connected: Vec<_> = host.into_iter()
                 .map(|(id, state)| (id, title_pad(rico::pad::layout::remap(state)))).collect();
             if let Some(vr) = vr {
@@ -2903,49 +3200,56 @@ mod x11_host {
                 let all = connected.iter().fold(title_pad(vr), |all, (_, pad)| merged(all, *pad));
                 connected = vec![(vixr_play::PAD_ID, all)];
             }
-            let touring = pengvin_loader::tour_pad();
-            let driver = pengvin_loader::route::driver_pad();
-            let downtown_nudge = pengvin_loader::route::downtown::camera_nudge();
-            let wake_player = pengvin_loader::route::downtown::movement_nudge();
-            self.results_pad = if focused || vr.is_some() {
+            let touring = pengvin_runtime::tour_pad();
+            let driver = pengvin_runtime::route::driver_pad();
+            let camera_nudge = pengvin_runtime::route::camera_nudge();
+            let wake_player = pengvin_runtime::route::downtown::movement_nudge();
+            let results_pad = if focused || vr.is_some() {
                 connected
                     .iter()
                     .fold(PadState::default(), |all, (_, pad)| merged(all, *pad))
             } else {
                 PadState::default()
             };
-            self.benchmark_accept = pengvin_loader::script_hook::benchmark_menu_accept(focused);
+            let benchmark_accept = pengvin_runtime::script_hook::benchmark_menu_accept(focused);
             let mut pads = seat_host_pads(
                 [None; PADS],
                 &mut self.pad_slots,
                 &connected,
-                scripts(self.benchmark_accept)
+                scripts(benchmark_accept)
                     || touring.is_some()
                     || driver.is_some()
-                    || downtown_nudge
+                    || camera_nudge
                     || wake_player,
             );
-            let results = pengvin_gpu::hud::benchmark_results_visible();
+            let results = pengvin_runtime::hud::benchmark_results_visible();
             let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
             self.benchmark_input.pads(&mut pads, results, dismissing_pause);
-            let mods_active = pengvin_loader::mods::is_active();
+            let mods_active = pengvin_runtime::mods::is_active();
             // Seats whose whole input is blocked this poll (results, a mod's full block or swallow):
             // Create asks no camera change there.
             let mut blocked = [results; PADS];
+            let vendors = self.pad_slots.map(|seat| match seat {
+                Some(id) if self.pads.is_sony(id) => PadVendor::PlayStation,
+                Some(id) if self.pads.is_nintendo(id) => PadVendor::Switch,
+                Some(_) => PadVendor::Xbox,
+                None => PadVendor::Generic,
+            });
+            let seated: [bool; PADS] =
+                std::array::from_fn(|slot| pad_active && self.pad_slots[slot].is_some());
             if mods_active {
-                for slot in 0..PADS {
-                    let vendor = match self.pad_slots[slot] {
-                        Some(id) if self.pads.is_sony(id) => pengvin_loader::mods::PadVendor::PlayStation,
-                        Some(id) if self.pads.is_nintendo(id) => pengvin_loader::mods::PadVendor::Switch,
-                        Some(_) => pengvin_loader::mods::PadVendor::Xbox,
-                        None => pengvin_loader::mods::PadVendor::Generic,
-                    };
-                    pengvin_loader::mods::set_pad_vendor(slot, vendor);
+                for (slot, vendor) in vendors.into_iter().enumerate() {
+                    pengvin_runtime::mods::set_pad_vendor(slot, vendor);
+                    let held = self.pad_slots[slot]
+                        .filter(|_| seated[slot])
+                        .and_then(|seat| extras.iter().find(|(id, _)| *id == seat))
+                        .map_or(0, |(_, held)| *held);
+                    pengvin_runtime::mods::set_pad_extras(slot, held);
                 }
                 if !results {
                     for (slot, pad) in pads.iter_mut().enumerate() {
-                        let mut input = pad.filter(|_| pad_active && self.pad_slots[slot].is_some());
-                        let mask = pengvin_loader::mods::gamepad_mut(slot, &mut input);
+                        let mut input = pad.filter(|_| seated[slot]);
+                        let mask = pengvin_runtime::mods::gamepad_mut(slot, &mut input);
                         if let (Some(state), Some(updated)) = (pad.as_mut(), input) {
                             *state = updated;
                         }
@@ -2964,13 +3268,14 @@ mod x11_host {
             }
             let drop_pads = !pad_active && touring.is_none();
             let mirror_scripted = focused || touring.is_some();
+            let scripted = scripted(benchmark_accept);
             let (mut pads, own) = script_slot_zero(
                 pads,
                 drop_pads,
                 mirror_scripted,
-                || scripted(self.benchmark_accept),
+                &scripted,
                 touring,
-                downtown_nudge,
+                camera_nudge,
             );
             if let Some(input) = driver.filter(|_| !results && !dismissing_pause) {
                 pads[0] = Some(input);
@@ -2980,13 +3285,13 @@ mod x11_host {
                 }
             }
             let (filtered, own) = if mods_active {
-                let input = self.results_pad;
-                let has_pad = self.pad_slots.iter().any(Option::is_some);
-                pengvin_loader::mods::pad_snapshot((pad_active && !results && has_pad).then_some(input));
+                let input = results_pad;
+                let live = !results && seated.contains(&true);
+                pengvin_runtime::mods::pad_snapshot(live.then_some(input));
                 let mask = if results {
                     u32::MAX
                 } else {
-                    pengvin_loader::mods::pad(input.buttons, input.left_trigger, input.right_trigger)
+                    pengvin_runtime::mods::pad(input.buttons, input.left_trigger, input.right_trigger)
                 };
                 if mask == u32::MAX {
                     blocked = [true; PADS];
@@ -2997,15 +3302,26 @@ mod x11_host {
             } else {
                 (pads, own)
             };
-            if pad_active && !dismissing_pause && !self.benchmark_accept && touring.is_none()
+            let (filtered, own) = if pengvin_runtime::phone::holds() {
+                let stick = [results_pad.left_x, results_pad.left_y];
+                let (mask, stick) = pengvin_runtime::phone::pad(results_pad.buttons, stick);
+                let (mut pads, own) = filter_pads(filtered, own, mask);
+                for pad in pads.iter_mut().flatten().filter(|_| stick) {
+                    (pad.left_x, pad.left_y) = (0.0, 0.0);
+                }
+                (pads, own)
+            } else {
+                (filtered, own)
+            };
+            if pad_active && !dismissing_pause && !benchmark_accept && touring.is_none()
                 && camera_step_asked(self.pads.create_pressed(&self.pad_slots), blocked)
             {
-                pengvin_loader::keyboard_events::ask_view_step();
+                rico::keyboard_events::ask_view_step();
             }
             if pengvin_win32::xinput::is_active() {
-                for (slot, pad) in filtered.iter().take(4).enumerate() {
+                for (slot, pad) in filtered.iter().enumerate() {
                     let snap = pad
-                        .filter(|_| pad_active && self.pad_slots[slot].is_some())
+                        .filter(|_| seated[slot])
                         .map(|p| {
                             pengvin_win32::xinput::from_gameinput(
                                 p.buttons,
@@ -3020,47 +3336,19 @@ mod x11_host {
                     pengvin_win32::xinput::set_pad_state(slot, snap);
                 }
             }
-            self.own = own;
-            filtered
-        }
 
-        fn own_buttons(&mut self) -> [u32; PADS] {
-            self.own
-        }
-
-        fn marked(&mut self) -> Vec<u8> {
-            self.marked.clone()
-        }
-
-        fn landing_shortcut_down(&self) -> bool {
-            self.landing_key
-        }
-
-        fn sony_slots(&mut self) -> [bool; PADS] {
-            std::array::from_fn(|slot| self.pad_slots[slot].is_some_and(|id| self.pads.is_sony(id)))
-        }
-
-        fn nintendo_slots(&mut self) -> [bool; PADS] {
-            std::array::from_fn(|slot| self.pad_slots[slot].is_some_and(|id| self.pads.is_nintendo(id)))
-        }
-
-        fn keys(&mut self) -> Vec<KeyState> {
-            let scripted = scripted(self.benchmark_accept);
-            let focused = window::focused();
-            let mods_active = pengvin_loader::mods::is_active();
             if mods_active {
-                pengvin_loader::mods::set_window_focused(focused);
+                pengvin_runtime::mods::set_window_focused(focused);
             }
-            let mut real = if focused { window::keys_down() } else { Vec::new() };
-            pengvin_core::hud::poll_keys(&real);
-            let results = results_keys(&real, self.results_pad, &mut self.results_nav);
-            let report_open = pengvin_loader::script_hook::poll_benchmark_results_keys(&results);
-            let dismissing_pause = lock(&BENCHMARK_PAUSE_DISMISSAL).0.is_some();
+            pengvin_runtime::hud::poll_keys(&real);
+            rico::keyboard_events::controls::watch();
+            let results = results_keys(&real, results_pad, &mut self.results_nav);
+            let report_open = pengvin_runtime::script_hook::poll_benchmark_results_keys(&results);
             self.benchmark_input.keys(&mut real, focused, report_open, dismissing_pause);
             if mods_active {
-                pengvin_loader::mods::keys(if report_open { &[] } else { &real });
-                real.retain(|&vk| !pengvin_loader::mods::captures(vk));
-                for (vk, down) in pengvin_loader::mods::drain_injected_keys() {
+                pengvin_runtime::mods::keys(if report_open { &[] } else { &real });
+                real.retain(|&vk| !pengvin_runtime::mods::captures(vk));
+                for (vk, down) in pengvin_runtime::mods::drain_injected_keys() {
                     self.injected_keys.retain(|&held| held != vk);
                     if down {
                         self.injected_keys.push(vk);
@@ -3072,7 +3360,10 @@ mod x11_host {
                     }
                 }
             }
-            self.landing_key = real.contains(&LANDING_SHORTCUT_KEY);
+            if pengvin_runtime::phone::holds() {
+                pengvin_runtime::phone::keyboard(&mut real);
+            }
+            let landing_key = real.contains(&LANDING_SHORTCUT_KEY);
             if pengvin_probe::attached() {
                 let pressed = real.contains(&MARK_KEY);
                 if pressed && !std::mem::replace(&mut self.mark_held, true) {
@@ -3083,28 +3374,59 @@ mod x11_host {
                 real.retain(|&vk| vk != MARK_KEY);
             }
             real.retain(|&vk| vk >= 0x08 && !(0x10..=0x12).contains(&vk));
-            let (marked, down) =
-                title_keys(&scripted, &real, crate::settings::settings().keyboard_mouse);
-            self.marked = marked;
-            down.into_iter()
+            let settings = crate::settings::settings();
+            let (marked, down) = title_keys(
+                &scripted,
+                &real,
+                settings.keyboard_mouse,
+                settings.keyboard_to_title,
+            );
+            let keys = down.into_iter()
                 .map(|vk| KeyState {
                     scan_code: pengvin_win32::keys::scan_code(vk),
                     virtual_key: vk,
                     ..Default::default()
                 })
-                .collect()
+                .collect();
+            // Mods' rumble: one atomic load while no mod asks.
+            if let Some(asked) = pengvin_runtime::mods::mod_rumble(Instant::now()) {
+                let strength = rumble_strength().get();
+                let (rumble, pads) = (&mut self.rumble, &mut self.pads);
+                self.shaking.mods(asked, &self.pad_slots, strength, |slot, id, levels| {
+                    let sent = rumble.request(slot, id, levels, owner);
+                    if sent {
+                        pads.rumble(id, levels.0, levels.1);
+                    }
+                    sent
+                });
+            }
+            Sample {
+                pads: filtered,
+                own,
+                vendors,
+                keys,
+                marked,
+                landing_key,
+                host_focused: Some((focus_seq, focused)),
+                host_keys,
+            }
         }
 
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            if let Some(id) = self.pad_slots.get(slot).copied().flatten()
-                && self.rumble.request(slot, id, (low, high), rumble_enabled())
-            {
-                if id == vixr_play::PAD_ID {
-                    vixr_play::rumble(low, high);
-                } else {
-                    self.pads.rumble(id, low, high);
+        fn rumble(&mut self, low: u16, high: u16, owner: Option<u64>) {
+            self.shaking.set_owner(owner);
+            let strength = rumble_strength().get();
+            let (rumble, pads) = (&mut self.rumble, &mut self.pads);
+            self.shaking.title((low, high), &self.pad_slots, strength, |slot, id, levels| {
+                let sent = rumble.request(slot, id, levels, owner);
+                if sent {
+                    if id == vixr_play::PAD_ID {
+                        vixr_play::rumble(levels.0, levels.1);
+                    } else {
+                        pads.rumble(id, levels.0, levels.1);
+                    }
                 }
-            }
+                sent
+            });
         }
     }
 }
@@ -3127,18 +3449,128 @@ mod host_snapshot_tests {
             assert_eq!(title_pad(host::ControllerState { buttons: button, ..Default::default() }).buttons, expected);
         }
         let pad = title_pad(host::ControllerState { buttons: u32::MAX, left_trigger: 0.25, right_trigger: 0.75,
-            left_x: -0.5, left_y: 0.5, right_x: -1.0, right_y: 1.0 });
-        assert_eq!(pad.buttons, 0x3fff);
+            left_x: -0.5, left_y: 0.5, right_x: -1.0, right_y: 1.0, extras: u32::MAX });
+        assert_eq!(pad.buttons, 0x3fff, "extras never reach the title");
         assert_eq!([pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y], [0.25, 0.75, -0.5, 0.5, -1.0, 1.0]);
     }
 }
 
 #[cfg(test)]
+mod rumble_merge_tests {
+    use super::*;
+
+    #[test]
+    fn each_motor_runs_at_the_most_the_title_or_a_scaled_mod_asks() {
+        for (title, mods, strength, want) in [
+            ((0x1000, 0x1000), (0, 0), 1.0, (0x1000, 0x1000)),
+            ((0x1000, 0x9000), (0x8000, 0x2000), 1.0, (0x8000, 0x9000)),
+            ((0x1000, 0x1000), (0x8000, 0x8000), 0.5, (0x4000, 0x4000)),
+            ((0x1000, 0x1000), (0xFFFF, 0xFFFF), 0.0, (0x1000, 0x1000)),
+            ((0, 0), (0xFFFF, 0), 1.0, (0xFFFF, 0)),
+        ] {
+            assert_eq!(merge_rumble(title, mods, strength), want, "{title:?} {mods:?} at {strength}");
+        }
+    }
+
+    #[test]
+    fn a_mods_pulse_sends_once_stops_at_its_deadline_and_leaves_the_titles_level() {
+        let mut shaking = Shaking::default();
+        shaking.set_owner(Some(0));
+        let seats = [Some(7), None, Some(9), None];
+        type Sent = Vec<(usize, u64, (u16, u16))>;
+        fn send(sent: &mut Sent, ok: bool) -> impl FnMut(usize, u64, (u16, u16)) -> bool + '_ {
+            move |slot, id, levels| {
+                sent.push((slot, id, levels));
+                ok
+            }
+        }
+        let mut sent = Sent::new();
+        let mut mods = [(0, 0); pengvin_runtime::mods::MAX_PAD_SLOTS];
+
+        // The title's request reaches every seat, as before mods.
+        shaking.title((0x1000, 0x1000), &seats, 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 7, (0x1000, 0x1000)), (2, 9, (0x1000, 0x1000))]);
+        sent.clear();
+
+        // A pulse on slot 0 is sent once, and only there.
+        mods[0] = (0x8000, 0);
+        shaking.mods(mods, &seats, 1.0, send(&mut sent, true));
+        shaking.mods(mods, &seats, 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 7, (0x8000, 0x1000))]);
+        sent.clear();
+
+        // The title asking again keeps the pulse on its seat.
+        shaking.title((0x2000, 0), &seats, 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 7, (0x8000, 0)), (2, 9, (0x2000, 0))]);
+        sent.clear();
+
+        // At its deadline the mods' levels drop and the seat goes back to the title's.
+        shaking.mods([(0, 0); pengvin_runtime::mods::MAX_PAD_SLOTS], &seats, 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 7, (0x2000, 0))]);
+        sent.clear();
+
+        // Refused while rumble is off: tried again on the next change, after a stop.
+        shaking.set_owner(None);
+        mods[2] = (0x4000, 0x4000);
+        shaking.mods(mods, &seats, 1.0, send(&mut sent, false));
+        assert_eq!(sent.len(), 2, "both seats differ from stopped motors");
+        sent.clear();
+        shaking.mods(mods, &seats, 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 7, (0x8000, 0)), (2, 9, (0x4000, 0x4000))]);
+        sent.clear();
+
+        // A new pad in a seat is sent its levels.
+        shaking.mods(mods, &[Some(8), None, Some(9), None], 1.0, send(&mut sent, true));
+        assert_eq!(sent, [(0, 8, (0x8000, 0))]);
+    }
+
+    #[test]
+    fn a_mod_pulse_after_keyboard_takeover_cannot_restore_old_title_levels() {
+        let mut shaking = Shaking::default();
+        let seats = [Some(7), None, None, None];
+        let mut mods = [(0, 0); pengvin_runtime::mods::MAX_PAD_SLOTS];
+        mods[0] = (0, 500);
+        shaking.set_owner(Some(0));
+        shaking.title((900, 0), &seats, 1.0, |_, _, _| true);
+        let mut sent = Vec::new();
+        for generation in [0, 1, 1] {
+            shaking.set_owner(Some(generation));
+            shaking.mods(mods, &seats, 1.0, |_, _, levels| {
+                sent.push(levels);
+                true
+            });
+        }
+        assert_eq!(sent, [(900, 500), (0, 500)]);
+    }
+
+}
+
+#[cfg(test)]
 mod tests {
-    use pengvin_loader::script_hook::BenchmarkAvailability::Available;
+    use pengvin_runtime::script_hook::BenchmarkAvailability::Available;
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn cue_ball_stick_keeps_rest_and_diagonals_and_centres_only_the_unused_axis() {
+        // Resting component observed on a horizontal Xbox stick push.
+        let centre = 1.5259022e-5;
+        for (x, y, expected) in [
+            (0.0, 0.0, [0.0, 0.0]),
+            (-1.0, 0.0, [-1.0, -centre]),
+            (0.5, -0.0, [0.5, -centre]),
+            (0.0, 1.0, [centre, 1.0]),
+            (-0.0, -0.5, [centre, -0.5]),
+            (-0.6, 0.8, [-0.6, 0.8]),
+            (1.0, -centre, [1.0, -centre]),
+        ] {
+            let pad = PadState { left_x: x, left_y: y, right_x: 0.25, buttons: A, ..Default::default() };
+            let actual = cue_ball_stick(pad);
+            assert_eq!([actual.left_x, actual.left_y], expected);
+            assert_eq!((actual.right_x, actual.buttons), (0.25, A));
+        }
+    }
 
     #[test]
     fn a_mod_can_take_one_button_or_the_whole_pad_without_disconnects() {
@@ -3155,7 +3587,7 @@ mod tests {
         let (full, hidden) = filter_pads(pads, own, u32::MAX);
         assert_eq!(partial[1], Some(PadState { buttons: A, ..pad }));
         assert_eq!(presses, [0, A, 0, 0]);
-        let (trigger, _) = filter_pads(pads, own, pengvin_loader::mods::PAD_MASK_LEFT_TRIGGER);
+        let (trigger, _) = filter_pads(pads, own, pengvin_runtime::mods::PAD_MASK_LEFT_TRIGGER);
         assert_eq!(trigger[1], Some(PadState { left_trigger: 0.0, ..pad }));
         assert_eq!(full, [None, Some(PadState::default()), None, None]);
         assert_eq!(hidden, [0; PADS]);
@@ -3220,6 +3652,22 @@ mod tests {
         blocked = [false; PADS];
         blocked[1] = true;
         assert!(camera_step_asked(pressed, blocked), "another seat's block does not stop it");
+    }
+
+    #[test]
+    fn rename_capture_takes_only_x_and_f() {
+        const TARGET: SettingsAcceptTarget = SettingsAcceptTarget { page: 1, tab: 3, row: 5, action: 7 };
+        let mut rename = SettingsAccept::new(b'F', X, [SettingsAcceptInput::KeyF, SettingsAcceptInput::PadX]);
+        rename.set_capture(Some(|| Ok(TARGET)));
+        rename.poll(&[], [0; PADS]);
+        let mut keys = vec![key(b'F'), key(LANDING_ACCEPT_KEY)];
+        let buttons = X | A;
+        let mut pads = [Some(PadState { buttons, ..PadState::default() }); PADS];
+        rename.poll(&keys, [buttons; PADS]).filter(&mut keys, &mut pads);
+        let inputs: Vec<_> = rename.pending.drain(..).map(|p| p.input).collect();
+        assert_eq!(inputs, [SettingsAcceptInput::KeyF, SettingsAcceptInput::PadX]);
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [LANDING_ACCEPT_KEY], "Enter still reaches the title");
+        assert_eq!(pads[0].unwrap().buttons, A, "A still reaches the title");
     }
 
     #[test]
@@ -3358,14 +3806,86 @@ mod tests {
             in_menu: true,
             back: false,
             native_accept: false,
+            manual: false,
         }
+    }
+
+    #[test]
+    fn skip_press_play_waits_for_the_focused_landing_and_confirms_only_once() {
+        let now = Instant::now();
+        let input = || LandingInput { shortcut_down: false, ..landing_input(now) };
+        let mut landing = Landing::default();
+        assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Idle);
+        landing.attach(1, false, true);
+        for pending in [
+            LandingInput { focused: false, ..input() },
+            LandingInput { in_menu: false, ..input() },
+        ] {
+            assert_eq!(landing.poll(pending, || Available).event, LandingEvent::Idle);
+        }
+
+        let press = landing.poll(input(), || Available);
+        let (mut keys, mut marked) = (Vec::new(), Vec::new());
+        assert_eq!(press.event, LandingEvent::Play);
+        assert!(press.apply_keys(&mut keys, &mut marked));
+        assert_eq!(keys[0].virtual_key, LANDING_ACCEPT_KEY);
+        assert_eq!(marked, [LANDING_ACCEPT_KEY]);
+        assert!(!landing.idle());
+        assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Holding);
+
+        let released = || LandingInput { now: now + LANDING_ACCEPT_HOLD, ..input() };
+        assert_eq!(landing.poll(released(), || Available).event, LandingEvent::Idle);
+        assert!(landing.idle());
+        landing.detach(1);
+        landing.attach(2, false, true);
+        assert_eq!(landing.poll(released(), || Available).event, LandingEvent::Idle);
+    }
+
+    #[test]
+    fn skip_press_play_never_resumes_an_interrupted_press() {
+        let now = Instant::now();
+        let input = || LandingInput { shortcut_down: false, ..landing_input(now) };
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
+        assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Idle);
+
+        for interruption in [
+            LandingInput { focused: false, ..input() },
+            LandingInput { in_menu: false, ..input() },
+        ] {
+            let mut landing = Landing::default();
+            landing.attach(1, true, true);
+            assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Play);
+            assert_eq!(landing.poll(interruption, || Available).event, LandingEvent::Idle);
+            assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Idle);
+        }
+    }
+
+    #[test]
+    fn skip_press_play_yields_to_manual_input_and_the_benchmark() {
+        let now = Instant::now();
+        let input = || LandingInput { shortcut_down: false, ..landing_input(now) };
+        for action in [
+            LandingInput { manual: true, ..input() },
+            LandingInput { back: true, ..input() },
+            LandingInput { native_accept: true, ..input() },
+        ] {
+            let mut landing = Landing::default();
+            landing.attach(1, true, true);
+            assert_eq!(landing.poll(action, || Available).event, LandingEvent::Idle);
+            assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Idle);
+        }
+        let mut landing = Landing::default();
+        landing.attach(1, true, true);
+        assert_eq!(landing.poll(landing_input(now), || Available).event, LandingEvent::Armed);
+        assert_eq!(landing.poll(input(), || Available).event, LandingEvent::Pulse);
     }
 
     #[test]
     fn an_idle_landing_polled_in_gameplay_without_the_shortcut_stays_idle() {
         // Arrange: an idle landing, polled as gameplay input without the shortcut.
-        let mut landing = LandingBenchmark::default();
-        landing.attach(1);
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
         let gameplay = LandingInput { shortcut_down: false, in_menu: false, ..landing_input(Instant::now()) };
 
         // Act
@@ -3381,8 +3901,8 @@ mod tests {
     fn a_held_or_armed_landing_is_not_idle() {
         // Arrange + Act: the shortcut held at the landing, then armed.
         let now = Instant::now();
-        let mut landing = LandingBenchmark::default();
-        landing.attach(1);
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
         landing.poll(LandingInput { focused: false, ..landing_input(now) }, || Available);
         let held = landing.idle();
         landing.poll(LandingInput { shortcut_down: false, ..landing_input(now) }, || Available);
@@ -3396,8 +3916,8 @@ mod tests {
     #[test]
     fn landing_request_pulses_once_and_starts_once_after_loading() {
         let now = Instant::now();
-        let mut landing = LandingBenchmark::default();
-        landing.attach(1);
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
         assert_eq!(
             landing.poll(landing_input(now), || Available).event,
             LandingEvent::Armed
@@ -3444,7 +3964,7 @@ mod tests {
         let starts = std::cell::Cell::new(0);
         for ready in [false, true, true] {
             landing.gameplay(released, false, ready).finish(|origin| {
-                assert_eq!(origin, pengvin_loader::script_hook::BenchmarkOrigin::Landing);
+                assert_eq!(origin, pengvin_runtime::script_hook::BenchmarkOrigin::Landing);
                 starts.set(starts.get() + 1);
                 Ok(())
             });
@@ -3461,8 +3981,8 @@ mod tests {
             "back_out",
             "timeout",
         ] {
-            let mut landing = LandingBenchmark::default();
-            landing.attach(1);
+            let mut landing = Landing::default();
+            landing.attach(1, true, false);
             assert_eq!(
                 landing.poll(landing_input(now), || Available).event,
                 LandingEvent::Armed
@@ -3515,8 +4035,8 @@ mod tests {
     #[test]
     fn landing_ignores_unfocused_input_and_capture_blocks_unavailable_f6() {
         let now = Instant::now();
-        let mut landing = LandingBenchmark::default();
-        landing.attach(1);
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
         let unfocused = LandingInput {
             focused: false,
             ..landing_input(now)
@@ -3534,7 +4054,7 @@ mod tests {
         );
 
         let unavailable = landing.poll(landing_input(now), || {
-            pengvin_loader::script_hook::BenchmarkAvailability::Unavailable("route missing".into())
+            pengvin_runtime::script_hook::BenchmarkAvailability::Unavailable("route missing".into())
         });
         let mut keys = vec![key(LANDING_SHORTCUT_KEY)];
         let mut marked = Vec::new();
@@ -3548,8 +4068,8 @@ mod tests {
     #[test]
     fn native_enter_passes_through_the_landing_page_without_arming() {
         let now = Instant::now();
-        let mut landing = LandingBenchmark::default();
-        landing.attach(1);
+        let mut landing = Landing::default();
+        landing.attach(1, true, false);
         let input = LandingInput {
             native_accept: true,
             shortcut_down: false,
@@ -3568,7 +4088,15 @@ mod tests {
         let mut keys = Vec::new();
         let mut marked = Vec::new();
         let benchmark_escape = event.apply_key(&mut keys, &mut marked);
-        let polled = Polled { pads: [None; PADS], keys, marked: &marked, benchmark_escape, landing_accept: false };
+        let polled = Polled {
+            pads: [None; PADS],
+            vendors: [PadVendor::Generic; PADS],
+            keys,
+            marked: &marked,
+            benchmark_escape,
+            landing_accept: false,
+            mouse: None,
+        };
         hub.state().poll(&hub.devices, polled);
     }
 
@@ -3581,8 +4109,6 @@ mod tests {
 
     #[test]
     fn benchmark_dismissal_cancels_without_requesting_after_the_pulse_cap() {
-        let (hub, _) = fake();
-        assert!(read_benchmark_pause_keys(hub).is_empty());
         let start = Instant::now();
         let mut dismissal = PauseDismissal::default();
         dismissal.arm(start, || true);
@@ -3599,15 +4125,11 @@ mod tests {
                 dismissal.poll(now.checked_sub(Duration::from_millis(1)).unwrap(), true, false, true, true),
                 PauseDismissalEvent::Idle
             );
-            let event = dismissal.poll(now, true, false, true, true);
-            assert_eq!(event, PauseDismissalEvent::Pulse(pulse));
-            publish_benchmark_pause_keys(hub, &event);
+            assert_eq!(dismissal.poll(now, true, false, true, true), PauseDismissalEvent::Pulse(pulse));
         }
         let after = start + Duration::from_millis(1600);
         let cancelled = dismissal.poll(after, true, false, true, true);
         assert_eq!(cancelled, PauseDismissalEvent::Cancelled("pulse_limit"));
-        publish_benchmark_pause_keys(hub, &cancelled);
-        assert!(read_benchmark_pause_keys(hub).is_empty());
         cancelled.finish(true, || panic!("a cancelled attempt must never request the benchmark"));
         assert_eq!(
             dismissal.poll(after, true, false, false, false),
@@ -3687,26 +4209,33 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
-        fn pads(&mut self) -> [Option<PadState>; PADS] {
-            self.0.lock().unwrap().pads
+        fn sample(&mut self) -> Sample {
+            let host = self.0.lock().unwrap();
+            Sample {
+                pads: host.pads,
+                own: host.own,
+                vendors: [PadVendor::Generic; PADS],
+                keys: host.keys.clone(),
+                marked: host.marked.clone(),
+                landing_key: false,
+                host_focused: None,
+                host_keys: None,
+            }
         }
-        fn own_buttons(&mut self) -> [u32; PADS] {
-            self.0.lock().unwrap().own
-        }
-        fn keys(&mut self) -> Vec<KeyState> {
-            self.0.lock().unwrap().keys.clone()
-        }
-        fn marked(&mut self) -> Vec<u8> {
-            self.0.lock().unwrap().marked.clone()
-        }
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            self.0.lock().unwrap().rumble.push((slot, low, high));
+
+        fn rumble(&mut self, low: u16, high: u16, _: Option<u64>) {
+            let mut host = self.0.lock().unwrap();
+            for (slot, pad) in host.pads.into_iter().enumerate() {
+                if pad.is_some() {
+                    host.rumble.push((slot, low, high));
+                }
+            }
         }
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
-        let hub = Hub::with(Box::new(Fake(Arc::clone(&host))));
+        let hub = Hub::with(Box::new(Fake(Arc::clone(&host))), || Some(0));
         hub.poll();
         (hub, host)
     }
@@ -3742,6 +4271,16 @@ mod tests {
     }
 
     fn register(hub: &Hub, kind: u32, enumeration: u32, log: &Log) -> u64 {
+        register_with(hub, kind, enumeration, log as *const Log as *mut c_void, record)
+    }
+
+    fn register_with(
+        hub: &Hub,
+        kind: u32,
+        enumeration: u32,
+        context: *mut c_void,
+        callback: DeviceCallback,
+    ) -> u64 {
         type Register = extern "win64" fn(
             This,
             *const Device,
@@ -3753,7 +4292,6 @@ mod tests {
             *mut u64,
         ) -> HRESULT;
         let mut token = 0;
-        let context = log as *const Log as *mut c_void;
         let register = slot::<Register, _>(&hub.object, 0x48);
         let hr = register(
             &hub.object,
@@ -3762,12 +4300,16 @@ mod tests {
             1,
             enumeration,
             context,
-            Some(record),
+            Some(callback),
             &mut token,
         );
         assert_eq!(hr, S_OK);
         assert_ne!(token, 0);
         token
+    }
+
+    fn unregister(hub: &Hub, token: u64, timeout_us: u64) -> bool {
+        slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68)(&hub.object, token, timeout_us)
     }
 
     fn result(hr: HRESULT, out: *const c_void) -> Result<*const Reading, HRESULT> {
@@ -3819,20 +4361,29 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_grid_steps_across_apps_instead_of_zooming() {
+        let next = phone_wheel((0, 0), true, true, -1, 0);
+        assert_eq!(next.0, RIGHT);
+        assert_eq!(phone_wheel(next, true, false, 0, 1).0, RIGHT);
+        assert_eq!(phone_wheel(next, true, true, 1, 2).0, LEFT);
+        assert_eq!(phone_wheel(next, true, false, -1, 3).0, DOWN);
+    }
+
+    #[test]
     fn a_wheel_spin_holds_the_phone_d_pad_only_until_a_notch_after_it_stops() {
         let notch = PHONE_WHEEL_NOTCH_US;
         let mut held = (0, 0);
         for i in 0..20 {
-            held = phone_zoom(held, true, 3, i * 10_000);
+            held = phone_wheel(held, true, false, 3, i * 10_000);
         }
         let stopped = 19 * 10_000;
         assert_eq!(held, (UP, stopped + notch), "a fast spin: held a notch past its last one");
-        assert_eq!(phone_zoom(held, true, 0, stopped + notch), (0, 0), "then let go");
+        assert_eq!(phone_wheel(held, true, false, 0, stopped + notch), (0, 0), "then let go");
 
-        let reversed = phone_zoom(held, true, -1, stopped + 1);
+        let reversed = phone_wheel(held, true, false, -1, stopped + 1);
         assert_eq!(reversed, (DOWN, stopped + 1 + notch), "turned back: the other way at once");
-        assert_eq!(phone_zoom(reversed, true, 0, stopped + 1 + notch), (0, 0), "and nothing of the spin after");
-        assert_eq!(phone_zoom(held, false, 1, stopped), (0, 0), "phone down: nothing");
+        assert_eq!(phone_wheel(reversed, true, false, 0, stopped + 1 + notch), (0, 0), "and nothing of the spin after");
+        assert_eq!(phone_wheel(held, false, false, 1, stopped), (0, 0), "phone down: nothing");
     }
 
     #[test]
@@ -3941,8 +4492,7 @@ mod tests {
         hub.poll();
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
 
-        let unregister = slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
-        assert!(unregister(&hub.object, token, 5000));
+        assert!(unregister(hub, token, 5000));
         host.lock().unwrap().pads[0] = Some(PadState::default());
         hub.poll();
         assert_eq!(log.lock().unwrap().len(), 1);
@@ -3979,45 +4529,13 @@ mod tests {
             raise(&INSIDE);
             raised(&LEAVE);
         }
-        let hub = Hub::with(Box::new(Fake(Arc::default())));
-        type Register = extern "win64" fn(
-            This,
-            *const Device,
-            u32,
-            u32,
-            u32,
-            *mut c_void,
-            Option<DeviceCallback>,
-            *mut u64,
-        ) -> HRESULT;
-        let register = slot::<Register, _>(&hub.object, 0x48);
-        let mut token = 0;
-        let context = (&raw const hub.object).cast_mut().cast();
-        assert_eq!(
-            register(
-                &hub.object,
-                std::ptr::null(),
-                GAMEPAD_KIND,
-                1,
-                0,
-                context,
-                Some(slow),
-                &mut token
-            ),
-            S_OK
-        );
+        let hub = Hub::with(Box::new(Fake(Arc::default())), || Some(0));
+        let token = register_with(hub, GAMEPAD_KIND, 0, (&raw const hub.object).cast_mut().cast(), slow);
         let poller = std::thread::spawn(|| hub.poll());
         assert!(raised(&INSIDE), "the callback never ran");
-        let unregister = slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
-        assert!(
-            !unregister(&hub.object, token, 5000),
-            "times out while it runs"
-        );
+        assert!(!unregister(hub, token, 5000), "times out while it runs");
         let (done, unregistered) = mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            let unregister = slot::<extern "win64" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
-            done.send(unregister(&hub.object, token, u64::MAX)).unwrap();
-        });
+        let waiter = std::thread::spawn(move || done.send(unregister(hub, token, u64::MAX)).unwrap());
         assert!(
             unregistered.recv_timeout(Duration::from_millis(50)).is_err(),
             "returned while the callback ran"
@@ -4030,26 +4548,60 @@ mod tests {
     }
 
     #[test]
+    fn deferred_motor_levels_do_not_cross_a_keyboard_takeover() {
+        let generation = Some(7);
+        let next = Some(8);
+        let effect = pack_rumble(11, 22, generation);
+        assert_eq!(queued_levels(effect, generation), Some((11, 22)));
+        assert_eq!(queued_levels(effect, None), None);
+        assert_eq!(queued_levels(effect, next), None);
+        assert_eq!(queued_levels(pack_rumble(11, 22, None), next), None);
+        assert_eq!(queued_levels(pack_rumble(33, 44, next), next), Some((33, 44)));
+        for owner in [generation, None] {
+            let stop = pack_rumble(0, 0, owner);
+            assert_ne!(stop, 0);
+            assert_eq!(queued_levels(stop, next), Some((0, 0)));
+        }
+    }
+
+    #[test]
     fn keyboard_stops_running_motors_once_and_does_not_replay_effects() {
         let mut rumble = Rumble::default();
         let mut stopped = Vec::new();
-        assert!(!rumble.request(0, 10, (0, 1), false));
-        assert!(rumble.request(0, 10, (1, 0), true));
-        assert!(rumble.request(2, 20, (0, 1), true));
-        assert!(rumble.request(1, 15, (1, 1), true));
-        assert!(rumble.request(1, 15, (0, 0), true));
-        rumble.poll(true, |id| stopped.push(id));
+        assert!(!rumble.request(0, 10, (0, 1), None));
+        assert!(rumble.request(0, 10, (1, 0), Some(0)));
+        assert!(rumble.request(2, 20, (0, 1), Some(0)));
+        assert!(rumble.request(1, 15, (1, 1), Some(0)));
+        assert!(rumble.request(1, 15, (0, 0), Some(0)));
+        rumble.poll(Some(0), |id| stopped.push(id));
         assert!(stopped.is_empty());
-        rumble.poll(false, |id| stopped.push(id));
+        rumble.poll(None, |id| stopped.push(id));
         assert_eq!(stopped, [10, 20]);
-        assert!(!rumble.request(0, 10, (1, 1), false));
-        assert!(rumble.request(0, 10, (0, 0), false));
-        rumble.poll(false, |id| stopped.push(id));
-        rumble.poll(true, |id| stopped.push(id));
+        assert!(!rumble.request(0, 10, (1, 1), None));
+        assert!(rumble.request(0, 10, (0, 0), None));
+        rumble.poll(None, |id| stopped.push(id));
+        rumble.poll(Some(0), |id| stopped.push(id));
         assert_eq!(stopped, [10, 20]);
-        assert!(rumble.request(0, 30, (1, 1), true));
-        rumble.poll(false, |id| stopped.push(id));
+        assert!(rumble.request(0, 30, (1, 1), Some(0)));
+        rumble.poll(None, |id| stopped.push(id));
         assert_eq!(stopped, [10, 20, 30]);
+    }
+
+    #[test]
+    fn a_keyboard_takeover_between_polls_stops_only_the_previous_effects() {
+        let mut rumble = Rumble::default();
+        let mut stopped = Vec::new();
+        for slot in 0..2 {
+            assert!(rumble.request(slot, 10 + slot as u64, (1, 0), Some(0)));
+        }
+
+        // Pad, keyboard, pad between samples. The second pad has a fresh effect.
+        assert!(rumble.request(1, 11, (0, 1), Some(1)));
+        rumble.poll(Some(1), |id| stopped.push(id));
+        rumble.poll(Some(1), |id| stopped.push(id));
+        assert_eq!(stopped, [10]);
+        rumble.poll(None, |id| stopped.push(id));
+        assert_eq!(stopped, [10, 11]);
     }
 
     #[test]
@@ -4093,38 +4645,22 @@ mod tests {
 
     #[test]
     fn marked_enter_clears_the_pad_when_the_unmarked_overlap_ends() {
-        fn read(hub: &Hub) -> (bool, u32, u64) {
+        fn read(hub: &Hub) -> (bool, bool) {
             let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
             let pad_a = pad(r).buttons & A != 0;
-            let (_, seq) = stamp(r);
             release(r);
             let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
-            let count = slot::<extern "win64" fn(*const Reading) -> u32, _>(r, 0x70);
-            let state =
-                slot::<extern "win64" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
-            let n = count(r) as usize;
-            let mut got = vec![KeyState::default(); n];
-            state(r, n as u32, got.as_mut_ptr());
-            let enter = got[..n].iter().filter(|k| k.virtual_key == 0x0D).count() as u32;
+            let enter = held_keys(r).contains(&0x0D);
             release(r);
-            (pad_a, enter, seq)
+            (pad_a, enter)
         }
 
         let marked = [(0x0D, true)];
         let overlap = [(0x0D, true), (0x0D, false)];
-        let polls: [(&str, &[(u8, bool)]); 7] = [
-            ("0 neutral", &[]),
-            ("1 marked", &marked),
-            ("2 marked", &marked),
-            ("3 +unmarked", &overlap),
-            ("4 +unmarked", &overlap),
-            ("5 unmarked ends", &marked),
-            ("6 marked ends", &[]),
-        ];
+        let polls: [&[(u8, bool)]; 7] = [&[], &marked, &marked, &overlap, &overlap, &marked, &[]];
         let (hub, host) = fake();
         let mut rows: Vec<(bool, bool)> = Vec::new();
-        println!("PV584LEG poll label         pad_A Enter pad_seq");
-        for (i, (label, down)) in polls.into_iter().enumerate() {
+        for down in polls {
             let keys: Vec<KeyState> = down.iter().map(|&(vk, _)| key(vk)).collect();
             let marked = keyboard_only(down, |_| false);
             {
@@ -4133,9 +4669,7 @@ mod tests {
                 h.marked = marked;
             }
             hub.poll();
-            let (pad_a, enter, seq) = read(hub);
-            println!("PV584LEG {i:<4} {label:<12}  {}     {enter:<5}  {seq}", u8::from(pad_a));
-            rows.push((pad_a, enter > 0));
+            rows.push(read(hub));
         }
         assert!(rows[3].0 && rows[3].1, "overlap: pad A and keyboard Enter");
         assert!(rows[4].0 && rows[4].1, "overlap: pad A and keyboard Enter");
@@ -4164,44 +4698,91 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_current_read_does_not_ack_the_unseen_press() {
-        let (hub, host) = fake();
-        tap_enter_between_title_reads(&host, hub);
-        assert_eq!(
-            current_reading(
-                &hub.object,
-                GAMEPAD_KIND,
-                &hub.devices[FALLBACK],
-                std::ptr::null_mut(),
-            ),
-            E_INVALIDARG,
-        );
-        hub.poll();
-        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(pad(reading).buttons, A);
-        release(reading);
+    fn a_failed_current_or_relative_read_does_not_ack_the_unseen_press() {
+        for relative in [false, true] {
+            let (hub, host) = fake();
+            let before = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            tap_enter_between_title_reads(&host, hub);
+            let (device, none) = (&hub.devices[FALLBACK], std::ptr::null_mut());
+            let hr = if relative {
+                next_reading(&hub.object, before, GAMEPAD_KIND, device, none)
+            } else {
+                current_reading(&hub.object, GAMEPAD_KIND, device, none)
+            };
+            assert_eq!(hr, E_INVALIDARG, "relative: {relative}");
+            release(before);
+            hub.poll();
+            let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            assert_eq!(pad(reading).buttons, A, "relative: {relative}");
+            release(reading);
+        }
     }
 
     #[test]
-    fn a_failed_relative_read_does_not_ack_the_unseen_press() {
+    fn get_current_reading_from_second_thread_leaves_pending_reorder_for_owner() {
+        // Reading through the real API exercises RICO's process-wide action owner.
+        // Run only this test in the child so other input tests cannot change that owner.
+        const CHILD: &str = "own-process";
+        if !std::env::args().any(|arg| arg == CHILD) {
+            let name = "modules::gameinput::tests::get_current_reading_from_second_thread_leaves_pending_reorder_for_owner";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture", "--test-threads=1", CHILD])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+            return;
+        }
         let (hub, host) = fake();
-        let before = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        tap_enter_between_title_reads(&host, hub);
-        assert_eq!(
-            next_reading(
-                &hub.object,
-                before,
-                GAMEPAD_KIND,
-                &hub.devices[FALLBACK],
-                std::ptr::null_mut(),
-            ),
-            E_INVALIDARG,
-        );
-        release(before);
-        hub.poll();
-        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(pad(reading).buttons, A);
-        release(reading);
+        std::thread::scope(|outer| {
+            outer.spawn(|| {
+                let owner_guard = rico::keyboard_events::arm_pending_pad_reorder_for_owner_test();
+                assert!(rico::keyboard_events::reorder_pending_for_test());
+
+                // A second `GetCurrentReading` caller thread must not clear `pending`.
+                std::thread::scope(|inner| {
+                    inner.spawn(|| {
+                        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+                        release(reading);
+                    });
+                });
+                assert!(
+                    rico::keyboard_events::reorder_pending_for_test(),
+                    "non-owner GetCurrentReading caller must leave pending reorder armed",
+                );
+
+                // Calling `GetCurrentReading` on the action-owner thread flushes `pending`.
+                let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+                release(reading);
+                assert!(
+                    !rico::keyboard_events::reorder_pending_for_test(),
+                    "owner GetCurrentReading caller must flush pending reorder",
+                );
+                drop(owner_guard);
+
+                let before = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+                tap_enter_between_title_reads(&host, hub);
+                let next = {
+                    let _owner = rico::keyboard_events::arm_pending_pad_reorder_for_owner_test();
+                    let r = walk(hub, 0x28, before).unwrap();
+                    assert!(!rico::keyboard_events::reorder_pending_for_test(), "next reading");
+                    r
+                };
+                {
+                    let _owner = rico::keyboard_events::arm_pending_pad_reorder_for_owner_test();
+                    release(walk(hub, 0x30, next).unwrap());
+                    assert!(!rico::keyboard_events::reorder_pending_for_test(), "previous reading");
+                }
+                release(before);
+                release(next);
+                let _owner = rico::keyboard_events::arm_pending_pad_reorder_for_owner_test();
+                let mut out = std::ptr::null();
+                let hr = temporal_reading(&hub.object, u64::MAX, &hub.devices[FALLBACK], &mut out);
+                release(result(hr, out).unwrap());
+                assert!(!rico::keyboard_events::reorder_pending_for_test(), "temporal reading");
+            });
+        });
     }
 
     #[test]
@@ -4220,11 +4801,9 @@ mod tests {
     }
 
     #[test]
-    fn a_press_released_before_a_poll_looks_makes_no_reading() {
-        let (hub, host) = fake();
+    fn a_poll_that_sees_nothing_new_makes_no_reading() {
+        let (hub, _) = fake();
         let before = stamp(current(hub, GAMEPAD_KIND, FALLBACK).unwrap()).1;
-        host.lock().unwrap().keys = vec![key(0x0D)];
-        host.lock().unwrap().keys = Vec::new();
         hub.poll();
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(stamp(r).1, before);
@@ -4338,71 +4917,158 @@ mod tests {
     }
 
     #[test]
-    fn a_device_the_title_does_not_read_keeps_nothing() {
-        let (hub, host) = fake();
-        host.lock().unwrap().keys = vec![key(0x0D)];
-        hub.poll();
-        host.lock().unwrap().keys = Vec::new();
-        hub.poll();
-        assert!(held_keys(current(hub, KEYBOARD_KIND, KEYBOARD).unwrap()).is_empty());
-
-        let mut slot = Slot::default();
-        let reading = |sequence, key: Option<KeyState>| {
-            Ref::new(Reading {
-                vtable: &READING,
-                refs: AtomicU32::new(1),
-                device: std::ptr::null(),
-                sequence,
-                timestamp: 0,
-                value: Value::Keys(key.into_iter().collect()),
-            })
-        };
-        slot.history.push_back(reading(1, Some(key(0x0D))));
-        slot.read_at = Some(10);
-        let none = || Value::Keys(Vec::new());
-        assert!(slot.keep_unseen(KEYBOARD, none(), 10 + READING_IDLE_US - 1) == Value::Keys(vec![key(0x0D)]));
-        assert!(slot.keep_unseen(KEYBOARD, none(), 10 + READING_IDLE_US) == none());
+    fn an_unread_device_stops_keeping_taps_after_a_second() {
+        for (idle, expected) in [(None, &[][..]), (Some(999_999), &[0x0d][..]), (Some(1_000_000), &[][..])] {
+            let (hub, host) = fake();
+            if idle.is_some() {
+                release(current(hub, KEYBOARD_KIND, KEYBOARD).unwrap());
+            }
+            host.lock().unwrap().keys = vec![key(0x0d)];
+            hub.poll();
+            let mut state = hub.state();
+            let at = idle.map_or_else(now, |us| state.slots[KEYBOARD].read_at.unwrap() + us);
+            state.update(&hub.devices, KEYBOARD, Some(Value::Keys(Vec::new())), at, &mut Vec::new());
+            drop(state);
+            let reading = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+            assert_eq!(held_keys(reading), expected, "idle {idle:?}");
+            release(reading);
+        }
     }
 
     #[test]
-    fn title_keys_drops_real_keys_when_keyboard_mouse_is_off() {
+    fn title_keys_keep_mod_input_off_the_pad_and_preserve_script_routing() {
+        let real = &[b'W', 0x0D][..];
+        let marked_enter = &[(0x0D, true)][..];
+        let mirrored_enter = &[(0x0D, false)][..];
+        let enter = &[0x0D][..];
+        let both = &[0x0D, b'W'][..];
         let cases = [
-            (
-                "off_drops_real_only",
-                &[][..],
-                &[b'W', 0x0D][..],
-                false,
-                &[][..],
-                &[][..],
-            ),
-            (
-                "off_keeps_scripted_and_marks",
-                &[(0x0D, true)][..],
-                &[b'W', 0x0D][..],
-                false,
-                &[0x0D][..],
-                &[0x0D][..],
-            ),
-            (
-                "on_merges_real_and_deduplicates",
-                &[(0x0D, true)][..],
-                &[b'W', 0x0D][..],
-                true,
-                &[][..],
-                &[0x0D, b'W'][..],
-            ),
+            ("off", &[][..], false, false, &[][..], &[][..]),
+            ("off keeps script", marked_enter, false, false, enter, enter),
+            ("mod only", &[][..], false, true, real, real),
+            ("mod and marked", marked_enter, false, true, both, both),
+            ("mod and mirrored", mirrored_enter, false, true, &[b'W'][..], both),
+            ("normal", marked_enter, true, false, &[][..], both),
+            ("normal with opt-in", marked_enter, true, true, &[][..], both),
         ];
-        for (name, scripted, real, keyboard_mouse, want_marked, want_down) in cases {
-            let (marked, down) = title_keys(scripted, real, keyboard_mouse);
+        for (name, scripted, enabled, opt_in, want_marked, want_down) in cases {
+            let (marked, down) = title_keys(scripted, real, enabled, opt_in);
             assert_eq!(marked, want_marked, "case {name}: marked");
             assert_eq!(down, want_down, "case {name}: down");
         }
+    }
+
+    #[test]
+    fn set_rumble_does_not_block_on_an_in_flight_poll_and_delivers_latest_levels() {
+        use std::sync::mpsc;
+
+        const TEST_WAIT: Duration = Duration::from_secs(2);
+
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl ReleaseOnDrop {
+            fn release(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        struct BlockingSource {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+            timed_out: Arc<AtomicBool>,
+            rumble: Arc<Mutex<Vec<(u16, u16)>>>,
+        }
+
+        impl Source for BlockingSource {
+            fn sample(&mut self) -> Sample {
+                let _ = self.entered.send(());
+                if self.release.recv_timeout(TEST_WAIT).is_err() {
+                    self.timed_out.store(true, Ordering::Release);
+                }
+                Sample {
+                    pads: [Some(PadState::default()), None, None, None],
+                    own: [0; PADS],
+                    vendors: [PadVendor::Generic; PADS],
+                    keys: Vec::new(),
+                    marked: Vec::new(),
+                    landing_key: false,
+                    host_focused: None,
+                    host_keys: None,
+                }
+            }
+
+            fn rumble(&mut self, low: u16, high: u16, _: Option<u64>) {
+                self.rumble.lock().unwrap().push((low, high));
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let rumble_log = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::with(Box::new(BlockingSource {
+            entered: entered_tx,
+            release: release_rx,
+            timed_out: Arc::clone(&timed_out),
+            rumble: Arc::clone(&rumble_log),
+        }), || Some(0));
+
+        std::thread::scope(|scope| {
+            let mut release = ReleaseOnDrop(Some(release_tx));
+            let poller = scope.spawn(|| hub.poll());
+            entered_rx
+                .recv_timeout(TEST_WAIT)
+                .expect("poller never entered BlockingSource::sample");
+
+            // `source` is held inside `sample()`: `set_rumble` must return immediately without
+            // blocking, keeping the latest requested motor levels for the poll to drain.
+            let device = &hub.devices[FALLBACK] as *const Device;
+            let rumble = slot::<extern "win64" fn(*const Device, *const [f32; 4]), _>(device, 0x50);
+            rumble(device, &[0.25, 0.5, 0.0, 0.0]);
+            rumble(device, &[1.0, 0.0, 0.0, 0.0]);
+            assert!(rumble_log.lock().unwrap().is_empty(), "deferred while poll holds source");
+
+            // `current_reading` must also not block while `sample()` holds `source`.
+            let _ = current(hub, GAMEPAD_KIND, FALLBACK);
+
+            release.release();
+            poller.join().unwrap();
+        });
+
+        assert!(
+            !timed_out.load(Ordering::Acquire),
+            "poller timed out waiting for release: set_rumble or current_reading blocked on poll"
+        );
+        assert_eq!(*rumble_log.lock().unwrap(), [(u16::MAX, 0)]);
     }
 }
 
 #[cfg(test)]
 mod settings_back_tests {
     use super::*;
+
+    #[test]
+    fn replay_waits_for_the_alert_and_held_buttons_then_taps_only_once() {
+        let now = Instant::now();
+        let after = now + ALERT_CLOSE;
+        let mut back = SettingsBack { replay: Some(BackReplay::Waiting(after)), ..SettingsBack::default() };
+        assert!(!back.replaying(now, false));
+        back.poll(true, [0; PADS]);
+        assert!(!back.replaying(after, false));
+        back.poll(false, [0; PADS]);
+        assert!(!back.replaying(after, true));
+        let neutral = after + Duration::from_secs(1);
+        assert!(back.replaying(neutral, false));
+        assert!(back.replaying(neutral + BACK_TAP / 2, false));
+        assert!(!back.replaying(neutral + BACK_TAP, false));
+        assert!(!back.replaying(neutral + BACK_TAP * 2, false));
+    }
 
     #[test]
     fn back_is_held_only_on_a_new_press_while_the_menu_asks() {
@@ -4446,7 +5112,7 @@ mod background_pad_tests {
     fn script_slot_zero_passes_physical_pad_unfocused_without_mirroring_keys() {
         let physical = PadState { buttons: B, left_x: 0.75, ..Default::default() };
         let pads = [Some(physical), None, None, None];
-        let keys = || vec![(0x0D, false)];
+        let keys = &[(0x0D, false)];
         let (out, own) = script_slot_zero(pads, false, false, keys, None, false);
         assert_eq!(out[0].unwrap().buttons, B);
         assert_eq!(out[0].unwrap().left_x, 0.75);

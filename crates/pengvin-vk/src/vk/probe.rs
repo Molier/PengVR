@@ -17,6 +17,7 @@ use super::ffi::{
 mod queries;
 
 pub(crate) use queries::stamping;
+pub use queries::{QueryGroup, QueryRun, query_copies};
 
 const CHUNK: u32 = DEEP_WORDS;
 const PER_BUFFER: u32 = 8192;
@@ -86,7 +87,7 @@ struct Chunks {
 }
 
 impl Stamps {
-    fn allocate(ctx: &VkContext) -> Option<VkBufferAlloc> {
+    fn allocate(ctx: &'static VkContext) -> Option<VkBufferAlloc> {
         let bytes = u64::from(CHUNK) * u64::from(PER_BUFFER) * 8;
         let visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let make = |props| ctx.create_shared_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, props, true);
@@ -95,7 +96,6 @@ impl Stamps {
             .inspect_err(|why| tracing::warn!(%why, "profiling: no memory for the card's stamps"))
             .ok()?;
         if buffer.mapped.is_null() || buffer.device_address == 0 {
-            ctx.destroy_buffer_alloc(buffer);
             tracing::warn!("profiling: the card's stamps have no address");
             return None;
         }
@@ -247,7 +247,9 @@ fn deep_now(probe: &Probe, frame: u64) -> u32 {
     };
     deep.chosen = why.is_some();
     if let Some(why) = why {
-        probe.lock.get_or_init(acquire);
+        if matches!(probe.stamper, Stamper::Driver { .. }) {
+            probe.lock.get_or_init(acquire);
+        }
         deep.slow = false;
         deep.last = frame;
         deep.bank = 1 + deep.bank % 3;
@@ -295,12 +297,8 @@ fn start() -> Option<Probe> {
         tracing::warn!("profiling: device and monotonic raw clocks cannot be calibrated together; GPU times unavailable");
         return None;
     };
-    let period_fs = (f64::from(ctx.timestamp_period_ns) * 1_000_000.0) as u64;
-    let mut count = 0u32;
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, std::ptr::null_mut()) };
-    let mut props = vec![super::ffi::VkQueueFamilyProperties::default(); count as usize];
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, props.as_mut_ptr()) };
-    let families = props
+    let period_fs = (f64::from(ctx.properties.limits.timestamp_period) * 1_000_000.0) as u64;
+    let families = ctx.queue_families
         .iter()
         .map(|family| match family.queueFlags {
             flags if flags & super::ffi::VK_QUEUE_GRAPHICS_BIT != 0 => QueueKind::Graphics,
@@ -321,13 +319,12 @@ fn start() -> Option<Probe> {
             let hooks = HOOKS.get_or_init(|| Hooks { schema: pengvin_probe::facts::digest(), user: std::ptr::null_mut(), fact, state, room, deep, origin });
             let result = unsafe { set(ctx.device, hooks) };
             if result != 0 {
-                ctx.destroy_buffer_alloc(stamps);
                 tracing::warn!(result, schema = hooks.schema, "profiling: RADV rejected the GPU timestamp schema; rebuild with matching probe hooks");
                 return None;
             }
             Stamper::Driver { begin, tag, end, stamps: Box::new(Stamps::new(stamps)) }
         }
-        (None, None, None, None) => Stamper::Queries(Box::new(queries::start(ctx, &props)?)),
+        (None, None, None, None) => Stamper::Queries(Box::new(queries::start(ctx)?)),
         _ => {
             tracing::warn!("profiling: incomplete driver stamp interface; GPU times unavailable");
             return None;
@@ -337,12 +334,9 @@ fn start() -> Option<Probe> {
     let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "pengvin-card-stamps", 0, move || read(receiver));
     if let Err(why) = spawned {
         match stamper {
-            Stamper::Driver { stamps, .. } => {
+            Stamper::Driver { .. } => {
                 if let Some(set) = set {
                     unsafe { set(ctx.device, std::ptr::null()) };
-                }
-                for stamp in stamps.buffers.into_iter().filter_map(OnceLock::into_inner) {
-                    ctx.destroy_buffer_alloc(stamp);
                 }
             }
             Stamper::Queries(queries) => queries.destroy(),
@@ -462,6 +456,10 @@ fn forget(probe: &Probe, list: u64) {
 }
 
 pub fn began(cmd: VkCommandBuffer, owner: u64, flags: u32) {
+    began_ordered(cmd, owner, flags, || None);
+}
+
+pub fn began_ordered(cmd: VkCommandBuffer, owner: u64, flags: u32, order_queries: impl FnOnce() -> Option<u32>) {
     let Some(probe) = probe() else {
         return;
     };
@@ -482,25 +480,31 @@ pub fn began(cmd: VkCommandBuffer, owner: u64, flags: u32) {
     }
     let id = pengvin_probe::id();
     let frame = crate::frame::current();
-    let bank = match &probe.stamper {
-        Stamper::Driver { stamps, .. } => {
-            let bank = deep_now(probe, frame);
-            if bank != 0 {
-                stamps.reserve_deep();
-            }
-            bank
-        }
-        Stamper::Queries(_) => 0,
-    };
+    let bank = deep_now(probe, frame);
+    if bank != 0 && let Stamper::Driver { stamps, .. } = &probe.stamper {
+        stamps.reserve_deep();
+    }
     let old = cmds.lock().unwrap_or_else(|e| e.into_inner()).insert(cmd as u64, id);
     if let Some(old) = old {
         forget(probe, old);
     }
     probe.open[shard(id)].lock().unwrap_or_else(|e| e.into_inner()).insert(id, Open { bank, builds: 0, chunks: Vec::new() });
-    pengvin_probe::emit!(List { id, frame, driver: cmd as u64, owner });
+    pengvin_probe::emit!(List { id, frame, driver: super::tape::handle(cmd) as u64, owner });
     match &probe.stamper {
-        Stamper::Driver { begin, .. } => unsafe { begin(cmd, id) },
-        Stamper::Queries(queries) => queries.began(cmd, id, flags == super::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+        Stamper::Driver { begin, .. } => {
+            let begin = *begin;
+            super::tape::run(cmd, move |cmd| unsafe { begin(cmd, id) });
+        }
+        Stamper::Queries(queries) => {
+            let usage = if flags == super::ffi::VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT {
+                queries::Usage::Single
+            } else if let Some(family) = order_queries() {
+                queries::Usage::Title { owner, frame, family }
+            } else {
+                queries::Usage::Unordered
+            };
+            queries.began(cmd, id, usage);
+        }
     }
 }
 
@@ -541,7 +545,11 @@ pub fn ray_build(cmd: VkCommandBuffer, top: bool, structures: u32, updates: u32,
         open.builds += 1;
         ordinal
     };
-    pengvin_probe::emit!(RayBuild { list, ordinal, top, structures, updates, rehydrated, primitives, scratch });
+    let build = pengvin_probe::facts::RayBuild { list, ordinal, top, structures, updates, rehydrated, primitives, scratch };
+    if let Stamper::Queries(queries) = &probe.stamper {
+        queries.ray_build(cmd, build);
+    }
+    pengvin_probe::emit!(RayBuild { ..build });
 }
 
 #[inline]
@@ -550,7 +558,7 @@ pub fn tag(cmd: VkCommandBuffer, call: u32) {
         && cmd != 0
     {
         match &probe.stamper {
-            Stamper::Driver { tag, .. } => unsafe { tag(cmd, call) },
+            Stamper::Driver { tag, .. } => super::tape::tag(cmd, *tag, call),
             Stamper::Queries(queries) => queries.tag(cmd, call),
         }
     }
@@ -564,12 +572,16 @@ pub fn ending(cmd: VkCommandBuffer) {
     if list == 0 {
         return;
     }
+    super::tape::run(cmd, move |driver| ended(probe, cmd, driver, list));
+}
+
+fn ended(probe: &Probe, cmd: VkCommandBuffer, driver: VkCommandBuffer, list: u64) {
     let Some(open) = probe.open[shard(list)].lock().unwrap_or_else(|e| e.into_inner()).remove(&list) else {
         return;
     };
     let (mut stamped, mut unstamped) = (0u32, 0u32);
     match &probe.stamper {
-        Stamper::Driver { end, .. } => unsafe { end(cmd, &mut stamped, &mut unstamped) },
+        Stamper::Driver { end, .. } => unsafe { end(driver, &mut stamped, &mut unstamped) },
         Stamper::Queries(queries) => (stamped, unstamped) = queries.ending(cmd, list),
     }
     pengvin_probe::emit!(Recorded { list, commands: stamped + unstamped, stamped, unstamped });
@@ -578,19 +590,36 @@ pub fn ending(cmd: VkCommandBuffer) {
     }
 }
 
-pub fn submitted_batches(queue: VkQueue, family: u32, index: u32, batches: &[super::ffi::VkSubmitInfo2]) {
+pub fn submitted_batches(queue: VkQueue, family: u32, index: u32, batches: &[super::Submission<'_>]) {
+    submitted_with_copies(queue, family, index, batches, |_, _, _| {});
+}
+
+pub fn submitted_with_copies(
+    queue: VkQueue,
+    family: u32,
+    index: u32,
+    batches: &[super::Submission<'_>],
+    mut copied: impl FnMut(u64, u64, u32),
+) {
     if made().is_none() {
         return;
     }
     for batch in batches {
-        let cmds = (0..batch.commandBufferInfoCount as usize).map(|at| unsafe { (*batch.pCommandBufferInfos.add(at)).commandBuffer });
-        let wait = (0..batch.waitSemaphoreInfoCount as usize).map(|at| unsafe { &*batch.pWaitSemaphoreInfos.add(at) });
-        let signal = (0..batch.signalSemaphoreInfoCount as usize).map(|at| unsafe { &*batch.pSignalSemaphoreInfos.add(at) });
-        submitted(queue, family, index, cmds, wait.map(|s| (s.semaphore, s.value, s.stageMask, false)).chain(signal.map(|s| (s.semaphore, s.value, s.stageMask, true))));
+        let cmds = batch.cmds.iter().map(|cmd| cmd.commandBuffer);
+        let waits = batch.waits.iter().map(|s| (s.semaphore, s.value, s.stageMask, false));
+        let signals = batch.signals.iter().map(|s| (s.semaphore, s.value, s.stageMask, true));
+        submitted(queue, family, index, cmds, waits.chain(signals), &mut copied);
     }
 }
 
-pub fn submitted(queue: VkQueue, family: u32, index: u32, cmds: impl Iterator<Item = VkCommandBuffer>, semaphores: impl Iterator<Item = (u64, u64, u64, bool)>) {
+pub fn submitted(
+    queue: VkQueue,
+    family: u32,
+    index: u32,
+    cmds: impl Iterator<Item = VkCommandBuffer>,
+    semaphores: impl Iterator<Item = (u64, u64, u64, bool)>,
+    mut copied: impl FnMut(u64, u64, u32),
+) {
     let Some(probe) = probe() else {
         return;
     };
@@ -599,8 +628,17 @@ pub fn submitted(queue: VkQueue, family: u32, index: u32, cmds: impl Iterator<It
         if list == 0 {
             return None;
         }
-        if let Stamper::Queries(queries) = &probe.stamper && queries.submitted(cmd, list) {
-            let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: false, chunks: Vec::new(), total: 0, at: Instant::now() });
+        if let Stamper::Queries(queries) = &probe.stamper {
+            match queries.submitted(cmd, list) {
+                Some(queries::Read::Host) => {
+                    let _ = probe.closed.send(Closed { list, cmd: cmd as u64, deep: false, chunks: Vec::new(), total: 0, at: Instant::now() });
+                }
+                Some(queries::Read::Copy(id, count)) => {
+                    copied(list, id, count);
+                    return Some(id);
+                }
+                None => {}
+            }
         }
         Some(list)
     }).collect();

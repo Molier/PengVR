@@ -15,6 +15,8 @@ use crate::object::{
 use crate::resource::{self, PAGEABLE_IIDS};
 use crate::vk::compose::Space;
 
+mod sender;
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -29,6 +31,7 @@ const QUEUE_IIDS: [Iid; 4] = [
 
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 const PAGE: u64 = 64 << 10;
+const SIGNALS_SLIDE_OVER: usize = 12;
 
 #[repr(C)]
 struct CommandQueue {
@@ -42,6 +45,9 @@ struct CommandQueue {
 impl Drop for CommandQueue {
     fn drop(&mut self) {
         let key = self as *const Self as usize;
+        if sender::on() {
+            sender::hand_and_wait(key, self.lane, SmallVec::new());
+        }
         let mut order = order();
         let line = order.lines.remove(&key);
         if let Some(line) = &line {
@@ -65,14 +71,15 @@ impl Drop for CommandQueue {
                 "a command queue released with work still waiting on fences no queue has signaled"
             );
         }
-        drain(order);
+        drop(order);
+        cpu_signaled();
         drop(line);
         sync::unassign(self.lane);
     }
 }
 
 enum Op {
-    Execute(Vec<VkCommandBuffer>),
+    Execute(sync::Batch),
     Signal { fence: fence::FenceRef, sem: VkSemaphore, value: u64 },
     /// The planes, the title's frame current at PresentX (Anti-Lag's PRESENT index), and the token of the frame
     /// presented (its flip wait waits for it).
@@ -346,6 +353,24 @@ impl Order {
         }
     }
 
+    fn graphics_starves(&self) -> bool {
+        let fronts = || self.lines.values().filter_map(|line| Some((line.lane == sync::GRAPHICS, line.ops.front()?)));
+        fronts().any(|(graphics, front)| graphics && front.structures.is_none())
+            && fronts().any(|(graphics, _)| !graphics)
+            && sync::lane_backlog(sync::GRAPHICS) < 2
+    }
+
+    fn worth_waiting(&self) -> Option<sender::Linger> {
+        let mut lines = self.lines.values().filter(|line| !line.ops.is_empty());
+        let line = lines.next()?;
+        let alone = line.ops.len() == 1 && lines.next().is_none();
+        let joins = matches!(line.ops.front()?.op, Op::Execute(_)) && sync::lane_joins(line.lane);
+        if !alone || !joins || self.holding(line).is_some() {
+            return None;
+        }
+        Some(if sync::lane_backlog(line.lane) > 2 { sender::Linger::Whole } else { sender::Linger::Next })
+    }
+
     fn earlier_in_flight(&self, key: usize, given: u64) -> bool {
         self.lines
             .iter()
@@ -443,11 +468,88 @@ impl Order {
         static SEEN: Once = Once::new();
         SEEN.call_once(|| tracing::error!(dropped, "a memory wait the card runs is sent while page-mapping copies hold later work: they stop holding it until the wait finishes, since that work may write the value the card waits for"));
     }
+}
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GateWriters {
+    in_batch: bool,
+    external: SmallVec<[TimelinePoint; 2]>,
+}
+
+struct SubmitSegment {
+    cmd_end: usize,
+    signals: SmallVec<[(fence::FenceRef, VkSemaphore, u64); 2]>,
+}
+
+struct CoalescedExecute {
+    cmds: sync::Batch,
+    segments: SmallVec<[SubmitSegment; 4]>,
+    wait_fences: Vec<fence::FenceRef>,
+    marks: Vec<sync::Marked>,
+    feed: sync::QueuedFeed,
+    readback: bool,
+    counted_marks: u64,
+    merged_ops: usize,
+    rode_signals: usize,
+}
+
+impl CoalescedExecute {
+    fn new(
+        cmds: sync::Batch,
+        wait_fences: Vec<fence::FenceRef>,
+        marks: Vec<sync::Marked>,
+        mark: Option<crate::frame::PresentMark>,
+        feed: sync::QueuedFeed,
+        readback: bool,
+    ) -> Self {
+        let cmd_end = cmds.len();
+        let counted_marks = u64::from(mark.is_some() && !cmds.is_empty());
+        let mut segments = SmallVec::new();
+        segments.push(SubmitSegment { cmd_end, signals: SmallVec::new() });
+        Self {
+            cmds,
+            segments,
+            wait_fences,
+            marks,
+            feed,
+            readback,
+            counted_marks,
+            merged_ops: 1,
+            rode_signals: 0,
+        }
+    }
+
+    fn has_signals(&self) -> bool {
+        self.segments.iter().any(|s| !s.signals.is_empty())
+    }
+}
+
+impl Order {
+    #[cfg(test)]
     fn rider(&mut self, key: usize) -> Option<(fence::FenceRef, VkSemaphore, u64)> {
+        self.take_rider(key, &[], &[])
+    }
+
+    fn take_rider(
+        &mut self,
+        key: usize,
+        waits: &[TimelinePoint],
+        segments: &[SubmitSegment],
+    ) -> Option<(fence::FenceRef, VkSemaphore, u64)> {
         let line = self.lines.get(&key)?;
         let next = line.ops.front()?;
-        if !matches!(next.op, Op::Signal { .. }) || !next.waits.is_empty() || next.hold.is_some() || !self.mappings.passed(next.after) {
+        let Op::Signal { sem, value, .. } = next.op else {
+            return None;
+        };
+        if !next.waits.is_empty()
+            || next.hold.is_some()
+            || !self.mappings.passed(next.after)
+            || waits.iter().any(|&(ws, wv)| ws == sem && value <= wv)
+            || segments
+                .iter()
+                .flat_map(|seg| seg.signals.iter())
+                .any(|&(_, s, v)| s == sem && value <= v)
+        {
             return None;
         }
         let rider = self.lines.get_mut(&key)?.ops.pop_front()?;
@@ -456,6 +558,271 @@ impl Order {
             _ => None,
         }
     }
+
+    fn other_line_waits_on(&self, key: usize, sem: VkSemaphore) -> bool {
+        self.lines.iter().any(|(&k, line)| {
+            k != key && line.ops.front().is_some_and(|f| f.waits.iter().any(|w| w.sem == sem))
+        })
+    }
+
+    fn structures_before(&self, key: usize, given: u64) -> bool {
+        self.lines.iter().any(|(&k, line)| {
+            k != key && line.ops.iter().take_while(|op| op.given < given).any(|op| op.structures.is_some())
+        })
+    }
+
+    fn awaited_elsewhere(&self, key: usize, marks: &[sync::Marked]) -> bool {
+        !marks.is_empty()
+            && self.lines.iter().any(|(&k, line)| {
+                k != key
+                    && matches!(
+                        line.ops.front().and_then(|f| f.hold.as_ref()),
+                        Some(Hold::Memory(gate)) if self.gate_in_batch(gate, marks).is_some_and(|w| w.in_batch)
+                    )
+            })
+    }
+
+    /// Resolves `gate` against both already-sent `self.marks` and `pending_marks` from earlier
+    /// command buffers accumulated into the same unsubmitted batch.
+    fn gate_in_batch(&self, gate: &Gate, pending_marks: &[sync::Marked]) -> Option<GateWriters> {
+        #[derive(Clone, Copy)]
+        enum Half {
+            InBatch,
+            External(TimelinePoint),
+        }
+        let mut value = 0_u64;
+        let mut halves: [Option<Half>; 2] = [None, None];
+        for (n, half) in [Some(gate.at), gate.wide.then(|| gate.at.wrapping_add(4))].into_iter().enumerate() {
+            let Some(half) = half else { continue };
+            let (low, below) = (half, half.wrapping_sub(4));
+            let sent = [(low, self.marks.get(&low)), (below, self.marks.get(&below))]
+                .into_iter()
+                .flat_map(|(at, cell)| cell.into_iter().flatten().map(move |m| (at, m)))
+                .filter(|&(at, m)| at == low || m.wide)
+                .max_by_key(|(_, m)| m.seq)
+                .map(|(at, m)| {
+                    (
+                        if at == low { m.value & 0xffff_ffff } else { m.value >> 32 },
+                        Half::External((m.sem, m.point)),
+                    )
+                });
+            let in_batch = pending_marks
+                .iter()
+                .rfind(|m| m.at == low || (m.at == below && m.wide))
+                .map(|m| (if m.at == low { m.value & 0xffff_ffff } else { m.value >> 32 }, Half::InBatch));
+            let (part, writer) = match (sent, in_batch) {
+                (_, Some(batch_mark)) => batch_mark,
+                (Some(sent_mark), None) => sent_mark,
+                (None, None) => return None,
+            };
+            value |= part << (32 * n);
+            halves[n] = Some(writer);
+        }
+        if !gate.met(value) {
+            return None;
+        }
+        let mut writers = GateWriters::default();
+        for writer in halves.into_iter().flatten() {
+            match writer {
+                Half::InBatch => writers.in_batch = true,
+                Half::External((sem, pt)) => {
+                    if let Some((_, existing)) = writers.external.iter_mut().find(|(s, _)| *s == sem) {
+                        *existing = (*existing).max(pt);
+                    } else {
+                        writers.external.push((sem, pt));
+                    }
+                }
+            }
+        }
+        Some(writers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn coalesce_execute(
+        &mut self,
+        key: usize,
+        waits: &[TimelinePoint],
+        mark: Option<crate::frame::PresentMark>,
+        lane_sem: Option<VkSemaphore>,
+        barrier_cmd: Option<VkCommandBuffer>,
+        acc: &mut CoalescedExecute,
+        mut invalidate: impl FnMut(),
+        mut recorded_readback: impl FnMut(&[VkCommandBuffer]) -> bool,
+    ) {
+        let covered = |sem: VkSemaphore, point: u64| waits.iter().any(|&(ws, wv)| ws == sem && wv >= point);
+        while let Some((lane, front)) = self.lines.get(&key).and_then(|l| Some((l.lane, l.ops.front()?))) {
+            if !self.mappings.passed(front.after) || self.held_for_apply(front) {
+                break;
+            }
+            if self.awaited_elsewhere(key, &acc.marks)
+                || (front.structures.is_some() && self.structures_before(key, front.given))
+            {
+                break;
+            }
+            match &front.op {
+                Op::Signal { .. } => {
+                    if !may_ride(false, false, acc.readback) {
+                        break;
+                    }
+                    let Some((fence, sem, value)) = self.take_rider(key, waits, &acc.segments) else {
+                        break;
+                    };
+                    let current = acc.segments.last_mut().expect("at least one segment");
+                    if current.signals.is_empty() {
+                        current.signals.push((fence, sem, value));
+                    } else if let Some(existing) = current.signals.iter_mut().find(|(_, s, _)| *s == sem) {
+                        // Consecutive signals on the same fence with no intervening work or other fence.
+                        *existing = (fence, sem, value);
+                    } else {
+                        // Vulkan leaves multiple signals in one VkSubmitInfo2 unordered relative to
+                        // each other; emit a signal-only segment to preserve D3D12 queue signal
+                        // order across distinct fences (e.g., F=1, G=1, F=2).
+                        let mut signals = SmallVec::new();
+                        signals.push((fence, sem, value));
+                        acc.segments.push(SubmitSegment { cmd_end: acc.cmds.len(), signals });
+                    }
+                    acc.rode_signals += 1;
+                    acc.merged_ops += 1;
+                    if self.other_line_waits_on(key, sem) {
+                        break;
+                    }
+                }
+                Op::Execute(next_cmds) => {
+                    if front.dependencies.gpu_wait || front.mark != mark {
+                        break;
+                    }
+                    let after_signal = !acc.segments.last().expect("at least one segment").signals.is_empty();
+                    let slides = after_signal && lane != sync::GRAPHICS && acc.merged_ops < SIGNALS_SLIDE_OVER;
+                    let starting_new_segment = after_signal && !slides;
+                    if !front.waits.iter().all(|w| covered(w.sem, w.value)) {
+                        break;
+                    }
+                    let next_readback = recorded_readback(next_cmds);
+                    if next_readback && acc.has_signals() {
+                        break;
+                    }
+                    let need_barrier = match &front.hold {
+                        None => false,
+                        Some(Hold::A8Copy(_)) => break,
+                        Some(Hold::Memory(gate)) => match self.gate_in_batch(gate, &acc.marks) {
+                            Some(writers) => {
+                                let mut flush = writers.in_batch;
+                                let all_covered = writers.external.iter().all(|&(sem, pt)| {
+                                    if Some(sem) != lane_sem && covered(sem, pt) {
+                                        return true;
+                                    }
+                                    flush = true;
+                                    Some(sem) == lane_sem || sync::lane_passed(sem, pt)
+                                });
+                                if !all_covered || (flush && barrier_cmd.is_none()) {
+                                    break;
+                                }
+                                flush
+                            }
+                            None if published_meets(gate) => false,
+                            None => break,
+                        },
+                    };
+                    let Some((popped, next_feed)) = self.pop(key, &mut invalidate) else {
+                        break;
+                    };
+                    released_stand(&popped);
+                    let Pending { waits: popped_waits, dependencies, op, mark: popped_mark, .. } = popped;
+                    let Op::Execute(next_cmds) = op else {
+                        unreachable!("checked Op::Execute above");
+                    };
+                    if starting_new_segment {
+                        acc.segments.push(SubmitSegment {
+                            cmd_end: acc.cmds.len(),
+                            signals: SmallVec::new(),
+                        });
+                    }
+                    if need_barrier && let Some(barrier) = barrier_cmd {
+                        acc.cmds.push_barrier(barrier);
+                    }
+                    if popped_mark.is_some() && !next_cmds.is_empty() {
+                        acc.counted_marks += 1;
+                    }
+                    acc.cmds.extend(next_cmds);
+                    let end = acc.cmds.len();
+                    let slid = if slides { 0 } else { acc.segments.len() - 1 };
+                    for segment in &mut acc.segments[slid..] {
+                        segment.cmd_end = end;
+                    }
+                    acc.merged_ops += 1;
+                    acc.wait_fences.extend(popped_waits.into_iter().map(|w| w.fence));
+                    acc.marks.extend(dependencies.marks);
+                    acc.readback |= next_readback;
+                    acc.feed.covered = next_feed.covered;
+                    acc.feed.given = if acc.readback {
+                        None
+                    } else {
+                        match (acc.feed.given, next_feed.given) {
+                            (Some(_), Some(g)) => Some(g),
+                            _ => None,
+                        }
+                    };
+                }
+                Op::Present(..) | Op::Mappings(..) => break,
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_execute<G: std::ops::DerefMut<Target = Order>>(
+    mut order: G,
+    key: usize,
+    cmds: sync::Batch,
+    waits: &[TimelinePoint],
+    wait_fences: Vec<fence::FenceRef>,
+    dependencies: sync::Dependencies,
+    mark: Option<crate::frame::PresentMark>,
+    mut feed: sync::QueuedFeed,
+    dma: bool,
+    has_staged: bool,
+    lane_sem: Option<VkSemaphore>,
+    barrier_cmd: Option<VkCommandBuffer>,
+    invalidate: impl FnMut(),
+    mut recorded_readback: impl FnMut(&[VkCommandBuffer]) -> bool,
+    send: impl FnOnce(G, CoalescedExecute) -> G,
+) -> G {
+    let sync::Dependencies { marks, gpu_wait: has_gpu_wait } = dependencies;
+    let readback = recorded_readback(&cmds);
+    if readback || has_gpu_wait || has_staged {
+        feed.given = None;
+    }
+    let mut acc = CoalescedExecute::new(cmds, wait_fences, marks, mark, feed, readback);
+    if !dma && !has_staged && !has_gpu_wait {
+        order.coalesce_execute(
+            key,
+            waits,
+            mark,
+            lane_sem,
+            barrier_cmd,
+            &mut acc,
+            invalidate,
+            recorded_readback,
+        );
+    } else if may_ride(has_staged, dma, acc.readback)
+        && let Some(rider) = order.take_rider(key, waits, &acc.segments)
+    {
+        acc.segments[0].signals.push(rider);
+        acc.rode_signals += 1;
+        acc.merged_ops += 1;
+    }
+    if let Some(mark) = mark
+        && acc.counted_marks > 1
+    {
+        let merged = acc.counted_marks - 1;
+        crate::frame::coalesce_title_submissions(mark, merged);
+        #[cfg(feature = "frame-work")]
+        super::work::coalesced(mark, merged);
+    }
+    send(order, acc)
+}
+
+impl Order {
 
     fn held_for_apply(&self, pending: &Pending) -> bool {
         self.applying > 0 && pending.dependencies.gpu_wait
@@ -579,7 +946,7 @@ impl std::ops::DerefMut for OrderGuard {
 
 fn order() -> OrderGuard {
     let mut g = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(Order::default);
+    sender::take(g.get_or_insert_with(Order::default));
     OrderGuard(g)
 }
 
@@ -595,6 +962,17 @@ fn enqueue(q: &CommandQueue, waits: Vec<FenceWait>, op: Op) {
     enqueue_all(q, SmallVec::from_buf([Pending::new(waits, None, op)]));
 }
 
+/// Preserve the boundary at enqueue, even if a worker delays submission.
+fn note_boundaries(key: usize, pending: &[Pending]) {
+    for item in pending {
+        match &item.op {
+            Op::Execute(cmds) => crate::vk::dlssg::enqueued(key, cmds),
+            Op::Present(_, frame, ..) => crate::vk::dlssg::present_enqueued(key, *frame),
+            _ => {}
+        }
+    }
+}
+
 fn enqueue_all(q: &CommandQueue, mut pending: SmallVec<[Pending; 1]>) {
     for item in &mut pending {
         if let Op::Execute(cmds) = &item.op
@@ -604,9 +982,25 @@ fn enqueue_all(q: &CommandQueue, mut pending: SmallVec<[Pending; 1]>) {
         }
     }
     let key = q as *const CommandQueue as usize;
+    note_boundaries(key, &pending);
+    if sender::on() {
+        sender::hand(key, q.lane, pending);
+        return;
+    }
     let mut order = order();
     take_in(&mut order, key, q.lane, pending);
-    drain(order);
+    drain(order, false);
+}
+
+fn enqueue_now(q: &CommandQueue, waits: Vec<FenceWait>, op: Op) -> u64 {
+    if sender::on() {
+        let key = q as *const CommandQueue as usize;
+        let pending = SmallVec::from_buf([Pending::new(waits, None, op)]);
+        note_boundaries(key, &pending);
+        return sender::hand_and_wait(key, q.lane, pending);
+    }
+    enqueue(q, waits, op);
+    0
 }
 
 fn take_in(order: &mut Order, key: usize, lane: usize, pending: impl IntoIterator<Item = Pending>) {
@@ -630,12 +1024,6 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: impl IntoIterato
                 mappings.unapplied.insert(mappings.asked);
             }
         }
-        // Preserve the boundary at enqueue, even if a worker delays submission.
-        match &p.op {
-            Op::Execute(cmds) => crate::vk::dlssg::enqueued(key, cmds),
-            Op::Present(_, frame, ..) => crate::vk::dlssg::present_enqueued(key, *frame),
-            _ => {}
-        }
         p.after = p.barrier.map_or(mappings.asked, |n| n - 1);
         if let Op::Present(_, _, Some(timing), _, _) = &mut p.op {
             timing.queued_at_ns = crate::frame::monotonic_ns();
@@ -647,7 +1035,11 @@ fn take_in(order: &mut Order, key: usize, lane: usize, pending: impl IntoIterato
 }
 
 pub(crate) fn cpu_signaled() {
-    drain(order());
+    if sender::on() {
+        sender::call();
+        return;
+    }
+    drain(order(), false);
 }
 
 /// Lists with a memory wait the card runs, being sent or sent and not seen passed: such a list
@@ -672,27 +1064,39 @@ fn held(order: &mut Order, key: usize, by: Holds) {
     }
 }
 
-fn drain(mut order: OrderGuard) {
+fn drain(mut order: OrderGuard, sender: bool) {
+    let _work = crate::frame::FrameWork::enter();
     #[cfg(test)]
     let _purge_guard = PURGE_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
     order.purge_freed();
     #[cfg(test)]
     drop(_purge_guard);
     let mut keys = SmallVec::<[usize; 8]>::new();
+    let mut lingered = !sender;
     loop {
+        if !std::mem::replace(&mut lingered, true)
+            && let Some(until) = order.worth_waiting()
+        {
+            drop(order);
+            sender::linger(until);
+            order = self::order();
+        }
         let mut progressed = false;
         keys.clear();
         keys.extend(order.lines.keys().copied());
         // Check queues with a ready page-mapping copy at the front first so `pengvin-remaps`
         // receives the next legal copy (once earlier-given work is sent) before this drain
         // blocks in prologue recording or `vkQueueSubmit2` for later work.
+        let graphics_first = order.graphics_starves();
         keys.sort_by_key(|key| {
-            !matches!(
-                order.lines.get(key).and_then(|l| l.ops.front()).map(|f| &f.op),
-                Some(Op::Mappings(..))
-            )
+            let line = order.lines.get(key);
+            let front = line.and_then(|l| l.ops.front());
+            let first = line.is_some_and(|l| l.lane == sync::GRAPHICS) && front.is_some_and(|f| f.structures.is_none());
+            let later = graphics_first && !first;
+            let given = front.map_or(0, |f| f.given);
+            (!matches!(front.map(|f| &f.op), Some(Op::Mappings(..))), later, given)
         });
-        for &key in &keys {
+        'lines: for &key in &keys {
             while let Some(line) = order.lines.get(&key) {
                 let Some(front) = line.ops.front() else {
                     break;
@@ -735,7 +1139,7 @@ fn drain(mut order: OrderGuard) {
                     break;
                 }
                 let lane = line.lane;
-                let Some((popped, mut feed)) = order.pop(key, invalidate_feed) else {
+                let Some((popped, feed)) = order.pop(key, invalidate_feed) else {
                     break;
                 };
                 released_stand(&popped);
@@ -756,35 +1160,53 @@ fn drain(mut order: OrderGuard) {
                 match op {
                     Op::Execute(cmds) if cmds.is_empty() && points.is_empty() && staged.is_none() => {}
                     Op::Execute(cmds) => {
-                        let sync::Dependencies { marks, gpu_wait: has_gpu_wait } = dependencies;
+                        let has_gpu_wait = dependencies.gpu_wait;
                         // A DMA lane may send a retile flush after the lists (`flush_after_dma`),
                         // which a `Signal` of its own waits for and one in the lists' batch would not;
                         // an A8 copy's record can fail before the send.
-                        let queued = order.lines.get(&key).and_then(|l| l.ops.front()).is_some_and(|p| matches!(p.op, Op::Signal { .. }));
-                        let dma = backend::get().is_some_and(|vk| vk.lane_is_dma(lane));
-                        let readback = super::readback::recorded_on(&cmds);
-                        if readback || has_gpu_wait || staged.is_some() {
-                            feed.given = None;
-                        }
-                        let rider = if may_ride(staged.is_some(), dma, readback) {
-                            order.rider(key)
-                        } else {
-                            None
-                        };
-                        super::sends::behind(queued, rider.is_some());
-                        let send = |order| {
-                            let mut point = None;
-                            let mut order = unlocked_submit(order, key, lane, Some(given), || {
-                                point = execute_now(lane, &cmds, &points, wait_fences, staged, rider.as_ref(), mark, feed);
-                            });
-                            if let Some(point) = point {
-                                order.sent(point, &marks);
-                            }
-                            (order, point)
-                        };
                         let vk = backend::get();
-                        let reached = |sem| vk.map_or(0, |vk| vk.semaphore_value(sem));
-                        order = send_counted(order, has_gpu_wait, send, || sync::last_point(lane), reached);
+                        let dma = vk.is_some_and(|vk| vk.lane_is_dma(lane));
+                        let lane_sem = (!dma && staged.is_none() && !has_gpu_wait).then(|| sync::lane_semaphore(lane)).flatten();
+                        let barrier_cmd = (!dma && staged.is_none() && !has_gpu_wait)
+                            .then(|| vk.and_then(|vk| vk.lane_barrier_cmd(lane)))
+                            .flatten();
+                        order = dispatch_execute(
+                            order,
+                            key,
+                            cmds,
+                            &points,
+                            wait_fences,
+                            dependencies,
+                            mark,
+                            feed,
+                            dma,
+                            staged.is_some(),
+                            lane_sem,
+                            barrier_cmd,
+                            invalidate_feed,
+                            super::readback::recorded_on,
+                            |order, acc| {
+                                for _ in 0..acc.rode_signals {
+                                    super::sends::behind(true, true);
+                                }
+                                if order.lines.get(&key).and_then(|l| l.ops.front()).is_some_and(|p| matches!(p.op, Op::Signal { .. })) {
+                                    super::sends::behind(true, false);
+                                }
+                                let CoalescedExecute { cmds, segments, wait_fences, marks, feed, merged_ops, .. } = acc;
+                                let send = |order| {
+                                    let mut point = None;
+                                    let mut order = unlocked_submit(order, key, lane, Some(given), || {
+                                        point = execute_now(lane, cmds, &points, wait_fences, staged, &segments, merged_ops, mark, feed);
+                                    });
+                                    if let Some(point) = point {
+                                        order.sent(point, &marks);
+                                    }
+                                    (order, point)
+                                };
+                                let reached = |sem| vk.map_or(0, |vk| vk.semaphore_value(sem));
+                                send_counted(order, has_gpu_wait, send, || sync::last_point(lane), reached)
+                            },
+                        );
                     }
                     Op::Signal { fence, sem, value } => {
                         order = unlocked_submit(order, key, lane, Some(given), || {
@@ -800,6 +1222,8 @@ fn drain(mut order: OrderGuard) {
                         });
                     }
                     Op::Present(planes, title_frame, timing, token, plan) => {
+                        pengvin_core::diagnostics::perf::title::step(pengvin_core::diagnostics::perf::Subsystem::Queue);
+                        sender::presenting();
                         let timing = timing.map(|call| {
                             let hold_ns = crate::frame::monotonic_ns() - call.queued_at_ns;
                             crate::light::Counter::Queue.add(hold_ns);
@@ -849,6 +1273,10 @@ fn drain(mut order: OrderGuard) {
                         }
                     }
                 }
+                if sender {
+                    lingered = false;
+                    break 'lines;
+                }
             }
         }
         if !progressed {
@@ -865,6 +1293,7 @@ pub(crate) fn start_drain() {
     static DRAINER: Once = Once::new();
     DRAINER.call_once(|| {
         reserve_published();
+        sender::start();
         let spawned = crate::host_thread::spawn(pengvin_linux::thread::Class::Present, "pengvin-drain", || {
             crate::topology::pin_background_worker();
             let (pending, wake) = &POST_REMAP_DRAIN;
@@ -879,7 +1308,7 @@ pub(crate) fn start_drain() {
                     }
                     *p = false;
                 }
-                drain(order());
+                cpu_signaled();
             }
         });
         if let Err(error) = spawned {
@@ -889,6 +1318,10 @@ pub(crate) fn start_drain() {
 }
 
 fn wake_drain() {
+    if sender::on() {
+        sender::call();
+        return;
+    }
     let (pending, wake) = &POST_REMAP_DRAIN;
     let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
     if !*p {
@@ -1258,32 +1691,51 @@ fn may_ride(a8_copy: bool, dma_lane: bool, readback: bool) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn execute_now(
     lane: usize,
-    cmds: &[VkCommandBuffer],
+    cmds: sync::Batch,
     waits: &[(VkSemaphore, u64)],
     fences: Vec<fence::FenceRef>,
     staged: Option<Arc<list::a8_copy::Copy>>,
-    signal: Option<&(fence::FenceRef, VkSemaphore, u64)>,
+    segments: &[SubmitSegment],
+    merged_ops: usize,
     mark: Option<crate::frame::PresentMark>,
     feed: sync::QueuedFeed,
 ) -> Option<(VkSemaphore, u64)> {
     let _submitting = crate::um::bind_stats::submitting();
     crate::um::flush_at_queue_point();
     let a8_copy = staged.is_some();
+    let cmd_count = cmds.len();
     let mut fences = fences;
-    fences.extend(signal.map(|(fence, _, _)| fence::FenceRef::new(fence.this())));
-    let sent = sync::submit_retaining_fences(lane, cmds, waits, fences, staged, signal.map(|&(_, sem, value)| (sem, value)), mark, feed);
-    match (&sent, signal) {
-        (Ok(_), Some((fence, _, value))) => fence.mark_submitted(*value),
-        (Err(_), Some((fence, sem, value))) => {
-            if let Ok(point) = signal_now(lane, &[], *sem, *value) {
-                fence.mark_submitted(*value);
-                fence::track_submitted_fences(vec![fence::FenceRef::new(fence.this())], point);
-            }
+    for (fence, _, _) in segments.iter().flat_map(|s| s.signals.iter()) {
+        if !fences.iter().any(|existing| existing.this() == fence.this()) {
+            fences.push(fence::FenceRef::new(fence.this()));
         }
-        _ => {}
     }
+    let sem_bufs: SmallVec<[SmallVec<[(VkSemaphore, u64); 2]>; 4]> = segments
+        .iter()
+        .map(|s| s.signals.iter().map(|&(_, sem, value)| (sem, value)).collect())
+        .collect();
+    let sync_segments: SmallVec<[sync::SignalSegment<'_>; 4]> = segments
+        .iter()
+        .zip(&sem_bufs)
+        .map(|(s, sems)| sync::SignalSegment { cmd_end: s.cmd_end, signals: sems })
+        .collect();
+    let sent = sync::submit_retaining_fences(lane, cmds, waits, fences, staged, &sync_segments, mark, feed);
+    finish_execute_signals(
+        sent.is_ok(),
+        segments,
+        |sem, value| signal_now(lane, &[], sem, value),
+        |fence, value| fence.mark_submitted(value),
+        |fence, point| fence::track_submitted_fences(vec![fence::FenceRef::new(fence.this())], point),
+    );
     if let Err(res) = sent {
-        tracing::error!(res, lane, "vkQueueSubmit2 failed in ExecuteCommandLists");
+        tracing::error!(
+            res,
+            lane,
+            merged_ops,
+            segments = segments.len(),
+            cmds = cmd_count,
+            "vkQueueSubmit2 failed in ExecuteCommandLists"
+        );
         if res == -4 {
             crate::d3d12x::report_failure("VK_ERROR_DEVICE_LOST in ExecuteCommandLists", true);
         } else if a8_copy {
@@ -1291,6 +1743,30 @@ fn execute_now(
         }
     }
     sent.ok().flatten()
+}
+
+fn finish_execute_signals(
+    sent_ok: bool,
+    segments: &[SubmitSegment],
+    mut fallback_signal: impl FnMut(VkSemaphore, u64) -> Result<Option<(VkSemaphore, u64)>, VkResult>,
+    mut mark_submitted: impl FnMut(&fence::FenceRef, u64),
+    mut track_fence: impl FnMut(&fence::FenceRef, Option<(VkSemaphore, u64)>),
+) {
+    if sent_ok {
+        for (fence, _, value) in segments.iter().flat_map(|s| s.signals.iter()) {
+            mark_submitted(fence, *value);
+        }
+    } else {
+        // Iterate ordered segment signals directly: `take_rider` ensures strictly increasing values
+        // per semaphore and `coalesce_execute` already collapsed consecutive same-fence signals, so
+        // submitting in segment order preserves cross-fence ordering (e.g., F=1, G=1, F=2).
+        for (fence, sem, value) in segments.iter().flat_map(|s| s.signals.iter()) {
+            if let Ok(point) = fallback_signal(*sem, *value) {
+                mark_submitted(fence, *value);
+                track_fence(fence, point);
+            }
+        }
+    }
 }
 
 fn signal_now(
@@ -1397,24 +1873,30 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
         return;
     }
     let _executing = pengvin_probe::span!("d3d12x: command lists are handed to the queue", count);
+    sender::rouse();
     let q = queue(this);
     let lists = unsafe { std::slice::from_raw_parts(lists_ptr, count as usize) };
     let mut pending = SmallVec::<[Pending; 1]>::new();
     let mut batch = Vec::with_capacity(lists.len());
     let mut hold = None;
+    let mut draws = 0;
     for &l in lists {
-        list::append_recording(l, &mut batch, |cmds, next| {
-            pending.push(Pending::new(Vec::new(), hold.replace(next), Op::Execute(cmds)));
+        draws += list::append_recording(l, &mut batch, |cmds, next| {
+            pending.push(Pending::new(Vec::new(), hold.replace(next), Op::Execute(cmds.into())));
         });
     }
-    pending.push(Pending::new(Vec::new(), hold, Op::Execute(batch)));
+    pending.push(Pending::new(Vec::new(), hold, Op::Execute(batch.into())));
     // Kept from here, not from the send: a batch can wait behind a fence past the present it
     // belongs to, and both the run and the boundary must be the ones current at this call.
     let reported = pending
         .iter()
         .filter(|item| matches!(&item.op, Op::Execute(batch) if !batch.is_empty()))
         .count() as u64;
-    let mark = crate::frame::present_boundary(reported);
+    let mark = || crate::frame::present_boundary(reported, draws);
+    #[cfg(feature = "frame-work")]
+    let mark = super::work::execute(this, q.lane, lists, reported, draws, mark);
+    #[cfg(not(feature = "frame-work"))]
+    let mark = mark();
     for item in &mut pending {
         item.mark = mark;
     }
@@ -1424,8 +1906,8 @@ extern "win64" fn execute(this: This, count: u32, lists_ptr: *const This) {
     }
     pending[0].waits = waits;
     if reported != 0 {
-        sync::defer_batches(pending.iter_mut().filter_map(|item| match &item.op {
-            Op::Execute(cmds) => Some((cmds.as_slice(), &mut item.dependencies)),
+        sync::defer_batches(pending.iter_mut().filter_map(|item| match &mut item.op {
+            Op::Execute(cmds) => Some((cmds, &mut item.dependencies)),
             _ => None,
         }));
     }
@@ -1447,6 +1929,8 @@ extern "win64" fn signal(this: This, fence_ptr: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let q = queue(this);
+    #[cfg(feature = "frame-work")]
+    super::work::fence(this, q.lane, fence_ptr, value, true);
     let waits = q.drain_waits();
     match fence::semaphore(fence_ptr) {
         Some(sem) => {
@@ -1480,6 +1964,8 @@ extern "win64" fn wait(this: This, fence_ptr: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let q = queue(this);
+    #[cfg(feature = "frame-work")]
+    super::work::fence(this, q.lane, fence_ptr, value, false);
     if let Some(sem) = fence::semaphore(fence_ptr) {
         let mut waits = q.pending_waits.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(wait) = waits.iter_mut().find(|w| w.sem == sem && w.fence.this() == fence_ptr) {
@@ -1615,7 +2101,12 @@ extern "win64" fn present(
         super::objects::warm::present();
     }
     let mut timing = if planes != 0 && !parameters.is_null() {
-        crate::frame::PresentCall::enter()
+        crate::frame_cost::presented();
+        #[cfg(feature = "frame-work")]
+        let timing = super::work::present();
+        #[cfg(not(feature = "frame-work"))]
+        let timing = crate::frame::PresentCall::enter();
+        timing
     } else {
         None
     };
@@ -1634,9 +2125,9 @@ extern "win64" fn present(
         if plane.count > 0 && !plane.resources.is_null() {
             let res = unsafe { *plane.resources };
             if let Some(made) = resource::made(res) {
-                let _ = textures::ensure_registered(made.address, &made.desc, textures::Claim { call: "a present", mip: 0 });
+                let image = textures::acquire(&made, textures::Claim { call: "a present", mip: 0 });
                 resolved.push(backend::PresentPlane {
-                    image: textures::lookup_native(made.address, &made.desc),
+                    image: image.map(|(_, kept)| kept),
                     space,
                     source: unsafe { plane.source.as_ref() }.copied(),
                     placement: unsafe { plane.placement.as_ref() }.copied(),
@@ -1656,7 +2147,11 @@ extern "win64" fn present(
         let waits = q.drain_waits();
         // Authorised on the title's thread: held here, it runs no frame ahead.
         let plan = crate::pacing::policy().authorize(token);
-        enqueue(q, waits, Op::Present(resolved, title_frame, timing.as_mut().and_then(crate::frame::PresentCall::queued).or_else(crate::frame::QueuedPresent::light), token, Some(plan)));
+        let call = timing.as_mut().and_then(crate::frame::PresentCall::queued).or_else(crate::frame::QueuedPresent::light);
+        let sending_ns = enqueue_now(q, waits, Op::Present(resolved, title_frame, call, token, Some(plan)));
+        if let Some(timing) = &mut timing {
+            timing.count_as_busy(sending_ns);
+        }
         return S_OK;
     }
     // Nothing made to hand over: its present is done all the same, so that its flip wait ends.
@@ -1665,7 +2160,7 @@ extern "win64" fn present(
         && let Some(call) = timing.as_mut().and_then(crate::frame::PresentCall::queued)
     {
         if let Some(vk) = backend::get() {
-            let _ = vk.present_native(&[], crate::vk::compose::Output::Sdr, title_frame, Some((call, 0)), &mut Vec::new());
+            let _ = vk.present_native(&crate::frame::FrameContext::default(), &[], crate::vk::compose::Output::Sdr, title_frame, Some((call, 0)), &mut Vec::new());
         } else {
             drop(call.begin(0));
         }
@@ -1806,6 +2301,9 @@ pub(crate) fn is_newer(this: This) -> bool {
 }
 
 #[cfg(test)]
+pub(in crate::d3d12x) static PRESENT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1834,7 +2332,7 @@ mod tests {
         let gate = Gate::new(8, 3, 1, u64::MAX, true).unwrap();
         let queued = [
             Pending::new(vec![wait], None, Op::Present(vec![], 0, None, 0, None)),
-            Pending::new(vec![], Some(Hold::Memory(gate)), Op::Execute(vec![1])),
+            Pending::new(vec![], Some(Hold::Memory(gate)), Op::Execute(vec![1].into())),
             Pending::new(vec![], None, Op::Present(vec![], 0, None, 0, None)),
         ];
         let mut coverage = crate::vk::arena::FeedState::default();
@@ -1850,12 +2348,12 @@ mod tests {
     #[test]
     fn popping_a_wait_without_a_scan_invalidates_the_following_submission() {
         let object = crate::object::Object::new(&RIDER_TABLE);
-        for op in [signal_op(&object, 2), Op::Execute(vec![])] {
+        for op in [signal_op(&object, 2), Op::Execute(vec![].into())] {
             let wait = FenceWait { fence: fence::FenceRef::new(&raw const object), sem: 3, value: 1 };
             let mut order = Order::default();
             take_in(&mut order, 1, 0, vec![
                 Pending::new(vec![wait], None, op),
-                Pending::new(vec![], None, Op::Execute(vec![1])),
+                Pending::new(vec![], None, Op::Execute(vec![1].into())),
             ]);
             let mut coverage = crate::vk::arena::FeedState::default();
             coverage.ready(coverage.begin(None).unwrap(), order.given);
@@ -1880,7 +2378,7 @@ mod tests {
         let line = |ops: Vec<Pending>| Line { lane: 0, ops: VecDeque::from(ops), busy: false, in_flight_given: None };
         let mut order = Order::default();
 
-        order.lines.insert(1, line(vec![Pending::new(Vec::new(), None, signal_op(&object, 5)), Pending::new(Vec::new(), None, Op::Execute(vec![1]))]));
+        order.lines.insert(1, line(vec![Pending::new(Vec::new(), None, signal_op(&object, 5)), Pending::new(Vec::new(), None, Op::Execute(vec![1].into()))]));
         let rider = order.rider(1).expect("the signal rides");
         assert_eq!((rider.1, rider.2), (9, 5));
         assert_eq!(order.lines[&1].ops.len(), 1);
@@ -2073,11 +2571,11 @@ mod tests {
     #[test]
     fn in_flight_submit_holds_later_mapping_barrier_and_same_lane_work() {
         let mut order = Order::default();
-        let mut q2_op = Pending::new(Vec::new(), None, Op::Execute(vec![1]));
+        let mut q2_op = Pending::new(Vec::new(), None, Op::Execute(vec![1].into()));
         q2_op.given = 12;
         order.lines.insert(1, Line { lane: 0, ops: VecDeque::new(), busy: true, in_flight_given: Some(10) });
         order.lines.insert(2, Line { lane: 0, ops: VecDeque::from([q2_op]), busy: false, in_flight_given: None });
-        order.lines.insert(3, Line { lane: 1, ops: VecDeque::from([Pending::new(Vec::new(), None, Op::Execute(vec![2]))]), busy: false, in_flight_given: None });
+        order.lines.insert(3, Line { lane: 1, ops: VecDeque::from([Pending::new(Vec::new(), None, Op::Execute(vec![2].into()))]), busy: false, in_flight_given: None });
         order.lane_busy[0] = true;
 
         assert!(order.earlier_in_flight(3, 11));
@@ -2135,7 +2633,7 @@ mod tests {
             2,
             Line {
                 lane: 1,
-                ops: VecDeque::from([Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![2]))]),
+                ops: VecDeque::from([Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![2].into()))]),
                 busy: false,
                 in_flight_given: None,
             },
@@ -2167,7 +2665,7 @@ mod tests {
             2,
             Line {
                 lane: 1,
-                ops: VecDeque::from([Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![2]))]),
+                ops: VecDeque::from([Pending::new(Vec::new(), Some(Hold::Memory(gate)), Op::Execute(vec![2].into()))]),
                 busy: false,
                 in_flight_given: None,
             },
@@ -2261,9 +2759,9 @@ mod tests {
     #[test]
     fn a_held_list_with_structure_work_tells_each_kind_of_hold_once() {
         let mut order = Order::default();
-        let mut work = Pending::new(Vec::new(), None, Op::Execute(vec![1]));
+        let mut work = Pending::new(Vec::new(), None, Op::Execute(vec![1].into()));
         work.structures = Some(Holds::default());
-        let plain = Pending::new(Vec::new(), None, Op::Execute(vec![2]));
+        let plain = Pending::new(Vec::new(), None, Op::Execute(vec![2].into()));
         let line = |op| Line { lane: 0, ops: VecDeque::from([op]), busy: false, in_flight_given: None };
         order.lines.insert(1, line(work));
         order.lines.insert(2, line(plain));
@@ -2290,7 +2788,7 @@ mod tests {
         let dst_dropped = Arc::new(AtomicBool::new(false));
         let src_handle = backend::NativeImageHandle {
             image: 1,
-            format: crate::vk::ffi::VK_FORMAT_R8_UNORM as u32,
+            format: crate::vk::ffi::VK_FORMAT_R8_UNORM,
             width: 4,
             height: 2,
             depth: 1,
@@ -2301,22 +2799,11 @@ mod tests {
         };
         let dst_handle = backend::NativeImageHandle {
             image: 2,
-            format: crate::vk::ffi::VK_FORMAT_A8_UNORM_KHR as u32,
+            format: crate::vk::ffi::VK_FORMAT_A8_UNORM_KHR,
             ..src_handle
         };
-        let sub = backend::VkImageSubresourceLayers {
-            aspect_mask: backend::VK_IMAGE_ASPECT_COLOR_BIT,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let region = backend::VkImageCopy {
-            src_subresource: sub,
-            dst_subresource: sub,
-            src_offset: backend::VkOffset3D::default(),
-            dst_offset: backend::VkOffset3D::default(),
-            extent: backend::VkExtent3D { width: 4, height: 2, depth: 1 },
-        };
+        let sub = backend::VkImageSubresourceLayers::single(backend::VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+        let region = backend::VkImageCopy2::whole(sub, sub, [4, 2, 1]);
         let copy = Arc::new(
             list::a8_copy::Copy::for_test(
                 Arc::new(DropFlag(Arc::clone(&src_dropped))),
@@ -2336,7 +2823,7 @@ mod tests {
             7,
             Line {
                 lane: 0,
-                ops: VecDeque::from([Pending::new(Vec::new(), Some(hold), Op::Execute(Vec::new()))]),
+                ops: VecDeque::from([Pending::new(Vec::new(), Some(hold), Op::Execute(Vec::new().into()))]),
                 busy: false,
                 in_flight_given: None,
             },
@@ -2378,5 +2865,695 @@ mod tests {
             assert_eq!(present(std::ptr::null(), 1, &plane, std::ptr::null()), S_OK, "{case}");
             assert_eq!(policy.flip(token, 0, 0, |_, _| true), S_OK, "{case}: its flip wait ends");
         }
+    }
+
+    #[test]
+    fn coalesce_execute_merges_same_lane_and_in_batch_memory_gates_with_barriers() {
+        let mut order = Order::default();
+        let lane_sem = 20;
+        let other_sem = 30;
+        let barrier = 999;
+        let at_lane = 0x9000_u64;
+        let at_batch = 0x9010_u64;
+        let at_other = 0x9020_u64;
+        record(&mut order, at_lane, 1, true, lane_sem, 10);
+        record(&mut order, at_other, 5, true, other_sem, 7);
+
+        let mut p_in_batch = Pending::new(
+            Vec::new(),
+            Some(Hold::Memory(Gate::new(at_batch, 3, 2, u64::MAX, true).unwrap())),
+            Op::Execute(vec![2].into()),
+        );
+        p_in_batch.given = 2;
+        p_in_batch.dependencies.marks.push(sync::Marked { at: at_batch, value: 3, wide: true });
+
+        let mut p_same_lane = Pending::new(
+            Vec::new(),
+            Some(Hold::Memory(Gate::new(at_lane, 3, 1, u64::MAX, true).unwrap())),
+            Op::Execute(vec![3].into()),
+        );
+        p_same_lane.given = 3;
+
+        let mut p_cross_lane = Pending::new(
+            Vec::new(),
+            Some(Hold::Memory(Gate::new(at_other, 3, 5, u64::MAX, true).unwrap())),
+            Op::Execute(vec![4].into()),
+        );
+        p_cross_lane.given = 4;
+
+        order.given = 4;
+        order.lines.insert(
+            1,
+            Line {
+                lane: 0,
+                ops: VecDeque::from([p_in_batch, p_same_lane, p_cross_lane]),
+                busy: false,
+                in_flight_given: None,
+            },
+        );
+
+        let mut acc = CoalescedExecute::new(
+            vec![1].into(),
+            Vec::new(),
+            vec![sync::Marked { at: at_batch, value: 2, wide: true }],
+            None,
+            sync::QueuedFeed { given: Some(1), covered: 4 },
+            false,
+        );
+        let mut invalidated = 0usize;
+        order.coalesce_execute(1, &[], None, Some(lane_sem), Some(barrier), &mut acc, || invalidated += 1, |_| false);
+
+        assert_eq!(&*acc.cmds, &[1, barrier, 2, barrier, 3], "in-batch and same-lane gates coalesce with barriers");
+        assert_eq!(acc.segments.len(), 1);
+        assert_eq!(acc.segments[0].cmd_end, 5);
+        assert_eq!(acc.marks.len(), 2, "marks from coalesced batches stay ordered");
+        assert!(acc.feed.given.is_none(), "coalescing across a memory gate invalidates feed coverage");
+        assert_eq!(invalidated, 2);
+        assert_eq!(order.lines[&1].ops.len(), 1, "uncovered cross-lane gate stops coalescing");
+
+        // When the cross-lane writer is already in `waits`, it coalesces without a same-lane barrier.
+        order.coalesce_execute(1, &[(other_sem, 7)], None, Some(lane_sem), Some(barrier), &mut acc, || invalidated += 1, |_| false);
+        assert_eq!(&*acc.cmds, &[1, barrier, 2, barrier, 3, 4]);
+        assert_eq!(acc.segments[0].cmd_end, 6);
+        assert!(order.lines[&1].ops.is_empty());
+
+        // Without a barrier command buffer, a same-lane memory gate must not coalesce.
+        order.lines.get_mut(&1).unwrap().ops.push_back(Pending::new(
+            Vec::new(),
+            Some(Hold::Memory(Gate::new(at_lane, 3, 1, u64::MAX, true).unwrap())),
+            Op::Execute(vec![5].into()),
+        ));
+        order.coalesce_execute(1, &[], None, Some(lane_sem), None, &mut acc, || {}, |_| false);
+        assert_eq!(order.lines[&1].ops.len(), 1);
+    }
+
+    #[test]
+    fn coalesce_execute_splits_segments_at_signals_preserving_exact_fence_timing() {
+        let f1 = crate::object::Object::new(&RIDER_TABLE);
+        let f2 = crate::object::Object::new(&RIDER_TABLE);
+        let mut order = Order::default();
+        let other_sem = 30;
+        let at_other = 0x9100_u64;
+        record(&mut order, at_other, 5, true, other_sem, 7);
+
+        let exec = |cmd: VkCommandBuffer, given: u64| {
+            let mut p = Pending::new(Vec::new(), None, Op::Execute(vec![cmd].into()));
+            p.given = given;
+            p
+        };
+        let sig = |obj: &crate::object::Object, sem: VkSemaphore, value: u64| {
+            Pending::new(Vec::new(), None, Op::Signal { fence: fence::FenceRef::new(&raw const *obj), sem, value })
+        };
+
+        order.given = 10;
+        order.lines.insert(
+            1,
+            Line {
+                lane: 0,
+                ops: VecDeque::from([
+                    // Segment 0 ends with F1=1 right after cmd 1.
+                    sig(&f1, 100, 1),
+                    // Segment 1 runs cmd 2, then two back-to-back signals on F1 deduplicate to F1=3.
+                    exec(2, 2),
+                    sig(&f1, 100, 2),
+                    sig(&f1, 100, 3),
+                    // Segment 2 runs cmd 3 and signals F2=5.
+                    exec(3, 3),
+                    sig(&f2, 200, 5),
+                    // A readback Execute behind an already-riding Signal must not merge.
+                    exec(4, 4),
+                ]),
+                busy: false,
+                in_flight_given: None,
+            },
+        );
+        let mut acc = CoalescedExecute::new(
+            vec![1].into(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            sync::QueuedFeed { given: Some(1), covered: 10 },
+            false,
+        );
+        order.coalesce_execute(1, &[], None, Some(20), Some(999), &mut acc, || {}, |cmds| cmds.contains(&4));
+
+        assert_eq!(&*acc.cmds, &[1, 2, 3]);
+        assert_eq!(acc.segments.len(), 3, "each Execute..Signal range gets its own VkSubmitInfo2 segment");
+        let segs: Vec<(usize, Vec<(VkSemaphore, u64)>)> = acc
+            .segments
+            .iter()
+            .map(|s| (s.cmd_end, s.signals.iter().map(|&(_, sem, v)| (sem, v)).collect()))
+            .collect();
+        assert_eq!(
+            segs,
+            vec![
+                (1, vec![(100, 1)]),
+                (2, vec![(100, 3)]),
+                (3, vec![(200, 5)]),
+            ],
+            "intermediate F1=1 stays on segment 0; consecutive F1=2,3 on segment 1 deduplicate to F1=3"
+        );
+        assert_eq!(acc.rode_signals, 4);
+        assert_eq!(acc.merged_ops, 7);
+        assert_eq!(acc.feed.given, Some(3));
+        assert_eq!(order.lines[&1].ops.len(), 1, "stopped before readback Execute");
+
+        // Interleaved signals on distinct fences (F=1, G=1, F=2) must stay in separate ordered
+        // segments so G cannot complete before F=1 and F is never collapsed across G.
+        order.lines.get_mut(&1).unwrap().ops.clear();
+        order.lines.get_mut(&1).unwrap().ops.extend([
+            sig(&f1, 100, 1),
+            sig(&f2, 200, 1),
+            sig(&f1, 100, 2),
+            exec(6, 6),
+            sig(&f2, 200, 2),
+        ]);
+        let mut acc_interleaved = CoalescedExecute::new(
+            vec![5].into(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            sync::QueuedFeed { given: Some(5), covered: 10 },
+            false,
+        );
+        order.coalesce_execute(1, &[], None, Some(20), Some(999), &mut acc_interleaved, || {}, |_| false);
+        assert_eq!(&*acc_interleaved.cmds, &[5, 6]);
+        let interleaved_segs: Vec<(usize, Vec<(VkSemaphore, u64)>)> = acc_interleaved
+            .segments
+            .iter()
+            .map(|s| (s.cmd_end, s.signals.iter().map(|&(_, sem, v)| (sem, v)).collect()))
+            .collect();
+        assert_eq!(
+            interleaved_segs,
+            vec![
+                (1, vec![(100, 1)]),
+                (1, vec![(200, 1)]),
+                (1, vec![(100, 2)]),
+                (2, vec![(200, 2)]),
+            ],
+            "distinct-fence signals emit separate ordered segments and F=1..F=2 does not collapse across G=1"
+        );
+        assert_eq!(acc_interleaved.rode_signals, 4);
+        assert!(order.lines[&1].ops.is_empty());
+
+        // On an injected failed combined submit, recovery must replay segment signals in exact
+        // order (F=1, G=1, F=2, G=2) rather than folding F=2 ahead of G=1.
+        let mut fallback_sent = Vec::new();
+        let mut marked_on_err = Vec::new();
+        let mut tracked_on_err = Vec::new();
+        let mut next_point = 10_u64;
+        finish_execute_signals(
+            false,
+            &acc_interleaved.segments,
+            |sem, value| {
+                fallback_sent.push((sem, value));
+                let pt = next_point;
+                next_point += 1;
+                Ok(Some((99, pt)))
+            },
+            |fence, value| marked_on_err.push((fence.this() == &raw const f1, value)),
+            |fence, point| tracked_on_err.push((fence.this() == &raw const f1, point)),
+        );
+        assert_eq!(
+            fallback_sent,
+            vec![(100, 1), (200, 1), (100, 2), (200, 2)],
+            "failed submit fallback must preserve cross-fence signal order F=1, G=1, F=2, G=2"
+        );
+        assert_eq!(marked_on_err, vec![(true, 1), (false, 1), (true, 2), (false, 2)]);
+        assert_eq!(
+            tracked_on_err,
+            vec![
+                (true, Some((99, 10))),
+                (false, Some((99, 11))),
+                (true, Some((99, 12))),
+                (false, Some((99, 13))),
+            ]
+        );
+
+        // If a single fallback signal fails, it is neither marked submitted nor tracked, while
+        // other signals still run in order.
+        let mut partial_marked = Vec::new();
+        let mut partial_tracked = Vec::new();
+        finish_execute_signals(
+            false,
+            &acc_interleaved.segments,
+            |sem, value| if (sem, value) == (200, 1) { Err(-4) } else { Ok(Some((99, value))) },
+            |fence, value| partial_marked.push((fence.this() == &raw const f1, value)),
+            |fence, point| partial_tracked.push((fence.this() == &raw const f1, point)),
+        );
+        assert_eq!(partial_marked, vec![(true, 1), (true, 2), (false, 2)]);
+        assert_eq!(
+            partial_tracked,
+            vec![(true, Some((99, 1))), (true, Some((99, 2))), (false, Some((99, 2)))]
+        );
+
+        // On a successful combined submit, fallback_signal is never called and all signals are marked.
+        let mut ok_marked = Vec::new();
+        finish_execute_signals(
+            true,
+            &acc_interleaved.segments,
+            |_, _| panic!("fallback must not run on Ok submit"),
+            |fence, value| ok_marked.push((fence.this() == &raw const f1, value)),
+            |_, _| panic!("fallback track_fence must not run on Ok submit"),
+        );
+        assert_eq!(ok_marked, vec![(true, 1), (false, 1), (true, 2), (false, 2)]);
+
+        order.lines.get_mut(&1).unwrap().ops.clear();
+        order.lines.get_mut(&1).unwrap().ops.extend([
+            sig(&f1, 100, 1),
+            Pending::new(
+                vec![FenceWait { fence: fence::FenceRef::new(&raw const f2), sem: other_sem, value: 7 }],
+                None,
+                Op::Execute(vec![20].into()),
+            ),
+        ]);
+        let mut acc_wait = CoalescedExecute::new(
+            vec![10].into(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            sync::QueuedFeed { given: Some(1), covered: 10 },
+            false,
+        );
+        order.coalesce_execute(1, &[(other_sem, 7)], None, Some(20), Some(999), &mut acc_wait, || {}, |_| false);
+        assert_eq!(&*acc_wait.cmds, &[10, 20]);
+        assert_eq!(acc_wait.segments.len(), 2);
+        assert!(order.lines[&1].ops.is_empty(), "covered explicit waits join the batch in a new segment");
+
+        order.lines.get_mut(&1).unwrap().ops.clear();
+        order.lines.get_mut(&1).unwrap().ops.extend([
+            sig(&f1, 100, 1),
+            Pending::new(
+                Vec::new(),
+                Some(Hold::Memory(Gate::new(at_other, 3, 5, u64::MAX, true).unwrap())),
+                Op::Execute(vec![21].into()),
+            ),
+        ]);
+        let mut acc_x = CoalescedExecute::new(
+            vec![11].into(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            sync::QueuedFeed { given: Some(1), covered: 10 },
+            false,
+        );
+        order.coalesce_execute(1, &[(other_sem, 7)], None, Some(20), Some(999), &mut acc_x, || {}, |_| false);
+        assert_eq!(&*acc_x.cmds, &[11, 21]);
+        assert!(order.lines[&1].ops.is_empty(), "a covered cross-lane gate joins the batch without a barrier");
+
+        // When another queue waits on a signaled fence, stop right after taking that Signal so it wakes early.
+        order.lines.get_mut(&1).unwrap().ops.clear();
+        order.lines.get_mut(&1).unwrap().ops.extend([
+            sig(&f1, 100, 3),
+            exec(5, 5),
+        ]);
+        order.lines.insert(
+            2,
+            Line {
+                lane: 1,
+                ops: VecDeque::from([Pending::new(
+                    vec![FenceWait { fence: fence::FenceRef::new(&raw const f1), sem: 100, value: 3 }],
+                    None,
+                    Op::Execute(vec![9].into()),
+                )]),
+                busy: false,
+                in_flight_given: None,
+            },
+        );
+        let mut acc2 = CoalescedExecute::new(
+            vec![4].into(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            sync::QueuedFeed { given: Some(4), covered: 10 },
+            false,
+        );
+        order.coalesce_execute(1, &[], None, Some(20), Some(999), &mut acc2, || {}, |_| false);
+        assert_eq!(&*acc2.cmds, &[4]);
+        assert_eq!(acc2.segments[0].signals.iter().map(|&(_, s, v)| (s, v)).collect::<Vec<_>>(), [(100, 3)]);
+        assert_eq!(order.lines[&1].ops.len(), 1, "stopped after Signal waited on by another queue");
+
+        // Non-increasing signal or signal <= wait on the same semaphore stops coalescing.
+        order.lines.get_mut(&2).unwrap().ops.clear();
+        order.lines.get_mut(&1).unwrap().ops.clear();
+        order.lines.get_mut(&1).unwrap().ops.push_back(sig(&f1, 100, 3));
+        let mut acc3 = CoalescedExecute::new(
+            vec![6].into(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            sync::QueuedFeed { given: Some(6), covered: 10 },
+            false,
+        );
+        order.coalesce_execute(1, &[(100, 3)], None, Some(20), Some(999), &mut acc3, || {}, |_| false);
+        assert!(!acc3.has_signals(), "VUID-VkSubmitInfo2-semaphore-03881: signal <= wait must not ride");
+        assert_eq!(order.lines[&1].ops.len(), 1);
+    }
+
+    struct StopSamplingOnDrop(&'static str);
+    impl Drop for StopSamplingOnDrop {
+        fn drop(&mut self) {
+            let _ = crate::frame::stop_present_sampling(self.0);
+        }
+    }
+
+    #[test]
+    fn coalesce_execute_stops_at_all_boundary_conditions_and_counts_present_marks() {
+        let _guard = PRESENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        fn next_seq() -> u64 {
+            SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+        }
+
+        let _ = crate::frame::stop_present_sampling("queue-stop-paths");
+        assert!(crate::frame::start_present_sampling("queue-stop-paths", 1, 0, next_seq));
+        let _stop = StopSamplingOnDrop("queue-stop-paths");
+        let mark_a = crate::frame::present_boundary(2, 0).expect("mark_a");
+        // Advance boundary via a present call so mark_b != mark_a.
+        let call = crate::frame::PresentCall::enter().expect("enter");
+        drop(call);
+        let mark_b = crate::frame::present_boundary(1, 0).expect("mark_b");
+        assert_ne!(mark_a, mark_b);
+
+        let f1 = crate::object::Object::new(&RIDER_TABLE);
+        let src_handle = backend::NativeImageHandle {
+            image: 1,
+            format: crate::vk::ffi::VK_FORMAT_R8_UNORM,
+            width: 4,
+            height: 2,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            dimension: 3,
+        };
+        let dst_handle = backend::NativeImageHandle {
+            image: 2,
+            format: crate::vk::ffi::VK_FORMAT_A8_UNORM_KHR,
+            ..src_handle
+        };
+        let sub = backend::VkImageSubresourceLayers::single(backend::VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+        let region = backend::VkImageCopy2::whole(sub, sub, [4, 2, 1]);
+        let a8_copy = Arc::new(
+            list::a8_copy::Copy::for_test(Arc::new(()), Arc::new(()), src_handle, dst_handle, &[region])
+                .expect("valid A8/R8 region"),
+        );
+
+        let run_case = |label: &str, applying: u32, unapplied: Option<u64>, next_op: Pending| {
+            let mut order = Order { applying, given: 2, ..Order::default() };
+            if let Some(n) = unapplied {
+                order.mappings.asked = n;
+                order.mappings.unapplied.insert(n);
+            }
+            let mut matching = Pending::new(Vec::new(), None, Op::Execute(vec![2].into()));
+            matching.mark = Some(mark_a);
+            matching.given = 2;
+            order.lines.insert(
+                1,
+                Line {
+                    lane: 0,
+                    ops: VecDeque::from([matching, next_op]),
+                    busy: false,
+                    in_flight_given: None,
+                },
+            );
+            let mut acc = CoalescedExecute::new(
+                vec![1].into(),
+                Vec::new(),
+                Vec::new(),
+                Some(mark_a),
+                sync::QueuedFeed { given: Some(1), covered: 2 },
+                false,
+            );
+            order.coalesce_execute(1, &[], Some(mark_a), Some(20), Some(999), &mut acc, || {}, |_| false);
+            assert_eq!(&*acc.cmds, &[1, 2], "{label}: matching op coalesced");
+            assert_eq!(acc.counted_marks, 2, "{label}: counted both non-empty mark_a executes");
+            assert_eq!(order.lines[&1].ops.len(), 1, "{label}: stopped before boundary op");
+        };
+
+        // 1. Different PresentMark
+        let mut diff_mark = Pending::new(Vec::new(), None, Op::Execute(vec![3].into()));
+        diff_mark.mark = Some(mark_b);
+        run_case("front.mark != mark", 0, None, diff_mark);
+
+        // 2. Op::Present
+        run_case("Op::Present", 0, None, Pending::new(Vec::new(), None, Op::Present(Vec::new(), 0, None, 0, None)));
+
+        // 3. Op::Mappings
+        run_case("Op::Mappings", 0, None, Pending::new(Vec::new(), None, Op::Mappings(Box::new(|| {}))));
+
+        // 4. Uncovered front.waits
+        let mut uncovered = Pending::new(
+            vec![FenceWait { fence: fence::FenceRef::new(&raw const f1), sem: 500, value: 9 }],
+            None,
+            Op::Execute(vec![3].into()),
+        );
+        uncovered.mark = Some(mark_a);
+        run_case("uncovered waits", 0, None, uncovered);
+
+        // 5. front.dependencies.gpu_wait
+        let mut gpu_wait = Pending::new(Vec::new(), None, Op::Execute(vec![3].into()));
+        gpu_wait.mark = Some(mark_a);
+        gpu_wait.dependencies.gpu_wait = true;
+        run_case("dependencies.gpu_wait", 0, None, gpu_wait);
+
+        // 6. held_for_apply (applying > 0 && gpu_wait)
+        let mut held_apply = Pending::new(Vec::new(), None, Op::Execute(vec![3].into()));
+        held_apply.mark = Some(mark_a);
+        held_apply.dependencies.gpu_wait = true;
+        run_case("held_for_apply", 1, None, held_apply);
+
+        // 7. Hold::A8Copy
+        let mut a8 = Pending::new(Vec::new(), Some(Hold::A8Copy(a8_copy)), Op::Execute(vec![3].into()));
+        a8.mark = Some(mark_a);
+        run_case("Hold::A8Copy", 0, None, a8);
+
+        // 8. Unpassed mapping barrier (front.after >= unapplied)
+        let mut after_map = Pending::new(Vec::new(), None, Op::Execute(vec![3].into()));
+        after_map.mark = Some(mark_a);
+        after_map.after = 1;
+        run_case("unpassed mappings.after", 0, Some(1), after_map);
+    }
+
+    #[test]
+    fn dispatch_execute_coalesces_present_marks_and_sends_once_without_vulkan() {
+        let _guard = PRESENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        fn next_seq() -> u64 {
+            SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+        }
+
+        let _ = crate::frame::stop_present_sampling("drain-coalesce-marks");
+        assert!(crate::frame::start_present_sampling("drain-coalesce-marks", 1, 0, next_seq));
+        let _stop = StopSamplingOnDrop("drain-coalesce-marks");
+        let mark = crate::frame::present_boundary(3, 0).expect("sampled mark");
+        let mut call = crate::frame::PresentCall::enter().expect("enter call");
+        let attempt = call.queued().expect("queued").begin(0).expect("begin attempt");
+        drop(attempt);
+        drop(call);
+        let mark_next = crate::frame::present_boundary(1, 0).expect("next boundary mark");
+        assert_ne!(mark, mark_next);
+
+        let mut local = Order { given: 4, ..Order::default() };
+        let mut ops = VecDeque::new();
+        for (i, cmd) in [101_usize, 102, 103].into_iter().enumerate() {
+            let mut p = Pending::new(Vec::new(), None, Op::Execute(vec![cmd].into()));
+            p.mark = Some(mark);
+            p.given = (i + 1) as u64;
+            ops.push_back(p);
+        }
+        let mut p_next = Pending::new(Vec::new(), None, Op::Execute(vec![104].into()));
+        p_next.mark = Some(mark_next);
+        p_next.given = 4;
+        ops.push_back(p_next);
+        local.lines.insert(
+            1,
+            Line {
+                lane: 0,
+                ops,
+                busy: false,
+                in_flight_given: None,
+            },
+        );
+
+        let mut sends: Vec<(Option<crate::frame::PresentMark>, Vec<VkCommandBuffer>, u64)> = Vec::new();
+        while let Some((popped, feed)) = local.pop(1, || {}) {
+            let Pending { dependencies, op, mark: op_mark, .. } = popped;
+            let Op::Execute(cmds) = op else {
+                panic!("expected Op::Execute");
+            };
+            dispatch_execute(
+                &mut local,
+                1,
+                cmds,
+                &[],
+                Vec::new(),
+                dependencies,
+                op_mark,
+                feed,
+                false,
+                false,
+                Some(20),
+                Some(999),
+                || {},
+                |_| false,
+                |order, acc| {
+                    sends.push((op_mark, acc.cmds.to_vec(), acc.counted_marks));
+                    if let Some(m) = op_mark {
+                        assert!(crate::frame::record_title_submission(m, true, None));
+                    }
+                    order
+                },
+            );
+        }
+
+        assert_eq!(
+            sends,
+            vec![
+                (Some(mark), vec![101, 102, 103], 3),
+                (Some(mark_next), vec![104], 1),
+            ],
+            "three marked executes must coalesce into exactly one send before the next PresentMark"
+        );
+        // The single send callback above completed `mark` (after coalescing released the 2 extra
+        // counts), so the sample drains once without any separate completion or Vulkan init.
+        let drained = crate::frame::drain_present_samples("drain-coalesce-marks").expect("samples");
+        assert_eq!(drained.samples.len(), 1);
+
+        // When `has_gpu_wait` is true, a single trailing Signal still rides while a later Execute
+        // stays in its own separate send.
+        let f1 = crate::object::Object::new(&RIDER_TABLE);
+        let mut first = Pending::new(Vec::new(), None, Op::Execute(vec![201].into()));
+        first.dependencies.gpu_wait = true;
+        local.lines.get_mut(&1).unwrap().ops.extend([
+            first,
+            Pending::new(Vec::new(), None, Op::Signal { fence: fence::FenceRef::new(&raw const f1), sem: 300, value: 1 }),
+            Pending::new(Vec::new(), None, Op::Execute(vec![202].into())),
+        ]);
+        let mut gpu_wait_sends: Vec<(Vec<VkCommandBuffer>, Vec<(VkSemaphore, u64)>)> = Vec::new();
+        while let Some((popped, feed)) = local.pop(1, || {}) {
+            let Pending { dependencies, op, mark: op_mark, .. } = popped;
+            let Op::Execute(cmds) = op else {
+                panic!("expected Op::Execute (Signal must ride the first send)");
+            };
+            dispatch_execute(
+                &mut local,
+                1,
+                cmds,
+                &[],
+                Vec::new(),
+                dependencies,
+                op_mark,
+                feed,
+                false,
+                false,
+                Some(20),
+                Some(999),
+                || {},
+                |_| false,
+                |order, acc| {
+                    let sigs = acc.segments.iter().flat_map(|s| s.signals.iter().map(|&(_, sem, v)| (sem, v))).collect();
+                    gpu_wait_sends.push((acc.cmds.to_vec(), sigs));
+                    order
+                },
+            );
+        }
+        assert_eq!(
+            gpu_wait_sends,
+            vec![
+                (vec![201], vec![(300, 1)]),
+                (vec![202], vec![]),
+            ],
+            "gpu_wait fallback takes one rider without merging the following Execute"
+        );
+    }
+
+    #[cfg(feature = "frame-work")]
+    #[test]
+    fn dispatch_execute_saves_one_frame_work_recording_for_three_coalesced_executes() {
+        let _guard = PRESENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        fn next_seq() -> u64 {
+            SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+        }
+
+        let _ = crate::frame::stop_present_sampling("frame-work-coalesce");
+        assert!(crate::frame::start_present_sampling("frame-work-coalesce", 1, 0, next_seq));
+        let _stop = StopSamplingOnDrop("frame-work-coalesce");
+        let mark = crate::frame::present_boundary(3, 0).expect("sampled mark");
+
+        let dir = tempfile::tempdir().expect("tempdir for frame-work capture");
+        crate::d3d12x::work::start(dir.path(), "1", false).expect("start frame-work session");
+        crate::d3d12x::work::seed_selected_frame_for_test(mark, 3);
+
+        let mut local = Order { given: 3, ..Order::default() };
+        let mut ops = VecDeque::new();
+        for (i, cmd) in [101_usize, 102, 103].into_iter().enumerate() {
+            let mut p = Pending::new(Vec::new(), None, Op::Execute(vec![cmd].into()));
+            p.mark = Some(mark);
+            p.given = (i + 1) as u64;
+            ops.push_back(p);
+        }
+        local.lines.insert(
+            1,
+            Line {
+                lane: 0,
+                ops,
+                busy: false,
+                in_flight_given: None,
+            },
+        );
+
+        let mut physical_sends = 0usize;
+        while let Some((popped, feed)) = local.pop(1, || {}) {
+            let Pending { dependencies, op, mark: op_mark, .. } = popped;
+            let Op::Execute(cmds) = op else {
+                panic!("expected Op::Execute");
+            };
+            dispatch_execute(
+                &mut local,
+                1,
+                cmds,
+                &[],
+                Vec::new(),
+                dependencies,
+                op_mark,
+                feed,
+                false,
+                false,
+                Some(20),
+                Some(999),
+                || {},
+                |_| false,
+                |order, acc| {
+                    physical_sends += 1;
+                    let cmd_infos: Vec<_> = acc
+                        .cmds
+                        .iter()
+                        .map(|&cmd| crate::vk::ffi::VkCommandBufferSubmitInfo::command(cmd))
+                        .collect();
+                    let sub = crate::vk::Submission { cmds: &cmd_infos, waits: &[], signals: &[] };
+                    if let Some(m) = op_mark {
+                        crate::d3d12x::work::submitted(m, 0, &[sub], true);
+                        assert!(crate::frame::record_title_submission(m, true, None));
+                    }
+                    order
+                },
+            );
+        }
+
+        assert_eq!(physical_sends, 1, "three marked executes must coalesce into one physical submit");
+        crate::d3d12x::work::finish_present_for_test(mark);
+        crate::d3d12x::work::drain().expect("frame-work writer must save 1 of 1 requested frames");
+
+        let saved = dir.path().join("frame-000001.pvwork");
+        let (number, boundary, steps, submits) = crate::d3d12x::work::read_saved_summary_for_test(&saved);
+        assert_eq!(number, 1);
+        assert_eq!(boundary, mark.boundary());
+        assert_eq!(steps, 3, "all three original execute steps remain recorded");
+        assert_eq!(submits, vec![vec![3]], "trace records one physical submit with three command buffers");
     }
 }

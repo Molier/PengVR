@@ -21,10 +21,32 @@ pub struct NativeLoadedImage {
     pub size_of_image: usize,
     pub info: ImageInfo,
     header_size: usize,
-    functions: Option<usize>,
+    reservation: Reservation,
 }
 
 impl NativeLoadedImage {
+    pub fn promote_code_pages(&self) {
+        use object::pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE};
+        const LARGE_PAGE: usize = 2 << 20;
+        let mask = (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE).0;
+        for section in &self.info.sections {
+            if section.characteristics & mask != IMAGE_SCN_MEM_EXECUTE.0 {
+                continue;
+            }
+            let offset = section.rva as usize;
+            let bytes = section.file_size.min(section.virtual_size) as usize;
+            if offset + bytes > self.size_of_image {
+                continue;
+            }
+            let at = self.reservation.0 + offset;
+            let start = at.next_multiple_of(LARGE_PAGE);
+            let end = (at + bytes) / LARGE_PAGE * LARGE_PAGE;
+            if start < end {
+                unsafe { libc::madvise(start as *mut c_void, end - start, libc::MADV_COLLAPSE) };
+            }
+        }
+    }
+
     fn export(&self, symbol: &ImportSymbol) -> Option<Result<usize, String>> {
         let found = self.info.exports.iter().find(|e| match symbol {
             ImportSymbol::Name { name, .. } => e.name.as_deref() == Some(name.as_str()),
@@ -45,6 +67,7 @@ pub struct NativeTitle {
 }
 
 struct Mapped {
+    version: Option<String>,
     name: String,
     base: usize,
     size: usize,
@@ -231,31 +254,32 @@ unsafe fn map_bytes(
             usize::try_from(info.stack_reserve).unwrap_or(usize::MAX),
         );
     }
-    let image_base = map_image_at_base(data, &info, &pe)?;
+    let reservation = map_image_at_base(data, &info, &pe)?;
+    let base = reservation.0;
+    let image_base = base as *mut u8;
+    apply_relocations(image_base, &info, &pe)?;
     pengvin_win32::loader::set_modules(&Registry);
-    if exe {
-        MAIN.store(image_base as usize, Ordering::Release);
-    }
-    if image_base as u64 != info.image_base {
-        apply_relocations(image_base, &info, &pe)?;
-    }
-    let base = image_base as usize;
     // SAFETY: mapped and relocated above; it stays mapped until dropped, which removes it.
-    let functions = unsafe { crate::seh::table::add_image(base, info.size_of_image as usize, &name) };
+    let _ = unsafe { crate::seh::table::add_image(base, info.size_of_image as usize, &name) };
+    let version = if exe { None } else { pengvin_win32::version::file_version(data) };
     MODULES.lock().unwrap_or_else(|e| e.into_inner()).push(Mapped {
+        version,
         name: name.clone(),
         base,
         size: info.size_of_image as usize,
         entry: info.entry_rva,
         exports: info.exports.clone(),
     });
+    if exe {
+        MAIN.store(base, Ordering::Release);
+    }
     Ok(NativeLoadedImage {
         name,
         image_base,
         size_of_image: info.size_of_image as usize,
         header_size: pe.nt_headers().optional_header.size_of_headers.get(LE) as usize,
         info,
-        functions,
+        reservation,
     })
 }
 
@@ -267,13 +291,17 @@ unsafe fn map_one(path: &Path, late: Option<&dyn ImportResolver>) -> Result<Nati
     if late.is_some_and(|resolver| !resolver.accepts_late_image(&data)) {
         bail!("{}: unsupported library version", path.display());
     }
-    let info = pengvin_pe::ImageInfo::parse(&data)?;
+    unsafe { map_file(path, &data) }
+}
+
+unsafe fn map_file(path: &Path, data: &[u8]) -> Result<NativeLoadedImage> {
+    let info = pengvin_pe::ImageInfo::parse(data)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     // SAFETY: the caller's contract.
-    unsafe { map_bytes(name, &data, info, None) }
+    unsafe { map_bytes(name, data, info, None) }
 }
 
 fn find_in(dir: &Path, dll: &str) -> Option<PathBuf> {
@@ -288,9 +316,9 @@ fn find_in(dir: &Path, dll: &str) -> Option<PathBuf> {
 
 /// # Safety
 /// Nothing else is mapped where the images go; the images stay mapped for the process.
-pub unsafe fn map_native_title(exe: &Path, wanted: &dyn Fn(&str) -> bool) -> Result<NativeTitle> {
+pub unsafe fn map_native_title(exe: &Path, bytes: &[u8], wanted: &dyn Fn(&str) -> bool) -> Result<NativeTitle> {
     // SAFETY: the caller's contract.
-    let main = unsafe { map_one(exe, None)? };
+    let main = unsafe { map_file(exe, bytes)? };
     let dir = exe.parent().unwrap_or(Path::new("."));
     let mut dlls = Vec::new();
     let mut seen = HashSet::new();
@@ -318,13 +346,7 @@ unsafe fn map_imports(
         };
         // SAFETY: as above.
         let dll = unsafe { map_one(&path, None)? };
-        let base = dll.image_base as usize;
-        let imports = dll.info.clone();
-        // SAFETY: as above.
-        if let Err(err) = unsafe { map_imports(&imports, dir, wanted, seen, dlls) } {
-            forget_mapped_bases(&[base]);
-            return Err(err);
-        }
+        unsafe { map_imports(&dll.info, dir, wanted, seen, dlls)? };
         dlls.push(dll);
     }
     Ok(())
@@ -434,6 +456,10 @@ impl ImportResolver for MappedDlls<'_> {
             None => Resolution::Missing,
         }
     }
+}
+
+pub fn module_version(base: usize) -> Option<String> {
+    MODULES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|m| m.base == base)?.version.clone()
 }
 
 fn mapped_named(file: &str) -> Option<usize> {
@@ -686,88 +712,49 @@ pub unsafe fn load_late_as(
             for (idx, item) in pending.into_iter().enumerate() {
                 let late = (idx == last_idx).then_some(first);
                 // SAFETY: the loader maps where nothing is; the images stay mapped for the process.
-                match unsafe { map_bytes(item.name, &item.data, item.info, late) } {
-                    Ok(img) => new.push(img),
-                    Err(err) => {
-                        let bases: Vec<usize> = new.iter().map(|d| d.image_base as usize).collect();
-                        forget_mapped_bases(&bases);
-                        return Err(err);
-                    }
-                }
+                new.push(unsafe { map_bytes(item.name, &item.data, item.info, late)? });
             }
         } else {
-            // SAFETY: the loader maps where nothing is; the images stay mapped for the process.
             let image = unsafe { map_one(&path, Some(first))? };
-            // SAFETY: as above.
-            if let Err(err) = unsafe { map_imports(&image.info, dir, wanted, &mut seen, &mut new) } {
-                let mut bases: Vec<usize> = new.iter().map(|d| d.image_base as usize).collect();
-                bases.push(image.image_base as usize);
-                forget_mapped_bases(&bases);
-                return Err(err);
-            }
+            unsafe { map_imports(&image.info, dir, wanted, &mut seen, &mut new)? };
             new.push(image);
         }
         let resolver = MappedDlls { inner: first };
-        let bound = (|| -> Result<Vec<LateDll>> {
-            let mut loaded = Vec::new();
-            for dll in &new {
-                // SAFETY: mapped at `image_base` as `info` describes, not yet protected.
-                let bound = unsafe { resolve_imports(dll.image_base, &dll.info, &resolver, false)? };
-                // SAFETY: bound and still writable; none of its code has run.
-                unsafe { crate::teb_peb::add_image(dll.image_base as usize, &dll.info)? };
-                // Recorded before DllMain below: mods (ViceHook) read their own
-                // path in DllMain via GetModuleFileName and assume success.
-                pengvin_win32::loader::register_module_path(
-                    dll.image_base as usize,
-                    path_of(&dll.name),
-                );
-                // SAFETY: bound and still writable; none of its code has run.
-                unsafe { crate::console_insn::patch_image(dll.image_base as usize, &dll.info) };
-                unsafe {
-                    crate::counter_polls::pace_if_asked(&dll.name, dll.image_base as usize, &dll.info)
-                };
-                apply_section_protections(dll.image_base, &dll.info, dll.header_size)?;
-                loaded.push(LateDll { name: dll.name.clone(), base: dll.image_base as usize, bound });
-            }
-            Ok(loaded)
-        })();
-        let loaded = match bound {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                let bases: Vec<usize> = new.iter().map(|d| d.image_base as usize).collect();
-                forget_mapped_bases(&bases);
-                return Err(err);
-            }
-        };
-        let entries: Vec<(String, usize, u32)> =
-            new.iter().map(|d| (d.name.clone(), d.image_base as usize, d.info.entry_rva)).collect();
-        new.into_iter().for_each(std::mem::forget);
-        for (i, (name, base, entry_rva)) in entries.iter().enumerate() {
-            crate::teb_peb::run_module_tls_callbacks(*base, crate::teb_peb::DLL_PROCESS_ATTACH);
-            if *entry_rva != 0 {
+        let mut loaded = Vec::new();
+        for dll in &new {
+            // SAFETY: mapped at `image_base` as `info` describes, not yet protected.
+            let bound = unsafe { resolve_imports(dll.image_base, &dll.info, &resolver, false)? };
+            // SAFETY: bound and still writable; none of its code has run.
+            unsafe { crate::teb_peb::add_image(dll.image_base as usize, &dll.info)? };
+            // Recorded before DllMain below: mods (ViceHook) read their own
+            // path in DllMain via GetModuleFileName and assume success.
+            pengvin_win32::loader::register_module_path(
+                dll.image_base as usize,
+                path_of(&dll.name),
+            );
+            // SAFETY: bound and still writable; none of its code has run.
+            unsafe { crate::console_insn::patch_image(dll.image_base as usize, &dll.info) };
+            unsafe {
+                crate::counter_polls::pace_if_asked(&dll.name, dll.image_base as usize, &dll.info)
+            };
+            apply_section_protections(dll.image_base, &dll.info, dll.header_size)?;
+            loaded.push(LateDll { name: dll.name.clone(), base: dll.image_base as usize, bound });
+        }
+        for dll in new {
+            let base = dll.image_base as usize;
+            crate::teb_peb::run_module_tls_callbacks(base, crate::teb_peb::DLL_PROCESS_ATTACH);
+            if dll.info.entry_rva != 0 {
                 // SAFETY: the DLL's entry point, its imports bound; `reserved` null as for a DLL
                 // loaded by `LoadLibrary`.
                 let dll_main: extern "win64" fn(usize, u32, usize) -> i32 =
-                    unsafe { std::mem::transmute(base + *entry_rva as usize) };
-                if dll_main(*base, crate::teb_peb::DLL_PROCESS_ATTACH, 0) == 0 {
-                    // Partial attach is intended: entries before `i` stay
-                    // mapped and attached (an ASI core whose plugin refused
-                    // remains usable by a later load), only the refused
-                    // image and its never-attached tail are rolled back.
-                    let refused: Vec<usize> = entries[i..].iter().map(|e| e.1).collect();
-                    for &base in &refused {
-                        forget_loaded(base);
-                        let _ = pengvin_linux::mem::release(base);
-                    }
-                    MODULES
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|m| !refused.contains(&m.base));
+                    unsafe { std::mem::transmute(base + dll.info.entry_rva as usize) };
+                if dll_main(base, crate::teb_peb::DLL_PROCESS_ATTACH, 0) == 0 {
                     pengvin_win32::thread::set_last_error(ERROR_DLL_INIT_FAILED);
-                    bail!("{name}'s DllMain refused DLL_PROCESS_ATTACH");
+                    bail!("{}'s DllMain refused DLL_PROCESS_ATTACH", dll.name);
                 }
             }
-            crate::teb_peb::module_attached(*base);
+            crate::teb_peb::module_attached(base);
+            std::mem::forget(dll.reservation);
         }
         let base = loaded.last().map_or(0, |d| d.base);
         Ok(Some((base, loaded)))
@@ -777,6 +764,7 @@ pub unsafe fn load_late_as(
 /// Forget a mapped image's loader registrations (PEB list and module table).
 /// The reservation itself is released separately (`mem::release`).
 pub(crate) fn forget_loaded(base: usize) {
+    let _ = MAIN.compare_exchange(base, 0, Ordering::AcqRel, Ordering::Acquire);
     crate::teb_peb::forget_image(base);
     crate::seh::table::remove_base(base);
     pengvin_win32::loader::forget_module_path(base);
@@ -786,21 +774,17 @@ pub(crate) fn forget_loaded(base: usize) {
         .retain(|m| m.base != base);
 }
 
-/// Drop the loader registrations of a newly mapped batch whose owned
-/// `NativeLoadedImage`s are about to fall out of scope; their `Drop` removes
-/// the SEH tables and releases the reservations.
-fn forget_mapped_bases(bases: &[usize]) {
-    for &base in bases {
-        crate::teb_peb::forget_image(base);
-        pengvin_win32::loader::forget_module_path(base);
+#[derive(Debug)]
+struct Reservation(usize);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        forget_loaded(self.0);
+        let _ = mem::release(self.0);
     }
-    MODULES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|m| !bases.contains(&m.base));
 }
 
-fn map_image_at_base(_data: &[u8], info: &ImageInfo, pe: &PeFile64<'_>) -> Result<*mut u8> {
+fn map_image_at_base(data: &[u8], info: &ImageInfo, pe: &PeFile64<'_>) -> Result<Reservation> {
     let preferred = info.image_base as usize;
     let size = info.size_of_image as usize;
     let reserved = size.next_multiple_of(IMAGE_GRANULARITY);
@@ -817,40 +801,29 @@ fn map_image_at_base(_data: &[u8], info: &ImageInfo, pe: &PeFile64<'_>) -> Resul
         }
     };
 
-    if let Err(why) = mem::commit(base, size, Access::ReadWrite) {
-        let _ = mem::release(base);
-        bail!("failed to commit image at base 0x{:x}: {why}", base);
-    }
+    let reservation = Reservation(base);
+    mem::commit(base, size, Access::ReadWrite)
+        .map_err(|why| anyhow::anyhow!("failed to commit image at base {base:#x}: {why}"))?;
 
     let header_size = pe
         .nt_headers()
         .optional_header
         .size_of_headers
         .get(LE) as usize;
-    if header_size > 0 {
-        let base_ptr = base as *mut u8;
-        unsafe {
-            std::ptr::copy_nonoverlapping(_data.as_ptr(), base_ptr, header_size);
-        }
-    }
-
-    let base_ptr = base as *mut u8;
+    let image = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, size) };
+    image.get_mut(..header_size).context("headers exceed the image")?
+        .copy_from_slice(data.get(..header_size).context("truncated headers")?);
     for section in pe.sections() {
-        let section_data = section.data().map_err(PeError::from)?;
-        let section_header = section.pe_section();
-        let section_rva = section_header.virtual_address.get(LE);
-        let section_virtual_size = section_header.virtual_size.get(LE);
-        let dest = unsafe { base_ptr.add(section_rva as usize) };
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                section_data.as_ptr(),
-                dest,
-                section_data.len().min(section_virtual_size as usize),
-            );
+        let bytes = section.data().map_err(PeError::from)?;
+        let header = section.pe_section();
+        let start = header.virtual_address.get(LE) as usize;
+        let count = bytes.len().min(header.virtual_size.get(LE) as usize);
+        if count != 0 {
+            image.get_mut(start..start + count).context("section exceeds the image")?
+                .copy_from_slice(&bytes[..count]);
         }
     }
-
-    Ok(base_ptr)
+    Ok(reservation)
 }
 
 fn apply_section_protections(base: *mut u8, info: &ImageInfo, header_size: usize) -> Result<()> {
@@ -955,16 +928,6 @@ unsafe fn relocate(base: *mut u8, blocks: &[u8], delta: i64) {
     }
 }
 
-impl Drop for NativeLoadedImage {
-    fn drop(&mut self) {
-        if let Some(slot) = self.functions {
-            crate::seh::table::remove_image(slot);
-        }
-        let base = self.image_base as usize;
-        let _ = mem::release(base);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,7 +954,7 @@ mod tests {
                 forward: Some(forward.to_owned()),
             }]),
             header_size: 0,
-            functions: None,
+            reservation: Reservation(0),
         })
     }
 
@@ -1376,6 +1339,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Mapped {
+                version: None,
                 name: "narrow_lookup_test.dll".to_owned(),
                 base,
                 size: image.len(),
@@ -1427,6 +1391,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Mapped {
+                version: None,
                 name: name.to_owned(),
                 base,
                 size,
@@ -1444,5 +1409,114 @@ mod tests {
         assert_eq!(mapped_named(name), None);
         assert!(crate::seh::table::find(base as u64 + 0x150).is_none());
         assert!(pengvin_win32::loader::module_path(base).is_none());
+    }
+
+    #[test]
+    fn load_late_non_strict_rolls_back_mapped_root_when_dependency_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_file = "rollback_nonstrict_root.asi";
+        let dep_file = "rollback_corrupt_dep.dll";
+        std::fs::write(
+            dir.path().join(root_file),
+            minimal_pe_with_import(dep_file, "MissingFn"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(dep_file), b"not a valid PE image").unwrap();
+
+        let err = unsafe { load_late(root_file, dir.path(), &|_| true, &Nothing, false) }
+            .expect_err("corrupt dependency must fail non-strict load_late");
+        let _ = err;
+        assert_eq!(
+            mapped_named(root_file),
+            None,
+            "root image must be removed from MODULES on non-strict map_imports failure"
+        );
+        assert_eq!(mapped_named(dep_file), None);
+    }
+
+    #[test]
+    fn load_late_non_strict_rolls_back_intermediate_dependency_when_leaf_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_file = "rollback_chain_root.asi";
+        let mid_file = "rollback_chain_mid.dll";
+        let leaf_file = "rollback_chain_leaf.dll";
+
+        let mut root_bytes = minimal_pe_with_import(mid_file, "MidFn");
+        let mut mid_bytes =
+            minimal_pe_with_import_and_export(leaf_file, "LeafFn", mid_file, "MidFn");
+        root_bytes[0xb0..0xb8].copy_from_slice(&0x1_8400_0000u64.to_le_bytes());
+        mid_bytes[0xb0..0xb8].copy_from_slice(&0x1_8500_0000u64.to_le_bytes());
+        std::fs::write(dir.path().join(root_file), &root_bytes).unwrap();
+        std::fs::write(dir.path().join(mid_file), &mid_bytes).unwrap();
+        std::fs::write(dir.path().join(leaf_file), b"not a valid PE leaf").unwrap();
+
+        let _err = unsafe { load_late(root_file, dir.path(), &|_| true, &Nothing, false) }
+            .expect_err("corrupt leaf dependency must fail non-strict load_late");
+        assert_eq!(mapped_named(root_file), None, "root image must be rolled back");
+        assert_eq!(
+            mapped_named(mid_file),
+            None,
+            "intermediate dependency must be rolled back from MODULES when recursive map_imports fails"
+        );
+        assert_eq!(mapped_named(leaf_file), None);
+    }
+
+    #[test]
+    fn map_bytes_does_not_publish_main_when_relocation_fails() {
+        let mut exe_bytes = minimal_pe_with_import("unused_reloc.dll", "UnusedFn");
+        // Clear IMAGE_FILE_DLL (0x2000) in COFF Characteristics (0x84 + 18 = 0x96).
+        let chars = u16::from_le_bytes(exe_bytes[0x96..0x98].try_into().unwrap()) & !0x2000;
+        exe_bytes[0x96..0x98].copy_from_slice(&chars.to_le_bytes());
+        // Occupy the preferred ImageBase so map_image_at_base relocates elsewhere, and
+        // truncate NumberOfRvaAndSizes (0x98 + 108 = 0x104) to 2 so data directory 5 is
+        // absent and apply_relocations fails after mapping.
+        let preferred = 0x1_8600_0000usize;
+        let blocker =
+            mem::reserve(Place::At(preferred), IMAGE_GRANULARITY, IMAGE_GRANULARITY, Owner::Ours)
+                .expect("reserve blocker at preferred base");
+        exe_bytes[0xb0..0xb8].copy_from_slice(&(preferred as u64).to_le_bytes());
+        exe_bytes[0x104..0x108].copy_from_slice(&2u32.to_le_bytes());
+
+        let prev_main = MAIN.swap(0, Ordering::AcqRel);
+        let info = pengvin_pe::ImageInfo::parse(&exe_bytes).unwrap();
+        let res = unsafe { map_bytes("failed_reloc.exe".into(), &exe_bytes, info, None) };
+        let published = MAIN.swap(prev_main, Ordering::AcqRel);
+        let _ = mem::release(blocker);
+        assert!(res.is_err(), "relocation without base-relocation directory must fail");
+        assert_eq!(published, 0, "MAIN must not be published when apply_relocations fails");
+    }
+
+    #[test]
+    fn load_late_rolls_back_all_mapped_images_when_setup_loop_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_file = "rollback_setup_root.asi";
+        let dep_file = "rollback_setup_dep.dll";
+        let mut root_bytes = minimal_pe_with_import(dep_file, "HelperFn");
+        let mut dep_bytes =
+            minimal_pe_with_import_and_export("unused_ext.dll", "ExtFn", dep_file, "HelperFn");
+        // Give each minimal DLL a distinct preferred ImageBase so both map without relocations.
+        root_bytes[0xb0..0xb8].copy_from_slice(&0x1_8200_0000u64.to_le_bytes());
+        dep_bytes[0xb0..0xb8].copy_from_slice(&0x1_8300_0000u64.to_le_bytes());
+        std::fs::write(dir.path().join(root_file), &root_bytes).unwrap();
+        std::fs::write(dir.path().join(dep_file), &dep_bytes).unwrap();
+
+        // Without set_up_process(), teb_peb::add_image() fails inside the setup loop after both
+        // images have been mapped into MODULES; rollback must clean up every mapped entry.
+        let err = unsafe { load_late(root_file, dir.path(), &|_| true, &Nothing, false) }
+            .expect_err("uninitialized native process must fail setup loop");
+        assert!(
+            format!("{err:#}").contains("set_up_process"),
+            "expected teb_peb::add_image failure, got: {err:#}"
+        );
+        assert_eq!(
+            mapped_named(root_file),
+            None,
+            "root image must not remain dangling in MODULES after setup failure"
+        );
+        assert_eq!(
+            mapped_named(dep_file),
+            None,
+            "dependency image must not remain dangling in MODULES after setup failure"
+        );
     }
 }

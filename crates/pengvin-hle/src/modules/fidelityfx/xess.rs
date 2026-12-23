@@ -7,7 +7,7 @@ use pengvin_gpu::{
     external::xess::{self, View},
     vk::VkContext,
 };
-use pengvin_loader::resolution::Fsr4Preset;
+use pengvin_game::resolution::Fsr4Preset;
 use pengvin_probe::Mutex;
 use std::{
     collections::BTreeMap,
@@ -38,6 +38,10 @@ pub(super) fn offer(dir: &Path, quality: Fsr4Preset) -> Result<(), String> {
         .map_err(|_request| "XeSS already requested")?;
     xess::offer();
     Ok(())
+}
+
+pub fn available() -> bool {
+    API.get().is_some()
 }
 
 pub(crate) fn requested() -> bool {
@@ -276,6 +280,7 @@ extern "win64" fn ffxCreateContext(
     if context.is_null() || desc.is_null() || unsafe { (*desc).kind } != CREATE_UPSCALE {
         return PARAMETER;
     }
+    super::collect_detached();
     match create(api, unsafe { &*desc.cast::<CreateUpscale>() }, api.preset) {
         Ok(state) => {
             let handle = state.handle;
@@ -308,11 +313,19 @@ extern "win64" fn ffxDestroyContext(context: *mut usize, _memory: usize) -> u32 
     let Some(mut old) = live.take() else {
         return PARAMETER;
     };
+    drop(live);
     pengvin_gpu::external::finish_submitted();
-    let code = unsafe { (api.destroy)(*handle) };
-    old.handle = 0;
+    let code = if Arc::strong_count(&old.lifetime) == 1 {
+        let code = unsafe { (api.destroy)(old.handle) };
+        old.handle = 0;
+        tracing::info!(code, frames = old.frames, "XeSS: context destroyed");
+        code
+    } else {
+        super::detach([super::Retired::Xess(old)]);
+        0
+    };
     *handle = 0;
-    tracing::info!(code, frames = old.frames, "XeSS: context destroyed");
+    super::collect_detached();
     if CONTEXTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -329,6 +342,7 @@ fn dispatch(
     ctx: &mut Context,
     d: &DispatchUpscale,
 ) -> Result<(), String> {
+    let reset = ctx.frames == 0 || d.settings[4] & 255 != 0;
     let resource = |i: usize| d.resources[i].resource.cast_const();
     if ctx.velocity != Some(d.motion_scale) {
         let [x, y] = d.motion_scale;
@@ -359,21 +373,21 @@ fn dispatch(
                 output,
                 jitter: d.jitter,
                 exposure_scale: 1.0,
-                reset: u32::from(ctx.frames == 0 || d.settings[4] & 255 != 0),
+                reset: u32::from(reset),
                 input: d.render_size,
                 ..Execute::default()
             };
             pengvin_gpu::external::hold_upscaler(cmd, &ctx.lifetime);
             check("xessVKExecute", unsafe {
-                (api.execute)(handle, cmd, &exec)
+                (api.execute)(handle, pengvin_gpu::vk::tape::driver(cmd), &exec)
             })
         },
-        |cmd, depth, motion| super::prepare_generation(d, ctx.flags, cmd, depth, motion),
+        |cmd, depth, motion| super::prepare_generation(d, ctx.flags, reset, cmd, depth, motion),
     )?;
     if ctx.frames == 0
         || pengvin_gpu::upscaler::dispatch().provider() != pengvin_gpu::upscaler::Provider::Xess
     {
-        pengvin_gpu::upscaler::xess(&api.version, ctx.preset);
+        pengvin_gpu::upscaler::xess(&api.version, ctx.preset.short_name());
     }
     if ctx.frames == 0 {
         tracing::info!(render=?d.render_size,output=?ctx.output,"XeSS: first xessVKExecute on the title command buffer");
@@ -383,6 +397,7 @@ fn dispatch(
 }
 
 extern "win64" fn ffxDispatch(context: *const usize, desc: *const Header) -> u32 {
+    super::collect_detached();
     let result = dispatch_context(context, desc);
     if result != OK {
         pengvin_gpu::upscaler::destroyed();

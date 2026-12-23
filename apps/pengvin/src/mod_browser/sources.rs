@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use pengvin_core::paths;
-use pengvin_loader::mods::abi_refusal;
+use pengvin_runtime::mods::packages::Manifest;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CATALOG_FILE, Catalog, CatalogMod, GITHUB_REPOSITORY, GTAHUB_REPOSITORY, RADICLE_RID, SourceKind, git_output,
+    CATALOG_FILE, Catalog, CatalogMod, GTAHUB_REPOSITORY, RADICLE_RID, SourceKind, git_output,
     git_run, is_safe_relative, is_safe_segment,
 };
 
@@ -401,17 +401,16 @@ impl SourceLink {
         }
     }
 
-    /// Whether this is the built-in PengVIn repository, which the browser already lists.
+    /// Only the built-in catalog ref is already listed. Other refs use their own checkout.
     pub fn is_builtin(&self) -> bool {
-        match &self.host {
-            Host::GitHub { owner, repo } => {
-                format!("{owner}/{repo}").eq_ignore_ascii_case(GITHUB_REPOSITORY)
+        let default_ref = match &self.host {
+            Host::GtaHub { owner, repo } if format!("{owner}/{repo}").eq_ignore_ascii_case(GTAHUB_REPOSITORY) => {
+                super::GTAHUB_BRANCH
             }
-            Host::GtaHub { owner, repo } => {
-                format!("{owner}/{repo}").eq_ignore_ascii_case(GTAHUB_REPOSITORY)
-            }
-            Host::Radicle { rid, .. } => rid == RADICLE_RID,
-        }
+            Host::Radicle { rid, .. } if rid == RADICLE_RID => super::MODS_BRANCH,
+            _ => return false,
+        };
+        matches!(self.git_ref.as_str(), "" | "HEAD") || self.git_ref == default_ref
     }
 
     /// Folder name of its checkout: a readable prefix plus a hash of [`Self::key`], so two sources
@@ -461,7 +460,7 @@ pub struct Loaded {
     pub left_out: Vec<String>,
 }
 
-/// Reads the added sources, skipping duplicates and PengVIn's own repo, and setting aside lines
+/// Reads the added sources, skipping duplicates and the built-in catalog, and setting aside lines
 /// that no longer parse.
 pub fn load_from(file: &Path) -> Result<Loaded> {
     let mut seen = HashSet::new();
@@ -539,6 +538,30 @@ fn checkouts_dir(cache: &Path) -> PathBuf {
 
 pub(super) fn checkout_dir(cache: &Path, link: &SourceLink) -> PathBuf {
     checkouts_dir(cache).join(link.cache_key())
+}
+
+/// Checkout of a catalog entry's pinned source `link`. It sits apart from the added sources'
+/// checkouts, which [`prune_checkouts`] deletes on every reload, so it is kept between installs.
+pub(super) fn pinned_dir(cache: &Path, link: &SourceLink) -> PathBuf {
+    pinned_checkouts_dir(cache).join(link.cache_key())
+}
+
+fn pinned_checkouts_dir(cache: &Path) -> PathBuf {
+    cache.join("linked")
+}
+
+/// Deletes the pinned checkouts of links not in `links`, so an old pin's checkout goes once the
+/// catalog moves to another. Callers hold the build lock.
+pub(super) fn prune_pinned(cache: &Path, links: &[&SourceLink]) {
+    let keep: HashSet<String> = links.iter().map(|link| link.cache_key()).collect();
+    let Ok(entries) = fs::read_dir(pinned_checkouts_dir(cache)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_none_or(|name| !keep.contains(name)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Deletes the checkouts of sources no longer in `links`. Callers hold the build lock.
@@ -751,8 +774,11 @@ pub(super) fn read_checkout(checkout: &Path, link: &SourceLink, commit: String) 
     };
 
     for item in &mut catalog.mods {
-        // The tree is always read from the checkout, never taken from the catalog.
-        item.source_tree = if item.has_source() { tree_oid(&root, &item.path).unwrap_or_default() } else { String::new() };
+        // The tree is always read from the checkout, never taken from the catalog. A mod with a
+        // source link builds from another repository, at the commit its link names.
+        if item.source_link.is_none() {
+            item.source_tree = if item.path.is_empty() { String::new() } else { tree_oid(&root, &item.path).unwrap_or_default() };
+        }
     }
     Ok(FetchedSource { commit, root, contents, catalog })
 }
@@ -764,32 +790,6 @@ pub(super) fn tree_oid(root: &Path, path: &str) -> Option<String> {
     let oid = oid.trim();
     let tree = git_output(root, &["rev-parse", "--verify", "-q", &format!("{oid}^{{tree}}")]).ok()?;
     (tree.trim() == oid).then(|| oid.to_owned())
-}
-
-/// A `mod.toml`, with the loader's rules: no unknown keys, and a `.so` library.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModManifest {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    version: String,
-    #[serde(default)]
-    author: String,
-    #[serde(default)]
-    description: String,
-    library: String,
-    #[serde(default)]
-    requires: Vec<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    network: bool,
-    #[serde(default)]
-    #[allow(dead_code)]
-    enabled: bool,
-    /// The mod interface it needs; a mod this PengVIn would refuse to load is not offered.
-    #[serde(default)]
-    abi: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -818,23 +818,7 @@ fn mod_id_from(name: &str) -> String {
 /// Lists the one mod at `root` (its `mod.toml` and Cargo source) as a catalog of one.
 fn single_mod_catalog(checkout: &Path, root: &Path, link: &SourceLink) -> Result<Catalog> {
     let text = read_contained(checkout, &root.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)?;
-    let manifest: ModManifest = match toml::from_str(&text) {
-        Ok(manifest) => manifest,
-        Err(why) => {
-            // As in the loader: a mod.toml with keys this PengVIn does not know, whose `abi` says it
-            // is for a newer PengVIn, needs a newer PengVIn rather than being invalid.
-            let newer = toml::from_str::<toml::Table>(&text)
-                .ok()
-                .and_then(|table| table.get("abi")?.as_str().and_then(abi_refusal));
-            match newer {
-                Some(refusal) => bail!("{}: {refusal}.", link.label()),
-                None => return Err(why).with_context(|| format!("{} in {}", MANIFEST_FILE, link.label())),
-            }
-        }
-    };
-    if let Some(refusal) = manifest.abi.as_deref().and_then(abi_refusal) {
-        bail!("{}: {refusal}.", link.label());
-    }
+    let manifest = Manifest::for_install(&text).map_err(|why| anyhow::anyhow!("{}: {why}.", link.label()))?;
     let cargo_toml = root.join("Cargo.toml");
     ensure!(
         present(&cargo_toml),
@@ -1029,7 +1013,7 @@ mod tests {
             "https://github.com/a/b/tree/--upload-pack=x",
             "https://github.com/a/b/tree/main/../../etc",
             "https://github.com/../b",
-            "https://github.com/%6cobomfz/PengVIn",
+            "https://github.com/%65xample/project",
             "rad:notarid",
             "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5/extra",
             "https://github.com/a/b c",
@@ -1078,7 +1062,7 @@ mod tests {
                 assert!(SourceLink::parse(&link).is_err(), "{link:?} should be rejected");
             }
         }
-        assert!(SourceLink::parse("https://github.com/lobomfz/PengVIn").unwrap().is_builtin());
+        assert!(SourceLink::parse("https://git.gtahub.st/pengvin-community/pengvin-community-mods").unwrap().is_builtin());
         assert!(SourceLink::parse(&format!("rad:{RADICLE_RID}")).unwrap().is_builtin());
     }
 
@@ -1110,7 +1094,7 @@ mod tests {
         add_to(&file, "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5").unwrap();
         let dup = add_to(&file, "github.com/leering/pandamart.git").unwrap_err().to_string();
         assert!(dup.contains("already added"), "{dup}");
-        let own = add_to(&file, "https://github.com/lobomfz/PengVIn").unwrap_err().to_string();
+        let own = add_to(&file, "https://git.gtahub.st/pengvin-community/pengvin-community-mods").unwrap_err().to_string();
         assert!(own.contains("already listed"), "{own}");
 
         let listed: Vec<String> = load_from(&file).unwrap().links.iter().map(SourceLink::canonical).collect();
@@ -1119,6 +1103,24 @@ mod tests {
         remove_from(&file, &a.canonical()).unwrap();
         let listed: Vec<String> = load_from(&file).unwrap().links.iter().map(SourceLink::canonical).collect();
         assert_eq!(listed, ["rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"]);
+    }
+
+    #[test]
+    fn alternate_catalog_branches_survive_reload_without_duplicating_the_builtin_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("mod-sources.toml");
+        let hub = format!("https://{GTAHUB_HOST}/{GTAHUB_REPOSITORY}/src/branch");
+        let rad = format!("https://app.radicle.xyz/nodes/{DEFAULT_RADICLE_SEED}/rad:{RADICLE_RID}/tree");
+
+        for input in [format!("{hub}/main"), format!("{hub}/HEAD"), format!("{rad}/mods")] {
+            assert!(add_to(&file, &input).is_err(), "{input}");
+        }
+        let branch = add_to(&file, &format!("{hub}/preview")).unwrap();
+        let folder = add_to(&file, &format!("{hub}/other/mod")).unwrap();
+        let mirror = add_to(&file, &format!("{rad}/preview")).unwrap();
+
+        assert!(add_to(&file, &branch.canonical()).is_err());
+        assert_eq!(load_from(&file).unwrap().links, [branch, folder, mirror]);
     }
 
     #[test]
@@ -1136,7 +1138,7 @@ mod tests {
         // others. Duplicates and PengVIn's own repo are not listed, and are not problems.
         fs::write(
             &file,
-            "sources = ['gitlab.com/x/y', 'https://github.com/a/b', 'github.com/A/B', 'https://github.com/lobomfz/PengVIn']\n",
+            "sources = ['gitlab.com/x/y', 'https://github.com/a/b', 'github.com/A/B', 'https://git.gtahub.st/pengvin-community/pengvin-community-mods']\n",
         )
         .unwrap();
         let loaded = load_from(&file).unwrap();
@@ -1148,7 +1150,7 @@ mod tests {
         remove_from(&file, "https://github.com/A/B").unwrap();
         assert_eq!(
             read_raw(&file).unwrap(),
-            ["gitlab.com/x/y", "https://github.com/lobomfz/PengVIn", "https://github.com/c/d"]
+            ["gitlab.com/x/y", "https://git.gtahub.st/pengvin-community/pengvin-community-mods", "https://github.com/c/d"]
         );
     }
 
@@ -1165,6 +1167,27 @@ mod tests {
         assert!(checkout_dir(tmp.path(), &kept).is_dir());
         assert!(!checkout_dir(tmp.path(), &gone).exists());
         assert!(!has_stale_checkouts(tmp.path(), &links));
+    }
+
+    #[test]
+    fn pinned_checkouts_outlive_a_reload_and_go_with_their_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin = |commit: char| {
+            SourceLink::parse(&format!("https://github.com/a/map/tree/{}/map", commit.to_string().repeat(40))).unwrap()
+        };
+        let (current, old) = (pin('a'), pin('b'));
+        fs::create_dir_all(pinned_dir(tmp.path(), &current)).unwrap();
+        fs::create_dir_all(pinned_dir(tmp.path(), &old)).unwrap();
+
+        // A Browse reload with no added sources neither waits on them nor deletes them.
+        assert!(!has_stale_checkouts(tmp.path(), &[]));
+        prune_checkouts(tmp.path(), &[]);
+        assert!(pinned_dir(tmp.path(), &current).is_dir() && pinned_dir(tmp.path(), &old).is_dir());
+
+        // An install keeps only the pins the catalog names now.
+        prune_pinned(tmp.path(), &[&current]);
+        assert!(pinned_dir(tmp.path(), &current).is_dir());
+        assert!(!pinned_dir(tmp.path(), &old).exists());
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -1248,24 +1271,23 @@ mod tests {
 
         // `abi` is offered only when this PengVIn would load the mod, and a refusal gives the
         // loader's reason, also for a mod.toml with keys from a newer PengVIn.
-        let (major, minor) = (pengvin_loader::mods::api::ABI_VERSION, pengvin_loader::mods::api::ABI_MINOR);
+        let (major, minor) = (pengvin_runtime::mods::api::ABI_VERSION, pengvin_runtime::mods::api::ABI_MINOR);
         let newer = format!("{major}.{}", minor + 1);
-        for (abi, extra, offered) in [
-            (format!("{major}.0"), "", true),
-            (format!("{major}.{minor}"), "", true),
-            (newer.clone(), "", false),
-            (newer.clone(), "future_field = 1\n", false),
-            (format!("{}.0", major + 1), "", false),
-            (format!("{major}"), "", false),
+        let future = Some("needs a newer PengVIn");
+        for (abi, extra, refusal) in [
+            (format!("{major}.0"), "", None),
+            (format!("{major}.{minor}"), "", None),
+            (newer.clone(), "", future),
+            (newer, "future_field = 1\n", future),
+            (format!("{}.0", major + 1), "", future),
+            (format!("{major}"), "", Some("invalid mod.toml")),
         ] {
             let listed = write(&format!("library = 'libthing.so'\nabi = '{abi}'\n{extra}"));
-            match (listed, offered) {
-                (Ok(catalog), true) => assert_eq!(catalog.mods.len(), 1, "abi {abi}"),
-                (Err(why), false) => {
-                    let reason = abi_refusal(&abi).expect("the loader refuses it too");
-                    assert!(format!("{why:#}").contains(&reason), "abi {abi} {extra}: {why:#}");
-                }
-                (listed, _) => panic!("abi {abi} {extra}: offered should be {offered}, got {:?}", listed.err()),
+            if let Some(reason) = refusal {
+                let why = listed.expect_err("offered an incompatible mod");
+                assert!(format!("{why:#}").contains(reason), "abi {abi} {extra}: {why:#}");
+            } else {
+                assert_eq!(listed.unwrap().mods.len(), 1, "abi {abi}");
             }
         }
     }

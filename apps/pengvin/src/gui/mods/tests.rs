@@ -1,4 +1,4 @@
-use pengvin_loader::mods::LastLoad;
+use pengvin_runtime::mods::LastLoad;
 
 use super::library::{Entry, Metadata};
 use super::matches;
@@ -17,6 +17,8 @@ fn entry(file: &str, name: &str, author: &str, version: &str) -> Entry {
         data: None,
         network: false,
         icon: None,
+        id: String::new(),
+        settings: Vec::new(),
     }
 }
 
@@ -192,7 +194,7 @@ fn the_search_matches_title_byline_kind_and_file_in_lower_case() {
 fn a_mod_pengvin_builds_is_offered_in_the_listed_folder_until_it_is_there_then_switched_like_any_package() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use pengvin_gui::slint::Model;
-    use pengvin_loader::mods::{discover_packages, switched_on};
+    use pengvin_runtime::mods::{discover_packages, switched_on};
 
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
@@ -217,7 +219,7 @@ fn a_mod_pengvin_builds_is_offered_in_the_listed_folder_until_it_is_there_then_s
         // Without a source, each says why and none can be switched on.
         app.mods.borrow_mut().source = Some(Err("No source here.".into()));
         app.fill_mods_now();
-        for key in ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume", "/kerosene"] {
+        for key in ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume"] {
             let offer = row(key).unwrap_or_else(|| panic!("{case}: no {key} row"));
             assert!(offer.offered && !offer.switchable && offer.problem == "No source here.", "{case}: {offer:?}");
         }
@@ -250,7 +252,7 @@ fn a_mod_pengvin_builds_is_offered_in_the_listed_folder_until_it_is_there_then_s
 #[test]
 fn a_finished_build_is_switched_on_once_and_a_failed_one_says_why() {
     use super::super::{AppWindow, Preferences, assemble};
-    use pengvin_loader::mods::{discover_packages, save_enabled_override, switched_on};
+    use pengvin_runtime::mods::{discover_packages, save_enabled_override, switched_on};
 
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
@@ -325,7 +327,7 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
 
     let offered = rows(Ok(None));
     let files: Vec<_> = offered.iter().map(|row| row.file.as_str()).collect();
-    assert_eq!(files, ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume", "/kerosene"]);
+    assert_eq!(files, ["/cheat-menu", "/villain-wear", "/spotify-radio", "/wasted-extender", "/radio-volume"]);
     // Nothing is wrong with one that only needs building: it says what switching it on means.
     assert!(offered.iter().all(|row| row.switchable && !row.enabled && row.problem.is_empty() && !row.note.is_empty()), "{offered:?}");
 
@@ -333,15 +335,14 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
     let refused = rows(Err(another_build.into()));
     assert!(refused.iter().all(|row| !row.switchable && row.problem == another_build && row.note.is_empty()), "{refused:?}");
 
-    // Each shows its own icon before it is built, whether or not it can be; Kerosene its banner's letter.
+    // Each shows its own icon before it is built, whether or not it can be.
     for row in offered.iter().chain(&refused) {
         assert!(row.icon.size().width > 0, "{}: no icon", row.file);
-        assert_eq!(row.wordmark, row.file == "/kerosene", "{}", row.file);
+        assert!(!row.wordmark, "{}", row.file);
     }
 
     // Each in the folder, switched off: offered no more.
     std::fs::create_dir_all(root.join("villain-wear")).unwrap();
-    std::fs::write(root.join("Kerosene.so.disabled"), b"").unwrap();
     let files: Vec<_> = rows(Ok(None)).into_iter().map(|row| row.file.to_string()).collect();
     assert_eq!(files, ["/cheat-menu", "/spotify-radio", "/wasted-extender", "/radio-volume"]);
 
@@ -355,7 +356,7 @@ fn an_offer_can_be_switched_on_to_build_it_unless_this_program_says_why_not() {
 fn the_page_counts_and_names_the_mods_in_the_folder_not_the_ones_it_would_build() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use pengvin_gui::slint::Model;
-    use pengvin_loader::mods::save_enabled_override;
+    use pengvin_runtime::mods::save_enabled_override;
 
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
@@ -438,7 +439,7 @@ fn a_start_is_with_mods_only_when_it_loads_more_than_the_defaults() {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(plugin), library("Menu", "PengVIn")).unwrap();
         if enabled {
-            pengvin_loader::mods::save_enabled_override(&dir, "Menu", true).unwrap();
+            pengvin_runtime::mods::save_enabled_override(&dir, "Menu", true).unwrap();
         }
         dir
     };
@@ -448,9 +449,9 @@ fn a_start_is_with_mods_only_when_it_loads_more_than_the_defaults() {
         folder("package_on", "Menu.so.disabled", false),
     );
     package(&package_on, "cheat-menu", "Cheat Menu");
-    pengvin_loader::mods::save_enabled_override(&package_on, "cheat-menu", true).unwrap();
+    pengvin_runtime::mods::save_enabled_override(&package_on, "cheat-menu", true).unwrap();
     // Switched on in the folder, but not in it: nothing to load.
-    pengvin_loader::mods::save_enabled_override(&off, "villain-wear", true).unwrap();
+    pengvin_runtime::mods::save_enabled_override(&off, "villain-wear", true).unwrap();
     app.mods.borrow_mut().fallback = off.clone();
     let mods = |folder: &std::path::Path| format!("[title]\nmods = '{}'\n", folder.display());
     let cases = [
@@ -499,7 +500,7 @@ fn a_mod_is_switched_in_the_listed_folder_and_the_profile_stays_as_it_was() {
             std::fs::create_dir_all(folder).unwrap();
             std::fs::write(folder.join(plugin), library("Menu", "PengVIn")).unwrap();
             if pre_enabled {
-                pengvin_loader::mods::save_enabled_override(folder, "Menu", true).unwrap();
+                pengvin_runtime::mods::save_enabled_override(folder, "Menu", true).unwrap();
             }
         }
         std::fs::write(&file, config).unwrap();
@@ -642,7 +643,6 @@ fn villain_wears_package_row_reports_its_optional_assets_in_its_data_folder() {
     assert_eq!(wear.styles, pengvin_gui::StylePack::Missing);
     assert_eq!(wear.folder.as_str(), data.to_str().unwrap());
     assert_eq!(row(&menu_file).styles, pengvin_gui::StylePack::Unavailable);
-    assert_eq!(row("/kerosene").styles, pengvin_gui::StylePack::Unavailable);
 
     app.mods_ui().set_chosen(wear);
     app.show_readme(true);
@@ -761,8 +761,7 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
     package(&root, "vise", "VISE");
     package(&root, "palmshift", "Palmshift");
     installed_from_browse(&root, "palmshift");
-    app.refresh_browser_statuses();
-    app.show_browser(Some("vise".into()));
+    app.rescan_browser(Some("vise".into()));
     assert_eq!(ui.get_browser_chosen().status, BrowserStatus::Installed);
     assert!(ui.get_browser_has_installed_dependents());
 
@@ -770,6 +769,7 @@ fn mod_browser_lists_filters_tracks_dependencies_and_jumps_to_required_mods() {
     app.ui.show().unwrap();
     app.app().set_page(pengvin_gui::Page::Mods);
     ui.set_browsing(true);
+    app.ui.window().set_size(pengvin_gui::slint::PhysicalSize::new(1360, 860));
     let remove = || pengvin_gui::navigation::activate(&app.ui, "Remove");
     assert!(!ui.get_browser_chosen().managed && remove().is_err(), "Remove offered for a folder put there by hand");
     app.browser_select_id("palmshift");
@@ -849,14 +849,23 @@ fn mod_browser_lists_added_sources_beside_the_builtin_catalog() {
     app.browser_loaded(1, snapshot.clone(), String::new());
     let ui = app.mods_ui();
 
-    // The built-in VISE wins over the added source's copy; the added mod is labelled with its source.
-    assert_eq!(ui.get_browser_items().row_count(), 2);
-    app.browser_select_id("cool-app");
+    // The added source's VISE is listed beside the built-in one, labelled with its source, and the
+    // added mod takes its dependency from its own source.
+    assert_eq!(ui.get_browser_items().row_count(), 3);
+    let added_key = |id: &str| crate::mod_browser::entry_key(&link.key(), id);
+    app.browser_select_id(&added_key("cool-app"));
     assert_eq!(ui.get_browser_chosen().origin.as_str(), "github.com/me/stuff");
-    assert_eq!(ui.get_browser_deps().row_count(), 1, "cross-source dependency on the built-in VISE");
+    let deps = ui.get_browser_deps();
+    assert_eq!(deps.row_count(), 1);
+    assert_eq!(deps.row_data(0).unwrap().key.as_str(), added_key("vise"), "dependency from its own source");
+    assert_eq!(deps.row_data(0).unwrap().name.as_str(), "Fake VISE");
     app.browser_select_id("vise");
     assert_eq!(ui.get_browser_chosen().name.as_str(), "VISE");
     assert_eq!(ui.get_browser_chosen().origin.as_str(), "");
+    app.browser_select_id(&added_key("vise"));
+    assert_eq!(ui.get_browser_chosen().name.as_str(), "Fake VISE");
+    assert_eq!(ui.get_browser_chosen().origin.as_str(), "github.com/me/stuff");
+    assert_eq!(ui.get_browser_chosen().id.as_str(), "vise");
 
     assert_eq!(ui.get_browser_added_count(), 2);
     let rows = ui.get_browser_sources();
@@ -865,8 +874,8 @@ fn mod_browser_lists_added_sources_beside_the_builtin_catalog() {
     assert!(builtin_row.builtin);
     let added_row = rows.row_data(1).unwrap();
     assert_eq!(added_row.key.as_str(), "https://github.com/me/stuff");
-    assert_eq!(added_row.detail.as_str(), "Catalog · 1 mod · bbbbbbbbb");
-    assert!(added_row.problem.contains("vise"), "duplicate id is reported: {}", added_row.problem);
+    assert_eq!(added_row.detail.as_str(), "Catalog · 2 mods · bbbbbbbbb");
+    assert_eq!(added_row.problem.as_str(), "", "a mod the built-in catalog also lists is not a problem");
     assert_eq!(rows.row_data(2).unwrap().problem.as_str(), "could not fetch");
     assert_eq!(ui.get_browser_error().as_str(), "", "mods are listed, so no catalog error");
 
@@ -916,7 +925,7 @@ fn a_load_lists_its_sources_at_once_and_keeps_checkouts_unless_the_whole_file_is
         "sources = ['https://github.com/a/b', 'https://192.168.1.2/z3gqcJUoA1n9HaHKufZs5FCSGazv5.git']\n",
     )
     .unwrap();
-    let first = app.browser_start_load(SourceKind::GitHub);
+    let first = app.browser_start_load(SourceKind::GtaHub);
     assert_eq!(first.links.len(), 1);
     assert!(!first.prune, "the left-out line's checkout is kept");
     assert!(first.file_problem.contains("192.168.1.2"), "{}", first.file_problem);
@@ -927,19 +936,19 @@ fn a_load_lists_its_sources_at_once_and_keeps_checkouts_unless_the_whole_file_is
     assert_eq!(ui.get_browser_added_count(), 1);
 
     std::fs::write(&sources, "sources = [\n").unwrap();
-    let broken = app.browser_start_load(SourceKind::GitHub);
+    let broken = app.browser_start_load(SourceKind::GtaHub);
     assert!(first.cancel.load(Ordering::Relaxed), "the replaced load stops its fetches");
     assert!(!broken.cancel.load(Ordering::Relaxed));
     assert!(broken.links.is_empty() && !broken.prune && !broken.file_problem.is_empty());
 
     std::fs::write(&sources, "sources = ['https://github.com/a/b']\n").unwrap();
-    let whole = app.browser_start_load(SourceKind::GitHub);
+    let whole = app.browser_start_load(SourceKind::GtaHub);
     assert!(whole.prune && whole.file_problem.is_empty());
 
     // No install starts while sources are fetched: it would wait behind them on the build lock.
     assert!(ui.get_browser_loading());
     app.mods.borrow_mut().browser.snapshot =
-        Some(CatalogSnapshot::builtin(SourceKind::GitHub, String::new(), Catalog::default()));
+        Some(CatalogSnapshot::builtin(SourceKind::GtaHub, String::new(), Catalog::default()));
     app.browser_install("not-listed", Some(InstallMode::PrebuiltPreferred));
     assert!(!ui.get_build_busy());
 }
@@ -976,7 +985,7 @@ fn embedded_names_survive_package_fallbacks_but_explicit_names_take_precedence()
 fn spotify_uses_the_shared_offer_and_switches_the_selected_package_with_its_controls() {
     use super::super::{AppWindow, Preferences, Snapshot, assemble};
     use pengvin_gui::slint::Model;
-    use pengvin_loader::mods::switched_on;
+    use pengvin_runtime::mods::switched_on;
     let _surface = pengvin_gui::Offscreen::new(800, 600).expect("offscreen window");
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join("config.toml");
@@ -1015,4 +1024,59 @@ fn spotify_uses_the_shared_offer_and_switches_the_selected_package_with_its_cont
     assert!(switched_on(&root, "spotify-radio"));
     app.toggle_mod("spotify-radio/spotify-radio.so", false);
     assert!(!switched_on(&root, "spotify-radio"));
+}
+
+#[test]
+fn a_folder_the_profile_stops_naming_gives_way_to_the_configs_or_the_default_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let default = crate::settings::Settings::default().title.mods.as_deref().map(std::path::Path::to_path_buf);
+    // (the config, the open profile, the folder the list switches to)
+    let cases = [
+        ("[title]\nmods = \"/own\"\n", None, default.clone()),
+        ("[title]\nmods = \"/top\"\n[profile.play.title]\nmods = \"/own\"\n", Some("play"), Some("/top".into())),
+        ("[profile.play.title]\nmods = \"/own\"\n", Some("play"), default),
+    ];
+    for (i, (config, profile, next)) in cases.into_iter().enumerate() {
+        let file = tmp.path().join(format!("{i}.toml"));
+        std::fs::write(&file, config).expect("config");
+        assert_eq!(super::inherited(&file, profile), next, "{config}");
+    }
+}
+
+#[test]
+fn stop_using_folder_asks_only_when_the_list_would_leave_a_folder_it_shows() {
+    let (a, b) = (std::path::Path::new("/a"), std::path::Path::new("/b"));
+    // (the folder shown, the one the list would show, whether it asks)
+    let cases = [(Some(a), Some(a), false), (None, None, false), (Some(a), Some(b), true), (Some(a), None, true), (None, Some(b), false)];
+    for (shown, next, asks) in cases {
+        assert_eq!(super::drop_question(3, shown, next).is_some(), asks, "{shown:?} to {next:?}");
+    }
+}
+
+#[test]
+fn a_mods_settings_are_rows_and_a_slider_keeps_the_kind_the_title_reads() {
+    use pengvin_gui::slint::Model;
+    use pengvin_runtime::mods::{ConfigKind, SavedSetting, SavedValue};
+    let setting = |key: &str, kind| SavedSetting {
+        key: key.into(),
+        label: key.into(),
+        description: String::new(),
+        kind,
+        switched_off: key == "side",
+    };
+
+    // Neither mod gave a step: a slider still needs one to move by.
+    let whole = super::option(setting("count", ConfigKind::Int { value: 3, default: 2, min: 1, max: 9, step: 0 }));
+    let part = super::option(setting("scale", ConfigKind::Float { value: 0.75, default: 1.0, min: 0.5, max: 2.0, step: 0.0 }));
+    let options = vec!["Left".to_owned(), "Right".to_owned()];
+    let side = super::option(setting("side", ConfigKind::Choice { value: 1, default: 0, options }));
+
+    assert_eq!((whole.number, whole.start, whole.step, whole.whole), (3.0, 2.0, 1.0, true));
+    assert_eq!((part.number, part.start, part.low, part.high, part.whole), (0.75, 1.0, 0.5, 2.0, false));
+    assert!(part.step > 0.0);
+    assert_eq!((side.chosen, side.options.row_count()), (1, 2));
+    assert_eq!((whole.held, side.held), (false, true), "greyed out with its switch");
+    assert_eq!(super::number(&whole, 3.6), SavedValue::Int(4));
+    // 0.35 as the slider's f32 is 0.3499999940395355.
+    assert_eq!(super::number(&part, 0.35), SavedValue::Float(0.35));
 }

@@ -2,29 +2,23 @@
 //! scene asks for its named shots and the title for its own screenshots (photo mode). Whoever asked goes on
 //! only once the file is written (or it is lost), so nothing runs before the picture exists.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use pengvin_loader::route::scene::{PHOTOS, SHOTS, Shots};
+use crate::frame::Capture;
 
 use crate::d3d12x::backend::VkSemaphore;
 use crate::vk::Plane;
 use crate::vk::ffi::VkExtent2D;
 
-/// What a present hands over for a shot asked: who asked, the file, and the planes it shows. One shot a
-/// present; a scene's goes first and the title's waits for the next.
-pub(crate) fn wanted<'a>(planes: &[Plane<'a>]) -> Option<(&'static Shots, u64, PathBuf, Vec<Plane<'a>>)> {
-    [&SHOTS, &PHOTOS].into_iter().find_map(|asks| asks.wanted().map(|(turn, path)| (asks, turn, path, planes.to_vec())))
-}
-
-/// Reads the planes back once `waits` pass and writes them to `path`; says how it went to `asks` either way.
-pub(crate) fn take(asks: &'static Shots, turn: u64, path: PathBuf, planes: &[Plane<'_>], waits: Option<&[(VkSemaphore, u64)]>) {
+pub(crate) fn take(request: Capture, planes: &[Plane<'_>], waits: Option<&[(VkSemaphore, u64)]>) {
+    let Capture { turn, path, complete } = request;
     let Some(waits) = waits else {
-        asks.taken(turn, Err("the frame was not submitted".into()));
+        complete(turn, Err("the frame was not submitted".into()));
         return;
     };
     // The title's first plane is its picture; the others (its interface) are laid over it.
     let Some(first) = planes.first() else {
-        asks.taken(turn, Err("no plane shown".into()));
+        complete(turn, Err("no plane shown".into()));
         return;
     };
     let extent = VkExtent2D { width: first.image.desc.width, height: first.image.desc.height };
@@ -34,10 +28,10 @@ pub(crate) fn take(asks: &'static Shots, turn: u64, path: PathBuf, planes: &[Pla
             Ok(path) => tracing::info!(path = %path.display(), width, height, "shot: written"),
             Err(why) => tracing::warn!(%why, "shot: not written"),
         }
-        asks.taken(turn, written);
+        complete(turn, written);
     });
     if let Err(why) = crate::d3d12x::capture::read_planes(planes, extent, waits, done) {
-        asks.taken(turn, Err(format!("the frame was not read: {why}")));
+        complete(turn, Err(format!("the frame was not read: {why}")));
     }
 }
 
@@ -47,8 +41,11 @@ fn write(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<(
         std::fs::create_dir_all(folder)?;
     }
     let partial = path.with_extension("png.partial");
-    std::fs::write(&partial, png(width, height, rgba))?;
-    std::fs::rename(&partial, path)
+    let moved = std::fs::write(&partial, png(width, height, rgba)).and_then(|()| std::fs::rename(&partial, path));
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    moved
 }
 
 /// An 8-bit RGB PNG of `width` by `height` RGBA pixels, rows top down; the alpha is dropped.

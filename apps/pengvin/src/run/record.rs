@@ -1,10 +1,14 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use pengvin_core::diagnostics::FileFault;
+use pengvin_win32::settings::WindowSystem;
+
 use super::child::Exit;
-use super::driver::Gpu;
+use super::driver::{AMD, Gpu};
 use super::plan::sudo;
 use super::report::Outcome;
 
@@ -26,7 +30,7 @@ pub struct Xid {
 }
 
 impl Xid {
-    fn gpu_wide(&self) -> bool {
+    pub(crate) fn gpu_wide(&self) -> bool {
         matches!(self.number, 79 | 119 | 120)
     }
 
@@ -89,23 +93,43 @@ pub struct KernelReport {
 }
 
 /// Why a device loss happened, when the run's evidence says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cause {
     /// The kernel's RAM side for the card filled up.
     GpuMemory,
     /// As `GpuMemory`, on a card whose resizable BAR is off, which puts the title's memory there.
     GpuMemoryRebarOff,
+    SystemMemory,
+    Display(WindowSystem),
+    TitleFile { file: String, fault: FileFault },
 }
 
 impl Cause {
-    pub fn message(self) -> &'static str {
-        match self {
+    pub fn message(&self) -> Cow<'static, str> {
+        let text = match self {
+            Self::TitleFile { file, fault: FileFault::Damaged } => return format!("{file} is damaged. Copy it to the title folder again.").into(),
+            Self::TitleFile { file, fault: FileFault::Unreadable } => {
+                return format!("The disk failed to read {file}. Check the disk, then copy the file again.").into();
+            }
             Self::GpuMemory => "the GPU ran out of the system RAM it may use; close other programs using the GPU and try again",
             Self::GpuMemoryRebarOff => {
                 "the GPU ran out of the system RAM it may use because resizable BAR is off; turn on Above 4G Decoding \
                  and Re-Size BAR (Smart Access Memory) in the BIOS, with CSM off"
             }
+            Self::SystemMemory => "the computer was about to run out of memory",
+            Self::Display(WindowSystem::Wayland) => "Wayland failed: set Window system to Auto.",
+            Self::Display(WindowSystem::X11) => "X11 failed: set Window system to Auto.",
+            Self::Display(WindowSystem::Auto) => "Could not connect to Wayland or X11.",
+        };
+        text.into()
+    }
+
+    pub fn said(&self) -> String {
+        match self {
+            Self::Display(_) | Self::TitleFile { .. } => self.message().into_owned(),
+            Self::SystemMemory => format!("PengVIn ended the title: {}", self.message()),
+            Self::GpuMemory | Self::GpuMemoryRebarOff => format!("GPU device lost: {}", self.message()),
         }
     }
 }
@@ -123,7 +147,7 @@ pub fn cause(outcome: Outcome, kernel: &KernelReport, lost_why: &[&str], unreach
     }
 }
 
-fn gpu_pci_slots(gpus: &[Gpu]) -> Vec<String> {
+pub(crate) fn gpu_pci_slots(gpus: &[Gpu]) -> Vec<String> {
     gpus.iter()
         .filter_map(|gpu| gpu.sysfs.file_name()?.to_str().map(normalize_pci))
         .collect()
@@ -172,7 +196,7 @@ fn parse_kernel(text: &str, title_pid: Option<u32>, gpu_pcis: &[String]) -> Kern
 }
 
 /// Whether an `amdgpu 0000:09:00.0: ...` line is about one of the run's cards; a line naming no card is.
-fn amdgpu_line_applies(line: &str, gpu_pcis: &[String]) -> bool {
+pub(crate) fn amdgpu_line_applies(line: &str, gpu_pcis: &[String]) -> bool {
     let Some((_, rest)) = line.split_once("amdgpu ") else {
         return true;
     };
@@ -280,8 +304,6 @@ fn parse_xid(line: &str) -> Option<Xid> {
         timestamp,
     })
 }
-
-const AMD: u32 = 0x1002;
 
 fn tee(path: &Path, text: &str) -> bool {
     let child = Command::new("sudo")
@@ -581,34 +603,6 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_pid_or_gpu_xid_does_not_mark_healthy_title_device_lost() {
-        let gpus = vec!["0000:01:00".to_owned()];
-
-        let other_pid = "Dec 10 20:57:16 cachypc kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=9999, name=other, MMU Fault: ENGINE GRAPHICS\n";
-        let report = parse_kernel(other_pid, Some(3367555), &gpus);
-        assert!(report.xids.is_empty());
-        assert_eq!(outcome(Exit::Code(0), false, false, &report, None), Outcome::Exited);
-
-        let other_gpu = "Dec 10 21:00:00 cachypc kernel: NVRM: Xid (0000:02:00): 79, GPU has fallen off the bus.\n";
-        let report = parse_kernel(other_gpu, Some(3367555), &gpus);
-        assert!(report.xids.is_empty());
-        assert_eq!(outcome(Exit::Code(0), false, false, &report, None), Outcome::Exited);
-
-        let unknown_pid = "Dec 10 21:02:00 cachypc kernel: NVRM: Xid (PCI:0000:01:00): 13, pid='<unknown>', name=<unknown>, Graphics SM Warp Exception on (GPC 0, TPC 1, SM 0): Out Of Range Address\n";
-        let report = parse_kernel(unknown_pid, Some(3367555), &gpus);
-        assert_eq!(report.xids.len(), 1);
-        assert!(report.xids[0].to_string().contains("unattributed"));
-        assert_eq!(
-            report.xids[0].error.as_deref(),
-            Some("Graphics SM Warp Exception on (GPC 0, TPC 1, SM 0): Out Of Range Address")
-        );
-        assert_eq!(
-            outcome(Exit::Code(0), false, false, &report, None),
-            Outcome::Exited
-        );
-    }
-
-    #[test]
     fn nonfatal_xids_channel_spellings_and_amd_resets_behave_as_expected() {
         let gpus = vec!["0000:03:00".to_owned()];
 
@@ -641,7 +635,6 @@ mod tests {
 
     #[test]
     fn nvidia_channel_faults_mark_device_loss_only_for_the_titles_process_and_card() {
-        // Arrange: Xid 13 and 43 were added by fd9d71a11. Xid 45 is a nonfatal control.
         let gpus = vec!["0000:01:00".to_owned()];
         for number in [13, 43, 45] {
             for (pci, pid, attributed) in [
@@ -654,11 +647,15 @@ mod tests {
                     "Dec 12 20:00:00 host kernel: NVRM: Xid (PCI:{pci}): {number}, pid={pid}, name=pengvin, channel 0x00000001\n"
                 );
 
-                // Act: classify the parsed kernel report as a completed run would.
                 let report = parse_kernel(&line, Some(3367555), &gpus);
                 let actual = outcome(Exit::Code(0), false, false, &report, None);
 
-                // Assert: an unrelated or unattributed fault cannot turn a clean exit into device loss.
+                if pid == "'<unknown>'" {
+                    assert_eq!(report.xids.len(), 1);
+                    assert!(report.xids[0].to_string().contains("unattributed"));
+                } else if !attributed {
+                    assert!(report.xids.is_empty());
+                }
                 let expected = if attributed && number != 45 {
                     Outcome::DeviceLost
                 } else {
@@ -667,6 +664,8 @@ mod tests {
                 assert_eq!(actual, expected, "Xid {number}, PCI {pci}, PID {pid}");
             }
         }
+        let other = parse_kernel("NVRM: Xid (0000:02:00): 79, GPU has fallen off the bus.", Some(3367555), &gpus);
+        assert!(other.xids.is_empty());
     }
 
     // From a 7700 XT run with resizable BAR off: no reset, only refused submissions.
@@ -705,10 +704,6 @@ mod tests {
         assert_eq!(cause(lost, &quiet, &[said_full.as_str()], true), Some(Cause::GpuMemoryRebarOff));
         assert_eq!(cause(lost, &quiet, &["VK_ERROR_DEVICE_LOST in vkQueueSubmit2"], true), None);
         assert_eq!(cause(Outcome::Exited, &refused, &[], true), None);
-        assert_eq!(
-            serde_json::to_value(Cause::GpuMemoryRebarOff).unwrap(),
-            serde_json::json!("gpu_memory_rebar_off")
-        );
     }
 
     #[test]

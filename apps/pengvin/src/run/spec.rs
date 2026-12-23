@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use serde::Serialize;
 
 use super::failure::{At, Failure};
+use super::vkbasalt::{self, Filter};
 
 const DRIVER_PREFIXES: [&str; 5] = ["RADV_", "ACO_", "MESA_", "AMD_", "__GL_"];
 const DRIVER_VARIABLES: [&str; 12] = [
@@ -28,6 +29,14 @@ const DRIVER_VARIABLES: [&str; 12] = [
 
 pub fn driver_variable(key: &str) -> bool {
     DRIVER_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) || DRIVER_VARIABLES.contains(&key)
+}
+
+pub(crate) fn clear_driver_env(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(driver_variable) {
+            command.env_remove(key);
+        }
+    }
 }
 
 pub struct Unit {
@@ -50,7 +59,8 @@ pub struct Spec<H> {
 
 pub struct Prepared {
     pub command: Command,
-    pub handoff: OwnedFd,
+    pub files: Vec<OwnedFd>,
+    pub note: Option<&'static str>,
     pub channel: Option<(PipeReader, PipeWriter)>,
 }
 
@@ -71,6 +81,11 @@ impl<H: Serialize> Spec<H> {
         let channel = if self.channel { Some(std::io::pipe().at("a pipe")?) } else { None };
         let mut command = match &self.unit {
             Some(unit) => {
+                // A missing program would look like a child that started and died
+                // because the process we spawn here is the scope manager.
+                if !self.exe.try_exists().at(self.exe.display())? {
+                    return Err(Failure::Tool("Restart PengVIn because its executable is no longer available.".into()));
+                }
                 let mut command = Command::new("systemd-run");
                 command
                     .args(["--user", "--scope", "--collect", "--quiet", "--unit", &unit.name])
@@ -94,12 +109,24 @@ impl<H: Serialize> Spec<H> {
         if !self.tail.is_empty() {
             command.arg("--").args(&self.tail);
         }
-        for (key, _) in std::env::vars_os() {
-            if key.to_str().is_some_and(driver_variable) {
-                command.env_remove(key);
-            }
-        }
+        clear_driver_env(&mut command);
         command.envs(&self.env).stdin(Stdio::null()).process_group(0);
+        let mut files = vec![handoff];
+        let mut note = None;
+        if self.command == "title" && let Some(filter) = vkbasalt::filtered(&self.env) {
+            match filter {
+                Filter::Disable => {
+                    command.env_remove("ENABLE_VKBASALT");
+                }
+                Filter::Keep(config) => {
+                    let file = memfd(config.as_bytes())?;
+                    inherited.push(file.as_raw_fd());
+                    command.env("VKBASALT_CONFIG_FILE", format!("/proc/self/fd/{}", file.as_raw_fd()));
+                    files.push(file);
+                }
+            }
+            note = Some("Missing vkBasalt effects will be skipped.");
+        }
         unsafe {
             command.pre_exec(move || {
                 for fd in &inherited {
@@ -110,7 +137,7 @@ impl<H: Serialize> Spec<H> {
                 Ok(())
             });
         }
-        Ok(Prepared { command, handoff, channel })
+        Ok(Prepared { command, files, note, channel })
     }
 }
 
@@ -120,4 +147,36 @@ pub fn shown(command: &Command) -> String {
         .map(|part| part.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_program_cannot_start_a_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("pengvin");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &exe).unwrap();
+        let spec = Spec {
+            unit: Some(Unit {
+                name: "shaders".into(),
+                memory_mib: 1024,
+                swap: crate::settings::Memory::from_mib(0),
+                stop_within_s: None,
+            }),
+            exe,
+            command: "step",
+            env: Default::default(),
+            handoff: (),
+            channel: true,
+            inherit: Vec::new(),
+            tail: Vec::new(),
+        };
+
+        let prepared = spec.prepare().unwrap();
+        assert!(prepared.command.get_args().any(|arg| arg == spec.exe));
+        std::fs::remove_file(&spec.exe).unwrap();
+        assert!(matches!(spec.prepare(), Err(Failure::Tool(_))));
+    }
 }

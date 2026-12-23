@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 use crate::input::pad::{
     self, ABS_BYTES, AbsInfo, Found, Kind, Pad as LinuxPad,
 };
+use crate::input::icons;
 use crate::input::steam;
 
 use super::sdl_map;
 use super::hid::{Generic, Sony, generic, normalise, pedal};
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, UP, VIEW, X, Y,
+    A, B, CREATE, DOWN, GUIDE, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, ControllerState, RIGHT,
+    RIGHT_SHOULDER, RIGHT_STICK, TOUCHPAD, UP, VIEW, X, Y,
 };
 
 const EV_KEY: u16 = 0x01;
@@ -48,6 +49,8 @@ const KEY_UP: u16 = 103;
 const KEY_LEFT: u16 = 105;
 const KEY_RIGHT: u16 = 106;
 const KEY_DOWN: u16 = 108;
+const KEY_BACK: u16 = 158;
+const KEY_HOMEPAGE: u16 = 172;
 const KEY_NEXT: u16 = 0x197;
 const KEY_PREVIOUS: u16 = 0x19c;
 
@@ -116,6 +119,14 @@ const NINTENDO: u16 = 0x057E;
 /// (`a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,leftstick:b8,rightstick:b9,guide:b10`).
 const GAPLESS_PADS: [(u16, u16, u16); 1] = [(0x045E, 0x02E0, 0x0903)];
 
+/// Drivers that pass a pad's HID buttons and axes through as hid-generic numbers them, so the community database's
+/// mappings read them as SDL does. hid-pl ("pantherlord") only adds force feedback to the PantherLord / GreenAsia
+/// PlayStation adapters (0810:0001 "Twin USB Joystick", 0810:0002, 0E8F:0003), which the kernel binds to it for
+/// rumble, and which SDL's database maps.
+fn hid_numbered(driver: &str) -> bool {
+    matches!(driver, "hid-generic" | "pantherlord")
+}
+
 fn layout(keys: &[u8], driver: &str, vendor: u16, product: u16, version: u16) -> Option<Layout> {
     if bit(keys, BTN_GAMEPAD) {
         let positional = POSITIONAL_DRIVERS.contains(&driver)
@@ -173,6 +184,7 @@ fn steam_state(report: steam::Report) -> ControllerState {
         left_y,
         right_x,
         right_y,
+        extras: if buttons & VIEW != 0 { CREATE } else { 0 },
     }
 }
 
@@ -260,7 +272,17 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> ControllerState {
         (BTN_MODE, LEFT_STICK),
     ];
     let table: &[(u16, u32)] = if layout == Layout::Gapless { &gapless } else { &named };
-    let keys: &[(u16, u32)] = if layout == Layout::Classic { &classic } else { &[] };
+    let consumer = layout == Layout::Xbox;
+    let keys: &[(u16, u32)] = match layout {
+        Layout::Classic => &classic,
+        Layout::Xbox => &[(KEY_BACK, VIEW)],
+        _ => &[],
+    };
+    // The Classic Controller's Home is its left stick click for the title, so it is no Guide.
+    let guide = layout != Layout::Classic && s.held(BTN_MODE) || consumer && s.held(KEY_HOMEPAGE);
+    let back = if layout == Layout::Gapless { BTN_TL } else { BTN_SELECT };
+    let create = s.held(back) || (layout == Layout::Classic && s.held(KEY_PREVIOUS)) || (consumer && s.held(KEY_BACK));
+    let extras = if guide { GUIDE } else { 0 } | if create { CREATE } else { 0 };
     let buttons = table
         .iter()
         .chain(keys)
@@ -297,6 +319,7 @@ fn read(layout: Layout, rx_ry_triggers: bool, s: &Snapshot) -> ControllerState {
         left_y: up * s.axis(left.1).unwrap_or(0.0),
         right_x: s.axis(right.0).unwrap_or(0.0),
         right_y: up * s.axis(right.1).unwrap_or(0.0),
+        extras,
     }
 }
 
@@ -343,6 +366,7 @@ fn joystick(s: &Snapshot, rx_ry_triggers: bool) -> ControllerState {
 
 /// How far from centre a stick axis may rest: a pad's stick drifts a little, a pedal or throttle rests at an end.
 const RESTING_MOST: f32 = 0.75;
+const LET_GO: f32 = 0.25;
 
 fn uninitialised_sticks(axes: impl Iterator<Item = u16>, s: &Snapshot) -> Option<u16> {
     let mut first = None;
@@ -361,6 +385,7 @@ fn resting_stick(
     layout: Layout,
     sdl: Option<(&sdl_map::Mapping, &sdl_map::Numbering)>,
     s: &Snapshot,
+    most: f32,
 ) -> Option<u16> {
     if let Some((mapping, numbering)) = sdl {
         return uninitialised_sticks(sdl_map::stick_axes(mapping, numbering), s);
@@ -376,7 +401,7 @@ fn resting_stick(
     };
     [ABS_X, ABS_Y, right[0], right[1]]
         .into_iter()
-        .find(|&code| s.axis(code).is_some_and(|v| v.abs() >= RESTING_MOST))
+        .find(|&code| s.axis(code).is_some_and(|v| v.abs() >= most))
 }
 
 /// Why a device that has pad buttons is not seated.
@@ -384,7 +409,7 @@ enum NotSeated {
     Unreadable,
     Io(std::io::Error),
     /// A device with this stick axis resting at an end.
-    Resting(u16),
+    Resting(Option<u16>),
 }
 
 impl NotSeated {
@@ -393,8 +418,35 @@ impl NotSeated {
     }
 }
 
+enum Activity {
+    Unread,
+    Rest(ControllerState),
+    Used,
+}
+
+impl Activity {
+    fn observe(&mut self, before: u32, state: ControllerState, create: bool) {
+        let axes = |s: ControllerState| [s.left_x, s.left_y, s.right_x, s.right_y, s.left_trigger, s.right_trigger];
+        match *self {
+            Self::Unread => *self = Self::Rest(state),
+            Self::Rest(rest) if create || state.buttons & !before != 0
+                || axes(state).into_iter().zip(axes(rest)).any(|(at, start)| (at - start).abs() > 0.3) =>
+            {
+                *self = Self::Used;
+            }
+            _ => {}
+        }
+    }
+}
+
+struct LeftOut {
+    pad: LinuxPad,
+    centred: bool,
+}
+
 struct Pad {
     id: u64,
+    activity: Activity,
     pad: LinuxPad,
     layout: Layout,
     abs: [u8; ABS_BYTES],
@@ -411,8 +463,12 @@ struct Pad {
 }
 
 impl Pad {
-    fn open(found: Found, id: u64) -> Result<Pad, NotSeated> {
-        let mut pad = LinuxPad::open_input(found).map_err(NotSeated::unreadable)?;
+    fn open(found: Found, id: u64, out: &mut Vec<LeftOut>) -> Result<Pad, NotSeated> {
+        let held = out.iter().position(|o| o.pad.found.same_device(&found)).map(|at| out.swap_remove(at));
+        let (mut pad, centred) = match held {
+            Some(held) => (held.pad, Some(held.centred)),
+            None => (LinuxPad::open_input(found).map_err(NotSeated::unreadable)?, None),
+        };
         let events = pad.event_bits().map_err(NotSeated::unreadable)?;
         if !bit(&events, EV_KEY) || !bit(&events, EV_ABS) {
             return Err(NotSeated::Unreadable);
@@ -430,9 +486,9 @@ impl Pad {
         // Nintendo prompts for Switch-labelled pads: hid-nintendo's, Nintendo's, and those SDL's list types so.
         let nintendo =
             !sony && (pad.found.driver == "hid-nintendo" || sdl_map::nintendo(pad.found.vendor, pad.found.product));
-        // `SDL_GAMECONTROLLERCONFIG` maps any pad. The community database maps a pad only on hid-generic, whose
-        // buttons are HID button numbers and no names: a pad a driver names keeps the layout above.
-        let database = pad.found.driver == "hid-generic" && !sony_driver;
+        // `SDL_GAMECONTROLLERCONFIG` maps any pad. The community database maps a pad only on a driver that leaves
+        // its buttons as HID button numbers with no names: a pad a driver names keeps the layout above.
+        let database = hid_numbered(&pad.found.driver) && !sony_driver;
         let guid = sdl_map::guid(pad.found.bus, pad.found.vendor, pad.found.product, pad.found.version);
         let sdl_entry = sdl_map::lookup(guid, database).and_then(|(mapping, source)| {
             let numbering = sdl_map::numbering(|c| bit(&keys, c), read_abs);
@@ -457,12 +513,12 @@ impl Pad {
             read_abs(code)
         };
         let rest_snapshot = Snapshot { keys: &keys, abs: &rest_abs };
-        if let Some(code) = resting_stick(
-            layout,
-            sdl_entry.as_ref().map(|(m, _, n)| (*m, n)),
-            &rest_snapshot,
-        ) {
-            return Err(NotSeated::Resting(code));
+        let most = if centred.is_some() { LET_GO } else { RESTING_MOST };
+        let resting = resting_stick(layout, sdl_entry.as_ref().map(|(m, _, n)| (*m, n)), &rest_snapshot, most);
+        let joystick = layout == Layout::Joystick && sdl_entry.is_none();
+        if resting.is_some() || (joystick && centred == Some(false)) {
+            out.push(LeftOut { pad, centred: resting.is_none() });
+            return Err(NotSeated::Resting(resting));
         }
         let rx_ry_triggers = if layout == Layout::Joystick {
             let snapshot = Snapshot { keys: &keys, abs: &read_abs };
@@ -514,6 +570,7 @@ impl Pad {
         }
         Ok(Pad {
             id,
+            activity: Activity::Unread,
             pad,
             layout,
             abs,
@@ -563,6 +620,7 @@ impl Pad {
             keys: &keys,
             abs: &abs,
         };
+        let before = self.last.buttons;
         self.last = match &self.sdl {
             Some((mapping, numbering)) => {
                 sdl_map::apply(mapping, numbering, |c| snapshot.held(c), |c| snapshot.axis(c))
@@ -570,9 +628,12 @@ impl Pad {
             None => read(self.layout, self.rx_ry_triggers, &snapshot),
         };
         let touchpad = self.pad.has_touchpad().then(|| self.pad.touchpad_state());
-        let (buttons, pressed) = create_and_touchpad(self.last.buttons, &mut self.create_down, touchpad);
+        let (buttons, extras, pressed) =
+            create_and_touchpad((self.last.buttons, self.last.extras), &mut self.create_down, touchpad);
         self.last.buttons = buttons;
+        self.last.extras = extras;
         self.create_pressed = pressed;
+        self.activity.observe(before, self.last, pressed);
         Some(self.last)
     }
 
@@ -590,17 +651,22 @@ impl Pad {
 /// View and Create's press asks a camera change; without a touchpad, or when this read of it failed,
 /// Create stays View (the map stays reachable) and asks nothing. `touchpad`: `None` without one,
 /// `Some(None)` for a failed read. Create's edge is tracked on every read, so a press held across a
-/// failed read or a block is not taken again when the touchpad reads again.
-fn create_and_touchpad(buttons: u32, create_down: &mut bool, touchpad: Option<Option<bool>>) -> (u32, bool) {
+/// failed read or a block is not taken again when the touchpad reads again. The click also shows
+/// in `extras` as `TOUCHPAD`; Create's own `CREATE` there stays as read.
+fn create_and_touchpad(
+    (buttons, extras): (u32, u32),
+    create_down: &mut bool,
+    touchpad: Option<Option<bool>>,
+) -> (u32, u32, bool) {
     let down = buttons & VIEW != 0;
     let pressed = down && !*create_down;
     *create_down = down;
     match touchpad {
         Some(Some(clicked)) => {
             let buttons = buttons & !VIEW | if clicked { VIEW } else { 0 };
-            (buttons, pressed)
+            (buttons, extras | if clicked { TOUCHPAD } else { 0 }, pressed)
         }
-        _ => (buttons, false),
+        _ => (buttons, extras, false),
     }
 }
 
@@ -629,9 +695,19 @@ fn parse_ignored(list: &str) -> Vec<(u16, u16)> {
         .collect()
 }
 
+fn steam_desktop() -> bool {
+    std::env::var_os("SteamGameId").is_none_or(|id| id.is_empty())
+        && std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|entry| {
+            entry.file_name().as_encoded_bytes().first().is_some_and(u8::is_ascii_digit)
+                && std::fs::read(entry.path().join("comm")).is_ok_and(|comm| comm == b"steam\n")
+        })
+}
+
 #[derive(Default)]
 pub struct Controllers {
     pads: Vec<Pad>,
+    resting: Vec<LeftOut>,
+    unfit: Vec<Found>,
     steam: Vec<(u64, steam::Controller)>,
     manual: Vec<PathBuf>,
     focused: bool,
@@ -639,13 +715,23 @@ pub struct Controllers {
     next_id: u64,
     left_out: Vec<PathBuf>,
     failures: std::collections::HashMap<PathBuf, std::io::ErrorKind>,
+    steam_desktop: Option<bool>,
 }
 
 impl Controllers {
     pub fn connected(&mut self, focused: bool) -> Vec<(u64, ControllerState)> {
+        self.poll(focused, false)
+    }
+
+    pub fn in_use(&mut self, focused: bool) -> Vec<(u64, ControllerState)> {
+        self.poll(focused, true)
+    }
+
+    fn poll(&mut self, focused: bool, used_only: bool) -> Vec<(u64, ControllerState)> {
         if self.focused != focused {
             self.focused = focused;
             self.steam.clear();
+            self.steam_desktop = None;
             self.scanned = None;
         }
         if self.scanned.is_none_or(|t| t.elapsed() >= RESCAN) {
@@ -655,7 +741,9 @@ impl Controllers {
         let mut out = Vec::new();
         self.pads.retain_mut(|pad| match pad.state() {
             Some(state) => {
-                out.push((pad.id, state));
+                if !used_only || matches!(pad.activity, Activity::Used) {
+                    out.push((pad.id, state));
+                }
                 true
             }
             None => {
@@ -673,10 +761,15 @@ impl Controllers {
             }
             Ok(None) => true,
             Err(error) => {
-                if matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::TimedOut) {
+                let manual = match error.kind() {
+                    std::io::ErrorKind::Unsupported => true,
+                    std::io::ErrorKind::TimedOut => controller.has_input_node(),
+                    _ => false,
+                };
+                if manual {
                     self.manual.push(controller.node.clone());
                     tracing::warn!(path = %controller.node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
-                } else {
+                } else if controller.reported() {
                     tracing::info!(path = %controller.node.display(), %error, "Steam Controller disconnected");
                 }
                 false
@@ -687,16 +780,24 @@ impl Controllers {
 
     fn scan(&mut self, dev: &Path, sys: &Path, ignored: &[(u16, u16)]) {
         let found = pad::scan(dev, sys);
+        let clients = pad::steam_clients(dev, sys);
         self.manual.retain(|node| node.exists());
-        self.failures.retain(|node, _| found.iter().any(|f| f.event == *node || f.steam_client() == Some(node.as_path())));
+        self.failures.retain(|node, _| found.iter().any(|f| f.event == *node) || clients.iter().any(|c| c.node == *node));
         self.left_out
             .retain(|p| found.iter().any(|f| f.event == *p));
+        self.resting
+            .retain(|out| found.iter().any(|f| out.pad.found.same_device(f)));
+        self.unfit
+            .retain(|unfit| found.iter().any(|f| unfit.same_device(f)));
         // A receiver's joystick interface can show up a scan before its keyboard one: let it go once it is known.
         self.pads.retain(|pad| {
             !found
                 .iter()
                 .any(|f| f.keyboard_joystick && f.event == pad.path())
         });
+        if self.focused {
+            self.open_steam(&clients, &found, ignored);
+        }
         for entry in found {
             if entry.keyboard_joystick {
                 if !self.left_out.contains(&entry.event) {
@@ -726,35 +827,16 @@ impl Controllers {
             let seated = self.pads.iter().position(|p| p.path() == entry.event);
             if let Some(node) = entry.steam_client()
                 && !self.manual.iter().any(|path| path == node)
+                && (!self.focused || self.steam.iter().any(|(_, pad)| pad.node == node))
             {
-                if !self.focused || self.steam.iter().any(|(_, pad)| pad.node == node) {
-                    continue;
-                }
-                match steam::Controller::open(&entry) {
-                    Ok(controller) => {
-                        self.failures.remove(node);
-                        tracing::info!(path = %node.display(), "Steam Controller connected");
-                        let id = if let Some(index) = seated {
-                            self.pads.remove(index).id
-                        } else {
-                            let id = self.next_id;
-                            self.next_id += 1;
-                            id
-                        };
-                        self.steam.push((id, controller));
-                        continue;
-                    }
-                    Err(error) if seated.is_none() && self.failures.insert(node.to_path_buf(), error.kind()) != Some(error.kind()) => {
-                        tracing::warn!(path = %node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
-                    }
-                    Err(_) => {}
-                }
-            }
-            if seated.is_some() {
                 continue;
             }
+            if seated.is_some() || self.unfit.iter().any(|unfit| unfit.same_device(&entry)) {
+                continue;
+            }
+            let device = entry.clone();
             let (event, vendor, product) = (entry.event.clone(), entry.vendor, entry.product);
-            match Pad::open(entry, self.next_id) {
+            match Pad::open(entry, self.next_id, &mut self.resting) {
                 Ok(pad) => {
                     self.next_id += 1;
                     self.failures.remove(&event);
@@ -762,7 +844,7 @@ impl Controllers {
                     self.left_out.retain(|p| *p != event);
                 }
                 // Tried again at each scan, so a pad whose stick was only held at plug-in is seated once it is let go.
-                Err(NotSeated::Resting(axis)) if !self.left_out.contains(&event) => {
+                Err(NotSeated::Resting(Some(axis))) if !self.left_out.contains(&event) => {
                     tracing::info!(
                         path = %event.display(),
                         vendor = format_args!("{vendor:04x}"),
@@ -775,6 +857,45 @@ impl Controllers {
                 Err(NotSeated::Io(error)) => {
                     if self.failures.insert(event.clone(), error.kind()) != Some(error.kind()) {
                         tracing::warn!(path = %event.display(), %error, "evdev pad could not be opened");
+                    }
+                }
+                Err(NotSeated::Unreadable) => self.unfit.push(device),
+                Err(NotSeated::Resting(_)) => {}
+            }
+        }
+    }
+
+    fn open_steam(&mut self, clients: &[pad::SteamClient], found: &[Found], ignored: &[(u16, u16)]) {
+        for client in clients {
+            let node = client.node.as_path();
+            if ignored.contains(&(client.vendor, client.product))
+                || self.manual.iter().any(|path| path == node)
+                || self.steam.iter().any(|(_, pad)| pad.node == node)
+            {
+                continue;
+            }
+            let present = found.iter().any(|f| f.steam_client() == Some(node));
+            if !present && *self.steam_desktop.get_or_insert_with(steam_desktop) {
+                continue;
+            }
+            match steam::Controller::open(client, present) {
+                Ok(controller) => {
+                    self.failures.remove(node);
+                    let seated = self.pads.iter().position(|p| p.pad.found.steam_client() == Some(node));
+                    let id = if let Some(index) = seated {
+                        self.pads.remove(index).id
+                    } else {
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        id
+                    };
+                    self.steam.push((id, controller));
+                }
+                Err(error) if self.failures.insert(node.to_path_buf(), error.kind()) != Some(error.kind()) => {
+                    if present {
+                        tracing::warn!(path = %node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
+                    } else {
+                        tracing::warn!(path = %node.display(), %error, "Steam Controller held by another program could not be opened");
                     }
                 }
                 Err(_) => {}
@@ -793,12 +914,23 @@ impl Controllers {
         seats.map(|seat| seat.is_some_and(|id| self.pads.iter().any(|p| p.id == id && p.create_pressed)))
     }
 
+    /// Whether the pad's prompts show PlayStation buttons: its ids name a PlayStation pad, or the player chose them.
     pub fn is_sony(&self, id: u64) -> bool {
-        self.pads.iter().any(|p| p.id == id && p.sony)
+        self.icons(id) == icons::Family::PlayStation
     }
 
+    /// Whether the pad's prompts show Nintendo Switch buttons: its ids name a Switch pad, or the player chose them.
     pub fn is_nintendo(&self, id: u64) -> bool {
-        self.pads.iter().any(|p| p.id == id && p.nintendo)
+        self.icons(id) == icons::Family::Nintendo
+    }
+
+    fn icons(&self, id: u64) -> icons::Family {
+        let named = match self.pads.iter().find(|p| p.id == id) {
+            Some(pad) if pad.sony => icons::Family::PlayStation,
+            Some(pad) if pad.nintendo => icons::Family::Nintendo,
+            _ => icons::Family::Xbox,
+        };
+        icons::shown(named)
     }
 
     pub fn rumble(&mut self, id: u64, low: u16, high: u16) {
@@ -812,29 +944,27 @@ impl Controllers {
 
 #[cfg(test)]
 mod tests {
-    use super::{VIEW, create_and_touchpad};
+    use super::create_and_touchpad;
 
     #[test]
-    fn create_is_the_camera_and_the_touchpad_the_map_while_the_touchpad_reads() {
+    fn create_is_the_camera_while_the_touchpad_reads_and_the_map_otherwise() {
         let mut down = false;
-        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, true));
-        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, false), "a hold is one press");
-        assert_eq!(create_and_touchpad(0, &mut down, Some(Some(true))), (VIEW, false));
-    }
-
-    #[test]
-    fn create_stays_the_map_without_a_touchpad() {
-        let mut down = false;
-        assert_eq!(create_and_touchpad(VIEW, &mut down, None), (VIEW, false));
-    }
-
-    #[test]
-    fn a_failed_touchpad_read_keeps_create_as_the_map_and_recovery_does_not_replay_a_held_press() {
-        let mut down = false;
-        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(None)), (VIEW, false), "failed read: Create is View");
-        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, false), "still held: no camera change");
-        assert_eq!(create_and_touchpad(0, &mut down, Some(Some(false))), (0, false));
-        assert_eq!(create_and_touchpad(VIEW, &mut down, Some(Some(false))), (0, true), "a new press after recovery");
+        // (buttons read, extras read, touchpad) -> (buttons, extras, camera press)
+        type Step = ((u32, u32), Option<Option<bool>>, (u32, u32, bool), &'static str);
+        let steps: [Step; 9] = [
+            ((VIEW, CREATE), None, (VIEW, CREATE, false), "no touchpad"),
+            ((0, 0), Some(Some(true)), (VIEW, TOUCHPAD, false), "the click is View and the touchpad"),
+            ((VIEW, CREATE), Some(Some(false)), (0, CREATE, true), "Create alone"),
+            ((VIEW, CREATE), Some(Some(false)), (0, CREATE, false), "a hold is one press"),
+            ((VIEW, CREATE), Some(None), (VIEW, CREATE, false), "failed read: Create is View"),
+            ((VIEW, CREATE), Some(Some(false)), (0, CREATE, false), "still held: no camera change"),
+            ((0, 0), Some(Some(false)), (0, 0, false), "let go"),
+            ((VIEW, CREATE | GUIDE), Some(Some(true)), (VIEW, CREATE | GUIDE | TOUCHPAD, true), "all at once"),
+            ((0, GUIDE), Some(Some(false)), (0, GUIDE, false), "Guide passes through"),
+        ];
+        for (read, touchpad, want, why) in steps {
+            assert_eq!(create_and_touchpad(read, &mut down, touchpad), want, "{why}");
+        }
     }
 
     use super::*;
@@ -903,6 +1033,23 @@ mod tests {
         assert_eq!(read(BTN_TR), MENU);
         assert_eq!(read(BTN_TL2), LEFT_STICK);
         assert_eq!(read(BTN_TR2), RIGHT_STICK);
+    }
+
+    #[test]
+    fn guide_and_the_pads_own_back_button_are_extras_and_buttons_stay_as_they_were() {
+        for (layout, held, buttons, extras) in [
+            (Layout::Xbox, &[BTN_MODE][..], 0, GUIDE),
+            (Layout::Gamepad, &[BTN_MODE, BTN_SELECT], VIEW, GUIDE | CREATE),
+            (Layout::Gapless, &[BTN_MODE], 0, GUIDE),
+            (Layout::Gapless, &[BTN_TL], VIEW, CREATE),
+            (Layout::Gapless, &[BTN_SELECT], 0, 0),
+            (Layout::Classic, &[BTN_MODE], LEFT_STICK, 0),
+            (Layout::Classic, &[KEY_PREVIOUS], VIEW, CREATE),
+            (Layout::Xbox, &[BTN_SOUTH], A, 0),
+        ] {
+            let pad = snapshot_read(layout, held, &[]);
+            assert_eq!((pad.buttons, pad.extras), (buttons, extras), "{layout:?} {held:?}");
+        }
     }
 
     #[test]
@@ -1017,6 +1164,21 @@ mod tests {
     }
 
     #[test]
+    fn the_database_maps_pads_whose_driver_keeps_hid_numbers() {
+        // hid-pl binds the Twin PlayStation adapter (0810:0001) for its rumble and numbers its buttons as
+        // hid-generic does.
+        for driver in ["hid-generic", "pantherlord"] {
+            assert!(hid_numbered(driver), "{driver}");
+        }
+        for driver in ["xpad", "playstation", "sony", "hid-steam", "nintendo", ""] {
+            assert!(!hid_numbered(driver), "{driver}");
+        }
+        // The adapter that reached hid-pl in the report: USB, 0810:0001, version 0x0110.
+        let guid = sdl_map::guid(0x0003, 0x0810, 0x0001, 0x0110);
+        assert!(sdl_map::lookup(guid, true).is_some(), "the database maps the Twin PlayStation adapter");
+    }
+
+    #[test]
     fn layouts_come_from_buttons_and_driver() {
         let pad = keys(&[BTN_SOUTH]);
         // A pad on a driver takes the driver's layout; a uinput pad (no
@@ -1099,7 +1261,7 @@ mod tests {
                 })
             };
             let k = keys(&[if layout == Layout::Joystick { BTN_JOYSTICK } else { BTN_GAMEPAD }]);
-            assert_eq!(resting_stick(layout, None, &Snapshot { keys: &k, abs: &abs }), want, "{case}");
+            assert_eq!(resting_stick(layout, None, &Snapshot { keys: &k, abs: &abs }, RESTING_MOST), want, "{case}");
         }
     }
 
@@ -1128,7 +1290,7 @@ mod tests {
         // Without the SDL mapping, gamepad_axes treats Z/Rz as the right stick (since Rx is absent);
         // with the mapping, Z/Rz are triggers so resting at 0 is allowed.
         assert_eq!(
-            resting_stick(Layout::Gapless, Some((&mapping, &numbering)), &Snapshot { keys: &k, abs: &read_rest }),
+            resting_stick(Layout::Gapless, Some((&mapping, &numbering)), &Snapshot { keys: &k, abs: &read_rest }, RESTING_MOST),
             None,
         );
         let axes_pegged = [
@@ -1146,7 +1308,7 @@ mod tests {
             })
         };
         assert_eq!(
-            resting_stick(Layout::Gapless, Some((&mapping, &numbering)), &Snapshot { keys: &k, abs: &read_pegged }),
+            resting_stick(Layout::Gapless, Some((&mapping, &numbering)), &Snapshot { keys: &k, abs: &read_pegged }, RESTING_MOST),
             Some(ABS_X),
         );
     }

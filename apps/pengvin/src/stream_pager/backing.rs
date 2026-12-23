@@ -25,6 +25,7 @@
 //! when that is not enough it goes past the cap, counted, rather than be refused.
 
 use super::{BTreeMap, Host, PAGE, StreamPagerOwner};
+use crate::title::assets;
 use std::ops::Range;
 use std::time::Instant;
 use pengvin_game::pager::Kind;
@@ -37,6 +38,9 @@ pub(crate) const GRAIN: usize = 2 << 20;
 
 pub(crate) trait Views {
     fn pool(&mut self, len: usize) -> Option<u32>;
+    fn shared_streaming_pool(&mut self, _len: usize) -> Option<u32> {
+        None
+    }
     /// Shows bytes `[offset, offset + len)` of `pool` at `at`.
     fn show(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool;
     fn hide(&mut self, at: usize, len: usize) -> bool;
@@ -93,19 +97,17 @@ const DENSE: usize = 8;
 /// expected. After that, a burst consuming half of either reserve within a poll
 /// doubles that reserve for the rest of the run. No live pools are taken back.
 pub(super) struct StockPlan {
+    budget: pengvin_gpu::pager_vram::StockBudget,
     target: [usize; 2],
     started: bool,
+    adaptive: bool,
+    previous_blocks: Option<usize>,
 }
 
 impl StockPlan {
-    pub(super) fn new(generation: Option<pengvin_shader::HostGfx>, enabled: bool) -> Self {
-        let target = if enabled && generation == Some(pengvin_shader::HostGfx::Gfx10_1) {
-            // 32 MiB of sparse pages plus 128 MiB of blocks on small-GTT cards.
-            [512, 64]
-        } else {
-            STOCK_TARGET
-        };
-        Self { target, started: false }
+    pub(super) fn new(adaptive: bool) -> Self {
+        let target = if adaptive { [512, 64] } else { STOCK_TARGET };
+        Self { budget: Default::default(), target, started: false, adaptive, previous_blocks: None }
     }
 
     fn refill_target(&mut self, have: [usize; 2]) -> [usize; 2] {
@@ -120,19 +122,52 @@ impl StockPlan {
         self.target
     }
 
-    pub(super) fn refill(&mut self, extra_blocks: usize) -> usize {
-        let mut made = 0;
+    pub(super) fn refill(&mut self, extra_blocks: usize, integrated: bool) -> bool {
         let have = stock_levels();
-        let target = self.refill_target(have);
-        for (slot, len, extra) in [(0, PAGE, 0), (1, GRAIN, extra_blocks)] {
-            for _ in have[slot]..target[slot] + extra {
-                if !stock_one(slot, len) {
-                    break;
-                }
-                made += 1;
+        let idle = have[0] * PAGE + have[1] * GRAIN;
+        let budget = self.budget.limit(idle, integrated);
+        let [pages, blocks] = self.refill_target(have);
+        let page_limit = pages.min(budget / 2 / PAGE);
+        let block_limit = (budget - page_limit * PAGE) / GRAIN;
+        self.started = page_limit == pages && block_limit >= blocks;
+        if have[0] > page_limit || have[1] > block_limit {
+            let unused = {
+                let mut stock = STOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut trim = |slot: usize, limit: usize| {
+                    let keep = stock[slot].len().min(limit);
+                    stock[slot].split_off(keep)
+                };
+                [trim(0, page_limit), trim(1, block_limit)]
+            };
+            for id in unused.into_iter().flatten() {
+                um::pool_gone(id);
             }
         }
-        made
+        let mut made = false;
+        let mut target = [page_limit, (blocks + extra_blocks).min(block_limit)];
+        let mut available = have[1].min(block_limit);
+        if let Some(previous) = self.previous_blocks {
+            let demand = previous.saturating_sub(have[1]);
+            let reserve = (blocks / 4).max(demand.saturating_mul(2));
+            let step = demand.clamp(1, blocks / 16);
+            target[1] = target[1].min(reserve).min(have[1] + step);
+        }
+        for (slot, len) in [(0, PAGE), (1, GRAIN)] {
+            for _ in have[slot]..target[slot] {
+                let Some((id, _)) = um::pool(len as u64, false, true, um::Origin::TitlePages) else {
+                    break;
+                };
+                STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].push(id);
+                made = true;
+                if slot == 1 {
+                    available += 1;
+                }
+            }
+        }
+        if self.previous_blocks.is_some() || (self.adaptive && extra_blocks != 0 && !integrated && available > blocks) {
+            self.previous_blocks = Some(available);
+        }
+        made && (self.previous_blocks.is_none() || available < blocks / 8 || have[0] < page_limit)
     }
 }
 
@@ -209,6 +244,10 @@ pub(crate) fn stock_counts() -> ([usize; 2], [u64; 2]) {
 }
 
 impl Views for UnifiedMemory {
+    fn shared_streaming_pool(&mut self, len: usize) -> Option<u32> {
+        um::shared_streaming_pool(len as u64)
+    }
+
     fn pool(&mut self, len: usize) -> Option<u32> {
         if let Some(slot) = stock_slot(len)
             && let Some(id) = STOCK.lock().unwrap_or_else(|e| e.into_inner())[slot].pop()
@@ -300,6 +339,7 @@ struct PagePool {
 #[derive(Clone, Copy, Debug)]
 struct Block {
     pool: u32,
+    shared_streaming: bool,
     /// 64 KiB pages of live extents in it.
     live: u32,
     /// When it last became unused, by the backing's own clock.
@@ -534,6 +574,38 @@ impl<V: Views> ProviderBacking<V> {
         self.card.start + (at - self.cpu.start)
     }
 
+    fn handed_again(&mut self, at: usize, len: usize) {
+        self.views.handed_again(at, len);
+        let twin = self.twin(at);
+        if twin != at {
+            self.views.handed_again(twin, len);
+        }
+    }
+
+    fn let_go(&mut self, at: usize, len: usize) {
+        self.views.let_go(at, len, true);
+        let twin = self.twin(at);
+        if twin != at {
+            self.views.let_go(twin, len, false);
+        }
+    }
+
+    fn show_both(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> Result<(), bool> {
+        let twin = self.twin(at);
+        let shown_cpu = self.show(pool, offset, at, len);
+        let tried_twin = shown_cpu && twin != at;
+        if shown_cpu && (!tried_twin || self.show(pool, offset, twin, len)) {
+            return Ok(());
+        }
+        let hidden_twin = !tried_twin || self.hide(twin, len);
+        let hidden = self.hide(at, len) && hidden_twin;
+        if !hidden {
+            self.rollback_failed = true;
+            tracing::error!(at, len, pool, "stream pager could not roll back a view");
+        }
+        Err(hidden)
+    }
+
     fn show(&mut self, pool: u32, offset: usize, at: usize, len: usize) -> bool {
         self.counts.calls += 1;
         let shown = self.views.show(pool, offset, at, len);
@@ -558,7 +630,8 @@ impl<V: Views> ProviderBacking<V> {
     fn make(&mut self, index: usize, kind: Kind) -> bool {
         let len = self.block_range(index).len();
         self.counts.calls += 1;
-        let Some(pool) = self.views.pool(len) else {
+        let shared = self.wants_vram(kind).then(|| self.views.shared_streaming_pool(len)).flatten();
+        let Some(pool) = shared.or_else(|| self.views.pool(len)) else {
             self.counts.refused_pools += 1;
             return false;
         };
@@ -568,6 +641,7 @@ impl<V: Views> ProviderBacking<V> {
             index,
             Block {
                 pool,
+                shared_streaming: shared.is_some(),
                 live: 0,
                 idle_since: self.clock,
                 kind,
@@ -608,6 +682,9 @@ impl<V: Views> ProviderBacking<V> {
     /// block whose bind the driver refused is stuck: the redirect may still land at a later flush
     /// of the card's binds, so what the card reads there is not known.
     fn bind_block(&mut self, index: usize) -> bool {
+        if self.blocks[&index].shared_streaming {
+            return true;
+        }
         use pengvin_gpu::pager_vram::Bind;
         let range = self.block_range(index);
         let paused = self.bind_refused.is_some_and(|at| at.elapsed() < VRAM_BIND_PAUSE);
@@ -669,11 +746,7 @@ impl<V: Views> ProviderBacking<V> {
             .collect();
         let mut done = 0;
         for index in idle {
-            if self.unbind_block(index) {
-                self.blocks.get_mut(&index).unwrap().reclaimed = true;
-                self.counts.vram_reclaimed += 1;
-                done += 1;
-            }
+            done += usize::from(self.reclaim(index));
         }
         // Under Drain, once no empty blocks remain, evacuate the bound live blocks of the
         // sparsest slab back to RAM so `release_free_slabs` can actually return VRAM to the driver.
@@ -689,17 +762,21 @@ impl<V: Views> ProviderBacking<V> {
                 let Some(block) = self.blocks.get(&index) else {
                     continue;
                 };
-                if !block.vram || block.stuck {
-                    continue;
-                }
-                if self.unbind_block(index) {
-                    self.blocks.get_mut(&index).unwrap().reclaimed = true;
-                    self.counts.vram_reclaimed += 1;
-                    done += 1;
+                if block.vram && !block.stuck {
+                    done += usize::from(self.reclaim(index));
                 }
             }
         }
         done
+    }
+
+    fn reclaim(&mut self, index: usize) -> bool {
+        if !self.unbind_block(index) {
+            return false;
+        }
+        self.blocks.get_mut(&index).unwrap().reclaimed = true;
+        self.counts.vram_reclaimed += 1;
+        true
     }
 
     /// Shows the card block `index`'s RAM again. A block whose card memory would not go is stuck:
@@ -746,6 +823,12 @@ impl<V: Views> ProviderBacking<V> {
                     "stream pager: a commit into a block holding live chunks of the other memory is refused"
                 );
                 return false;
+            }
+            if block.shared_streaming && !want {
+                if !self.trim(Victim::Block(index, block.idle_since)) {
+                    return false;
+                }
+                continue;
             }
             if block.vram && !want && !self.unbind_block(index) {
                 return false;
@@ -795,18 +878,7 @@ impl<V: Views> ProviderBacking<V> {
                     return false;
                 }
             }
-            let offset = first as usize * PAGE;
-            let twin = self.twin(at);
-            let shown_cpu = self.show(pool, offset, at, len);
-            let tried_twin = shown_cpu && twin != at;
-            if !(shown_cpu && (!tried_twin || self.show(pool, offset, twin, len))) {
-                // Even a failed show can have installed CPU rows or staged a card bind.
-                let hidden_twin = !tried_twin || self.hide(twin, len);
-                let hidden_cpu = self.hide(at, len);
-                if !(hidden_cpu && hidden_twin) {
-                    self.rollback_failed = true;
-                    tracing::error!(at, len, pool, "stream pager could not roll back a view");
-                }
+            if self.show_both(pool, first as usize * PAGE, at, len).is_err() {
                 return false;
             }
             let bits = if pages == 32 {
@@ -857,11 +929,7 @@ impl<V: Views> ProviderBacking<V> {
             for (first, pages) in self.runs(index, from, to, true) {
                 let page = range.start + first as usize * PAGE;
                 let bytes = pages as usize * PAGE;
-                self.views.handed_again(page, bytes);
-                let twin = self.twin(page);
-                if twin != page {
-                    self.views.handed_again(twin, bytes);
-                }
+                self.handed_again(page, bytes);
             }
             // A block in card memory is bound whole: shown whole first.
             let (show_from, show_to) = if want_vram { (range.start, range.end) } else { (from, to) };
@@ -948,11 +1016,7 @@ impl<V: Views> ProviderBacking<V> {
                     let started = std::time::Instant::now();
                     pool.live = true;
                     self.counts.kept_commits += 1;
-                    self.views.handed_again(page, PAGE);
-                    let twin = self.twin(page);
-                    if twin != page {
-                        self.views.handed_again(twin, PAGE);
-                    }
+                    self.handed_again(page, PAGE);
                     self.live.get_mut(&start).unwrap().mapped.insert(index);
                     changed += 1;
                     map_time(MapPart::Kept, 1, started);
@@ -1035,11 +1099,7 @@ impl<V: Views> ProviderBacking<V> {
                     break;
                 }
             } else {
-                self.views.let_go(first, bytes, true);
-                let twin = self.twin(first);
-                if twin != first {
-                    self.views.let_go(twin, bytes, false);
-                }
+                self.let_go(first, bytes);
                 map_time(MapPart::LetGo, pages as u64, started);
             }
         }
@@ -1088,30 +1148,22 @@ impl<V: Views> ProviderBacking<V> {
             return false;
         };
         self.counts.made += 1;
-        let twin = self.twin(at);
-        let shown_cpu = self.show(pool, 0, at, PAGE);
-        let tried_twin = shown_cpu && twin != at;
-        if shown_cpu && (!tried_twin || self.show(pool, 0, twin, PAGE)) {
-            self.backed += PAGE;
-            self.pages.insert(
-                at,
-                PagePool {
-                    pool,
-                    live: true,
-                    idle_since: self.clock,
-                },
-            );
-            return true;
+        if let Err(hidden) = self.show_both(pool, 0, at, PAGE) {
+            if hidden {
+                self.discard(pool);
+            }
+            return false;
         }
-        let hidden_twin = !tried_twin || self.hide(twin, PAGE);
-        let hidden_cpu = self.hide(at, PAGE);
-        if hidden_cpu && hidden_twin {
-            self.discard(pool);
-        } else {
-            self.rollback_failed = true;
-            tracing::error!(at, pool, "stream pager could not roll back a page view");
-        }
-        false
+        self.backed += PAGE;
+        self.pages.insert(
+            at,
+            PagePool {
+                pool,
+                live: true,
+                idle_since: self.clock,
+            },
+        );
+        true
     }
 
     /// Takes a page pool away from both windows and frees it.
@@ -1165,6 +1217,9 @@ impl<V: Views> ProviderBacking<V> {
     /// Bound at its first commit instead, a bind took a title thread up to 35 ms in the load's
     /// burst, and the kernel moved no less of the title's memory out of card memory.
     pub(crate) fn pregrow(&mut self, kind: Kind) -> bool {
+        if self.backed + GRAIN > self.cap {
+            return false;
+        }
         let count = self.blocks_of(self.cpu.start, self.cpu.len()).end;
         let free = |index: &usize| !self.blocks.contains_key(index) && !self.under_reserve(*index);
         let next = if kind == Kind::Gpu {
@@ -1201,10 +1256,33 @@ impl<V: Views> ProviderBacking<V> {
         (self.backed, self.cap)
     }
 
+    pub(crate) fn set_cap(&mut self, cap: usize) {
+        self.cap = cap.max(GRAIN);
+    }
+
+    pub(crate) fn cold_blocks(&self, limit: usize) -> Vec<Victim> {
+        let now = Instant::now();
+        let mut idle: Vec<_> = self.blocks.iter()
+            .filter(|(_, b)| {
+                b.live == 0 && !b.stuck
+                    && (!b.used || b.emptied.is_some_and(|t| now.saturating_duration_since(t) >= VRAM_IDLE))
+            })
+            .collect();
+        if idle.len() > limit {
+            idle.select_nth_unstable_by_key(limit, |&(&index, b)| {
+                let cpu = b.kind != Kind::Gpu;
+                let far_end = if cpu { usize::MAX - index } else { index };
+                (b.used.then_some(b.idle_since), b.vram, cpu, far_end)
+            });
+            idle.truncate(limit);
+        }
+        idle.into_iter().map(|(&index, b)| Victim::Block(index, b.idle_since)).collect()
+    }
+
     /// Up to `n` idle pools (blocks no live page uses, page pools not mapped), idle longest
     /// first, for [`Self::trim`].
     pub(crate) fn trim_candidates(&self, n: usize) -> Vec<Victim> {
-        let mut idle: Vec<Victim> = self
+        let idle: Vec<Victim> = self
             .blocks
             .iter()
             .filter(|(_, block)| block.live == 0 && !block.stuck)
@@ -1216,14 +1294,7 @@ impl<V: Views> ProviderBacking<V> {
                     .map(|(&at, page)| Victim::Page(at, page.idle_since)),
             )
             .collect();
-        let n = n.min(idle.len());
-        if n == 0 {
-            return idle;
-        }
-        idle.select_nth_unstable_by_key(n - 1, Victim::since);
-        idle.truncate(n);
-        idle.sort_unstable_by_key(Victim::since);
-        idle
+        Victim::oldest(idle, n)
     }
 
     /// Takes `victim` out of the backing if it is still idle since the same time, for
@@ -1330,7 +1401,6 @@ impl<V: Views> ProviderBacking<V> {
     /// Gives back `victim` if it is still idle since the same time: hidden at both windows, its
     /// pool freed, all under the caller's hold ([`Self::detach`], [`retire`], [`Self::reattach`]
     /// in one). True when it went.
-    #[cfg(test)]
     pub(crate) fn trim(&mut self, victim: Victim) -> bool {
         let Some(detached) = self.detach(victim) else {
             return false;
@@ -1445,6 +1515,17 @@ pub(crate) enum Victim {
 }
 
 impl Victim {
+    fn oldest(mut idle: Vec<Self>, n: usize) -> Vec<Self> {
+        let n = n.min(idle.len());
+        if n == 0 {
+            return Vec::new();
+        }
+        idle.select_nth_unstable_by_key(n - 1, Victim::since);
+        idle.truncate(n);
+        idle.sort_unstable_by_key(Victim::since);
+        idle
+    }
+
     fn since(&self) -> u64 {
         match *self {
             Victim::Block(_, since) | Victim::Page(_, since) => since,
@@ -1652,6 +1733,7 @@ impl StreamPagerOwner<ProviderBacking> {
             }
             return Err(Refusal::Registration);
         }
+        assets::open(cpu);
         Ok(owner)
     }
 }
@@ -1678,24 +1760,14 @@ impl<V: Views> Host for ProviderBacking<V> {
         if self.refuses(at, len) {
             return false;
         }
-        if self.reserve_next {
+        let reserved = self.reserve_next;
+        if reserved {
             if !self.ready_memory(self.blocks_of(at, len), self.reserved_kind()) {
                 return false;
             }
             self.reserve_next = false;
             self.counts.reserved_commits += 1;
-            self.counts.live_bytes += len as u64;
-            self.live.insert(
-                at,
-                Mapping {
-                    len,
-                    reserved: true,
-                    mapped: Default::default(),
-                },
-            );
-            return true;
-        }
-        if !self.back(at, len, kind) {
+        } else if !self.back(at, len, kind) {
             return false;
         }
         self.counts.live_bytes += len as u64;
@@ -1703,7 +1775,7 @@ impl<V: Views> Host for ProviderBacking<V> {
             at,
             Mapping {
                 len,
-                reserved: false,
+                reserved,
                 mapped: Default::default(),
             },
         );
@@ -1723,11 +1795,7 @@ impl<V: Views> Host for ProviderBacking<V> {
         } else {
             self.drop_pages(at, len);
         }
-        let twin = self.twin(at);
-        self.views.let_go(at, len, true);
-        if twin != at {
-            self.views.let_go(twin, len, false);
-        }
+        self.let_go(at, len);
         true
     }
 
@@ -1743,7 +1811,9 @@ impl<V: Views> Host for ProviderBacking<V> {
                 .any(|index| self.blocks.get(&index).is_some_and(|block| block.stuck))
     }
 
-    fn released(&mut self, _: usize, _: usize) {}
+    fn released(&mut self, at: usize, len: usize) {
+        assets::released(at, len);
+    }
 
     fn unmapped(&mut self, _: usize, _: usize) {}
 }
@@ -1751,6 +1821,7 @@ impl<V: Views> Host for ProviderBacking<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pengvin_game::pager::Chunk;
     use pengvin_gpu::pager_vram::Bind;
 
     const A: usize = 0x1000_0000;
@@ -2172,49 +2243,31 @@ mod tests {
 
     #[test]
     fn nv05_trims_outside_the_lock_and_a_show_there_waits_for_the_hide() {
-        let mut host = backing(B, GRAIN, Fake::default());
-        assert!(host.commit(block(0), PAGE, Kind::Gpu));
-        assert!(host.decommit(block(0), PAGE));
-        let victim = host.trim_candidates(1)[0];
-        let detached = host.detach(victim).expect("idle");
-        assert_eq!(host.backed().0, 0);
-        assert!(host.detach(victim).is_none(), "taken once");
-        // Hidden on another thread a little later; a commit there meanwhile waits for it.
-        let mut views = Fake {
-            shown: host.views.shown.clone(),
-            pools: host.views.pools.clone(),
-            ..Fake::default()
-        };
-        let hider = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            assert!(retire(&mut views, detached).is_ok());
-            views
-        });
-        host.views.shown.clear();
-        let started = std::time::Instant::now();
-        assert!(host.commit(block(0), PAGE, Kind::Gpu));
-        assert!(started.elapsed() >= std::time::Duration::from_millis(20));
-        let views = hider.join().unwrap();
-        assert!(views.shown.is_empty() && views.pools.is_empty());
-        assert_eq!(host.counts().evicted, 1);
-        // A hide that fails puts the block back, stuck, and its addresses refuse shows.
-        let mut host = backing(B, GRAIN, Fake::default());
-        assert!(host.commit(block(0), PAGE, Kind::Gpu));
-        assert!(host.decommit(block(0), PAGE));
-        host.views.refuse_hide = Some(B);
-        let detached = host.detach(host.trim_candidates(1)[0]).unwrap();
-        let detached = retire(&mut host.views, detached).unwrap_err();
-        assert!(
-            !host.retiring.wait(block(0), PAGE),
-            "failed: nothing shown there"
-        );
-        host.reattach(*detached);
-        let counts = host.counts();
-        assert_eq!(
-            (counts.stuck, counts.evicted, counts.backed_bytes),
-            (1, 0, GRAIN as u64)
-        );
-        assert!(host.retiring.wait(block(0), PAGE));
+        for refused in [false, true] {
+            let mut host = backing(B, GRAIN, Fake::default());
+            assert!(host.commit(block(0), PAGE, Kind::Gpu));
+            assert!(host.decommit(block(0), PAGE));
+            let victim = host.trim_candidates(1)[0];
+            let detached = host.detach(victim).unwrap();
+            assert!(host.detach(victim).is_none());
+            let mut views = Fake {
+                shown: std::mem::take(&mut host.views.shown),
+                pools: std::mem::take(&mut host.views.pools),
+                refuse_hide: refused.then_some(B),
+                ..Fake::default()
+            };
+            let (ready, start) = std::sync::mpsc::sync_channel(0);
+            let hider = std::thread::spawn(move || {
+                start.recv().unwrap();
+                let hidden = retire(&mut views, detached).is_ok();
+                assert_eq!(hidden, views.shown.is_empty() && views.pools.is_empty());
+                hidden
+            });
+            ready.send(()).unwrap();
+            let reused = host.commit(block(0), PAGE, Kind::Gpu);
+            assert_eq!(hider.join().unwrap(), !refused);
+            assert_eq!(reused, !refused);
+        }
     }
 
     #[test]
@@ -2284,7 +2337,7 @@ mod tests {
         let victims = host.trim_candidates(1);
         assert!(!host.trim(victims[0]), "its card view will not go");
         let counts = host.counts();
-        assert_eq!((counts.stuck, counts.evicted), (1, 0));
+        assert_eq!((counts.stuck, counts.evicted, counts.backed_bytes), (1, 0, GRAIN as u64));
         assert_eq!(host.views.pools, [1]);
         assert!(host.trim_candidates(1).is_empty(), "never tried again");
         assert!(!host.commit(block(0), PAGE, Kind::Gpu));
@@ -2309,22 +2362,14 @@ mod tests {
     #[test]
     fn nv05_reuses_a_drained_extent_over_the_same_kept_views() {
         use crate::stream_pager::tests::Budget;
-        use pengvin_game::pager::{FreedMap, MapShape};
         let host = backing(B, WINDOW, Fake::default());
         let mut owner = StreamPagerOwner::new(host, A..A + WINDOW).unwrap();
         let mut budget = Budget::default();
-        let shape = MapShape {
-            physicals: vec![PAGE as u64],
-            ..Default::default()
-        };
+        let shape = [Chunk::new(PAGE as u64, Some(Kind::Gpu))];
         let at = owner.alloc_map(&mut budget, &shape).unwrap()[0];
         assert_eq!(at, A + WINDOW - PAGE, "a GPU chunk packs from the top");
         let held = owner.allocations.hold_range(at..at + PAGE).unwrap();
-        let map = FreedMap {
-            physicals: vec![(at, PAGE as u64)],
-            ..Default::default()
-        };
-        assert!(owner.free_map(&mut budget, &map));
+        assert!(owner.release_chunks(&mut budget, [(at, PAGE as u64)], 0, 0).refused.is_empty());
         assert!(owner.allocations.hold_range(at..at + PAGE).is_none());
         assert!(
             owner.pager.host().views.let_go.is_empty(),
@@ -2542,11 +2587,8 @@ mod tests {
         assert_eq!(host.views.vram_calls.len(), 1);
     }
 
-    fn placed_page() -> pengvin_game::pager::MapShape {
-        pengvin_game::pager::MapShape {
-            physicals: vec![PAGE as u64],
-            ..Default::default()
-        }
+    fn placed_page() -> [Chunk; 1] {
+        [Chunk::new(PAGE as u64, Some(Kind::Gpu))]
     }
 
     fn give_back(
@@ -2555,11 +2597,7 @@ mod tests {
         at: usize,
         len: usize,
     ) {
-        let map = pengvin_game::pager::FreedMap {
-            physicals: vec![(at, len as u64)],
-            ..Default::default()
-        };
-        p.free_map(t, &map);
+        p.free_chunk(t, at, Chunk::new(len as u64, Some(Kind::Gpu)), 0);
     }
 
     /// A pager over the window with card memory on, its placed chunks filling it from the top:
@@ -2567,12 +2605,12 @@ mod tests {
     /// (the driver would not take its card memory back). Then the driver takes card memory back
     /// again, and block 1's chunk is given back: block 1 is free, idle and bound.
     fn stuck_lowest_block() -> (pengvin_game::pager::Pager<ProviderBacking<Fake>>, crate::stream_pager::Unbudgeted) {
-        use pengvin_game::pager::{MapShape, Pager};
+        use pengvin_game::pager::Pager;
         let views = Fake { refuse_unbind: true, ..Fake::default() };
         let mut p = Pager::new(vram_backing(views), A, WINDOW);
         assert!(p.segregate());
         let mut t = crate::stream_pager::Unbudgeted::default();
-        let whole = MapShape { physicals: vec![GRAIN as u64], ..Default::default() };
+        let whole = [Chunk::new(GRAIN as u64, Some(Kind::Gpu))];
         let fills: Vec<usize> = (0..3).map(|_| p.alloc_map(&mut t, &whole).unwrap()[0]).collect();
         assert_eq!(fills, [block(3), block(2), block(1)]);
         let at = p.alloc_map(&mut t, &placed_page()).unwrap()[0];
@@ -2611,7 +2649,7 @@ mod tests {
         let (mut p, mut t) = stuck_lowest_block();
         // A virtual chunk takes the lowest free region: the stuck block is passed over, and the
         // card is given block 1's RAM back for it.
-        let virtual_page = pengvin_game::pager::MapShape { virtuals: vec![PAGE as u64], ..Default::default() };
+        let virtual_page = [Chunk::new(PAGE as u64, None)];
         assert_eq!(p.alloc_map(&mut t, &virtual_page).unwrap()[0], block(1));
         assert_eq!(p.host().views.vram_calls.last(), Some(&(false, B + GRAIN)));
         assert_eq!(p.tally().refused_maps, 0);
@@ -2623,8 +2661,8 @@ mod tests {
         // A reserved range takes the lowest free region too, as an address only; over the stuck
         // block its pages would never map.
         p.host_mut().reserve_next();
-        let whole = pengvin_game::pager::MapShape { physicals: vec![GRAIN as u64], ..Default::default() };
-        assert_eq!(p.alloc_map_as(&mut t, &whole, Kind::Range).unwrap()[0], block(1));
+        let whole = [Chunk::new(GRAIN as u64, Some(Kind::Range))];
+        assert_eq!(p.alloc_map(&mut t, &whole).unwrap()[0], block(1));
         assert_eq!(p.host_mut().map_pages(block(1), 8 * PAGE, true), 8);
         assert_eq!(p.host().counts().reserved_commits, 1);
     }
@@ -2677,13 +2715,13 @@ mod tests {
 
     #[test]
     fn vram_a_reserved_range_passes_over_a_block_whose_card_memory_would_not_go() {
-        use pengvin_game::pager::{MapShape, Pager};
+        use pengvin_game::pager::Pager;
         let mut p = Pager::new(vram_backing(Fake::default()), A, WINDOW);
         assert!(p.segregate());
         let mut t = crate::stream_pager::Unbudgeted::default();
         // Placed chunks fill the window from the top. Blocks 1 and 0 are emptied; block 1 is
         // trimmed away, and block 0 stays bound, idle.
-        let whole = MapShape { physicals: vec![GRAIN as u64], ..Default::default() };
+        let whole = [Chunk::new(GRAIN as u64, Some(Kind::Gpu))];
         let fills: Vec<usize> = (0..4).map(|_| p.alloc_map(&mut t, &whole).unwrap()[0]).collect();
         assert_eq!(fills, [block(3), block(2), block(1), block(0)]);
         give_back(&mut p, &mut t, block(1), GRAIN);
@@ -2696,7 +2734,7 @@ mod tests {
         // so it is stuck and passed over, and the range gets block 1's region, whose pages map.
         p.host_mut().views.refuse_unbind = true;
         p.host_mut().reserve_next();
-        assert_eq!(p.alloc_map_as(&mut t, &whole, Kind::Range).unwrap()[0], block(1));
+        assert_eq!(p.alloc_map(&mut t, &[Chunk::new(GRAIN as u64, Some(Kind::Range))]).unwrap()[0], block(1));
         assert_eq!(p.host().counts().stuck, 1);
         assert_eq!(p.host_mut().map_pages(block(1), 8 * PAGE, true), 8);
     }

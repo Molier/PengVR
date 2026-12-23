@@ -348,20 +348,16 @@ impl LoweringCtx<'_> {
             self.b.label(header);
             let i = self.b.alloc_id();
             let i_next = self.b.alloc_id();
-            self.b.emit(OP_PHI, &[u32_ty, i, zero, entry, i_next, next]);
+            self.b.define(OP_PHI, u32_ty, i, &[zero, entry, i_next, next]);
             let near_phi: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
             let near_next: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
             let found_phi: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
             let found_next: [u32; 4] = std::array::from_fn(|_| self.b.alloc_id());
             for k in 0..4 {
-                self.b.emit(
-                    OP_PHI,
-                    &[near_ty, near_phi[k], far, entry, near_next[k], next],
-                );
-                self.b.emit(
-                    OP_PHI,
-                    &[u32_ty, found_phi[k], miss, entry, found_next[k], next],
-                );
+                self.b
+                    .define(OP_PHI, near_ty, near_phi[k], &[far, entry, near_next[k], next]);
+                self.b
+                    .define(OP_PHI, u32_ty, found_phi[k], &[miss, entry, found_next[k], next]);
             }
             let more = self.b.emit_res(OP_U_LESS_THAN, bool_ty, &[i, four]);
             self.b.loop_merge(done, next);
@@ -383,13 +379,11 @@ impl LoweringCtx<'_> {
                 let kc = self.b.const_u32(k as u32);
                 let is_k = self.b.emit_res(OP_I_EQUAL, bool_ty, &[i, kc]);
                 self.b
-                    .emit(OP_SELECT, &[near_ty, near_next[k], is_k, near, near_phi[k]]);
-                self.b.emit(
-                    OP_SELECT,
-                    &[u32_ty, found_next[k], is_k, found, found_phi[k]],
-                );
+                    .define(OP_SELECT, near_ty, near_next[k], &[is_k, near, near_phi[k]]);
+                self.b
+                    .define(OP_SELECT, u32_ty, found_next[k], &[is_k, found, found_phi[k]]);
             }
-            self.b.emit(OP_I_ADD, &[u32_ty, i_next, i, one]);
+            self.b.define(OP_I_ADD, u32_ty, i_next, &[i, one]);
             self.b.branch(header);
 
             self.b.label(done);
@@ -445,12 +439,11 @@ impl LoweringCtx<'_> {
         if self.opts.target.rtz_f32 && !self.opts.strip_custom_ext_for_validation {
             let f32_ty = self.b.ty_f32();
             let vec3_ty = self.b.ty_vec3_f32();
-            let ext = self.b.import_ext(RADV_ALU_EXT_NAME);
             let axes: [u32; 3] = std::array::from_fn(|axis| {
                 let [plane, neg_origin, inv] =
                     [plane, neg_origin, inv].map(|v| self.b.composite_extract(f32_ty, v, axis as u32));
-                let from = self.b.ext_inst(f32_ty, ext, RADV_ALU_FADD_RTZ, &[plane, neg_origin]);
-                self.b.ext_inst(f32_ty, ext, RADV_ALU_FMUL_RTZ, &[from, inv])
+                let from = self.b.emit_res(OP_F_ADD_RTZ, f32_ty, &[plane, neg_origin]);
+                self.b.emit_res(OP_F_MUL_RTZ, f32_ty, &[from, inv])
             });
             return self.b.composite_construct(vec3_ty, &axes);
         }
@@ -529,23 +522,15 @@ impl LoweringCtx<'_> {
             .b
             .emit_res(OP_LOGICAL_OR, bvec3_ty, &[away_up, away_down]);
         let huge = self.b.emit_res(OP_IS_INF, bvec3_ty, &[rounded]);
-        let bounded = self.b.emit_res(OP_LOGICAL_NOT, bvec3_ty, &[huge]);
-        let away = self.b.emit_res(OP_LOGICAL_AND, bvec3_ty, &[away, bounded]);
+        // In ray_slab_v3, stepping either infinity's encoding down by one
+        // gives the largest finite value of that sign. Only step on overflow.
+        let finite = self.b.emit_res(OP_LOGICAL_NOT, bvec3_ty, &[any_inf]);
+        let step = self.b.select(bvec3_ty, huge, finite, away);
         let bits = self.b.bitcast(uvec3_ty, rounded);
         let one_s = self.b.const_u32(1);
         let one = self.splat_u32_v3(one_s);
         let closer = self.b.emit_res(OP_I_SUB, uvec3_ty, &[bits, one]);
-        let bits = self.b.select(uvec3_ty, away, closer, bits);
-
-        let finite = self.b.emit_res(OP_LOGICAL_NOT, bvec3_ty, &[any_inf]);
-        let overflow = self.b.emit_res(OP_LOGICAL_AND, bvec3_ty, &[huge, finite]);
-        let sign_s = self.b.const_u32(0x8000_0000);
-        let sign = self.splat_u32_v3(sign_s);
-        let sign = self.b.emit_res(OP_BITWISE_AND, uvec3_ty, &[bits, sign]);
-        let largest_s = self.b.const_u32(0x7F7F_FFFF);
-        let largest = self.splat_u32_v3(largest_s);
-        let largest = self.b.emit_res(OP_BITWISE_OR, uvec3_ty, &[sign, largest]);
-        let bits = self.b.select(uvec3_ty, overflow, largest, bits);
+        let bits = self.b.select(uvec3_ty, step, closer, bits);
         self.b.bitcast(vec3_ty, bits)
     }
 

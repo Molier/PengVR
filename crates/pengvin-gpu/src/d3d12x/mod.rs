@@ -3,8 +3,11 @@ pub(crate) use pengvin_vk::d3d12x::usage;
 pub(crate) mod backend;
 pub(crate) mod barriers;
 pub(crate) mod bindless_split;
+mod buffer_pool;
 pub(crate) mod bound;
 pub(crate) mod last_binds;
+mod fault;
+pub use fault::on_device_fault;
 pub(crate) mod marks;
 pub(crate) mod capture;
 mod c2;
@@ -21,12 +24,16 @@ pub(crate) mod dxgi;
 pub(crate) mod fence;
 pub(crate) mod first_use;
 mod floating_ui;
+pub use floating_ui::{WorldWidget, begin_world_widget, end_world_widget};
 pub(crate) mod heap;
 pub(crate) mod card_formats;
 pub(crate) mod indirect;
+mod light_cache;
 pub(crate) mod list;
+pub use list::aside;
+#[cfg(feature = "frame-work")]
+pub use list::work;
 mod native;
-mod radiance;
 pub(crate) mod object_store;
 pub(crate) mod objects;
 pub use objects::warm::{frontend as shader_frontend, start as warm_objects};
@@ -45,16 +52,17 @@ pub(crate) mod pipeline;
 pub mod precompile;
 pub(crate) mod queue;
 pub(crate) mod sends;
-pub(crate) mod shipped;
+pub mod shipped;
 pub(crate) mod sync;
 pub(crate) mod textures;
 pub(crate) mod release_slots;
-pub mod rt_shadow_denoise;
+pub mod pro_shadows;
+mod rt_shadow_denoise;
 pub(crate) mod slot_map;
 pub(crate) mod ui_layouts;
 pub(crate) mod code_layouts;
 pub(crate) mod views;
-pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp};
+pub use descriptors::{encode_typed_buffer_vsharp, encode_vertex_buffer_vsharp, staged};
 
 #[cfg(test)]
 mod tests;
@@ -62,7 +70,7 @@ mod tests;
 #[doc(hidden)]
 pub use backend::set_compile_concurrency;
 #[doc(hidden)]
-pub use compiler::{drain_pool, set_pool_workers};
+pub use compiler::{drain_pool, on_urgent_compile, set_pool_workers};
 #[doc(hidden)]
 pub use pipeline::{
     DumpCompile, DumpStage, PooledPso, census_shipped_stencil_back_masks,
@@ -71,10 +79,10 @@ pub use pipeline::{
 };
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 
 use crate::object::HRESULT;
-pub(crate) use crate::frame::{count_draws, drawn};
+pub(crate) use crate::frame::drawn;
 
 pub(crate) const GRAPHICS_FIRST_USER: u32 = 8;
 pub(crate) const COMPUTE_FIRST_USER: u32 = 4;
@@ -111,12 +119,9 @@ pub(crate) struct RootLayout {
     pub memory: bool,
 }
 
-fn rd_u32(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at + 4)
-        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
-}
-
 pub(crate) fn root_layout(rts0: &[u8], compute: bool) -> Option<RootLayout> {
+    use crate::root_signature::{read_u32 as rd_u32, table_ranges, PARAM_32BIT_CONSTANTS, PARAM_DESCRIPTOR_TABLE, RANGE_UAV};
+
     let version = rd_u32(rts0, 0)?;
     let count = rd_u32(rts0, 4)? as usize;
     let table_at = rd_u32(rts0, 8)? as usize;
@@ -132,53 +137,39 @@ pub(crate) fn root_layout(rts0: &[u8], compute: bool) -> Option<RootLayout> {
     let mut spill = 0u32;
     let mut params = Vec::with_capacity(count.min(128));
     let mut uav_tables = Vec::new();
-    let range_stride = if version == 1 { 20usize } else { 24usize };
-    let range_off_field = if version == 1 { 16usize } else { 20usize };
     for i in 0..count.min(128) {
         let kind = rd_u32(rts0, table_at + 12 * i)?;
         let data = rd_u32(rts0, table_at + 12 * i + 8)? as usize;
         let dwords = match kind {
-            0 => {
-                if let (Some(range_count), Some(range_off)) =
-                    (rd_u32(rts0, data), rd_u32(rts0, data + 4))
-                {
-                    let mut running = 0u32;
-                    for j in 0..(range_count as usize).min(256) {
-                        let Some(at) = (range_off as usize).checked_add(range_stride * j) else {
-                            break;
+            PARAM_DESCRIPTOR_TABLE => {
+                if let Some(ranges) = table_ranges(rts0, data, version) {
+                    let mut running = 0;
+                    for r in ranges.take(256).map_while(|r| r) {
+                        let offset = match r.offset_in_descriptors_from_table_start {
+                            u32::MAX => running,
+                            n => n,
                         };
-                        let (Some(range_type), Some(num_desc), Some(off_raw)) = (
-                            rd_u32(rts0, at),
-                            rd_u32(rts0, at + 4),
-                            rd_u32(rts0, at + range_off_field),
-                        ) else {
-                            break;
-                        };
-                        let offset = if off_raw == u32::MAX { running } else { off_raw };
-                        if range_type == 1 && num_desc != 0 {
-                            uav_tables.push(UavTableRange {
-                                param: i,
-                                offset,
-                                count: num_desc,
-                            });
+                        let count = r.num_descriptors;
+                        if r.range_type == RANGE_UAV && count != 0 {
+                            uav_tables.push(UavTableRange { param: i, offset, count });
                         }
-                        if num_desc != u32::MAX {
-                            running = offset.saturating_add(num_desc);
+                        if count != u32::MAX {
+                            running = offset.saturating_add(count);
                         }
                     }
                 }
                 1
             }
-            1 => rd_u32(rts0, data + 8)?,
+            PARAM_32BIT_CONSTANTS => rd_u32(rts0, data + 8)?,
             _ => 2,
         };
-        let location = if user + dwords <= limit {
+        let location = if dwords <= limit - user {
             let loc = RootLocation::UserSgpr(user);
             user += dwords;
             loc
         } else {
             let loc = RootLocation::Spill(spill);
-            spill += dwords;
+            spill = spill.checked_add(dwords)?;
             loc
         };
         params.push(RootSlot {
@@ -200,6 +191,23 @@ static FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 static LOST_REASON: AtomicI32 = AtomicI32::new(0);
 static GUARDED: AtomicBool = AtomicBool::new(false);
 static SHADOW_BATCH: AtomicBool = AtomicBool::new(false);
+
+mod tree_visibility;
+pub use tree_visibility::{selected_tree_roots, tree_child_alpha};
+
+pub fn tree_view_frame() -> u32 {
+    backend::presents_completed() as u32
+}
+
+// Publish the live multiplier and fade end as one snapshot per dispatch.
+static TREE_HANDOFF: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_tree_handoff(multiplier: f32, limit: f32) {
+    let pair = u64::from(multiplier.to_bits()) | (u64::from(limit.to_bits()) << 32);
+    if TREE_HANDOFF.swap(pair, Ordering::Relaxed) != pair {
+        tree_visibility::reset();
+    }
+}
 
 // Shared vertical depth atlas for the enhanced sun shadow presets.
 pub const SHADOW_TILE: u32 = 4096;
@@ -270,25 +278,24 @@ pub(crate) fn report_failure(why: &'static str, device_lost: bool) {
         return;
     }
     GUARDED.store(true, Ordering::Release);
-    let told = if device_lost {
-        let card = accounts::refresh_budget_sample(std::time::Duration::ZERO);
-        ram_side_full(why, card.gtt_used, card.gtt_total, crate::um::card_unreached())
-    } else {
-        None
-    };
+    let card = device_lost.then(|| accounts::refresh_budget_sample(std::time::Duration::ZERO));
+    let told = card.and_then(|card| ram_side_full(why, card.gtt_used, card.gtt_total, crate::um::card_unreached()));
+    let card = card.map(|card| (card, told.is_some()));
     let told = told.as_deref().unwrap_or(why);
     if device_lost && let Some(tell) = ON_DEVICE_LOST.get() {
         tell(told);
     }
     let (send, done) = std::sync::mpsc::channel();
-    let report = move || {
-        report_diagnostics(why, device_lost);
-        let _ = send.send(());
-    };
-    if std::thread::Builder::new().name("gpu loss".into()).spawn(report).is_err()
-        || done.recv_timeout(std::time::Duration::from_secs(1)).is_err()
-    {
+    let report = move || report_diagnostics(why, card, send);
+    let _ = std::thread::Builder::new().name("gpu loss".into()).spawn(report);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let facts = done.recv_timeout(std::time::Duration::from_secs(1)).ok();
+    let left = until.saturating_duration_since(std::time::Instant::now());
+    if facts.is_none() || done.recv_timeout(left) != Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
         tracing::warn!("device fault: diagnostics did not finish");
+    }
+    if device_lost && fault::enabled() {
+        fault::tell(&facts.unwrap_or_else(|| fault::unfinished(why, card)));
     }
     if let Some(f) = FAILURE.get() {
         f(told);
@@ -344,32 +351,54 @@ mod ram_side_tests {
     }
 }
 
-fn report_diagnostics(why: &str, device_lost: bool) {
-    let faults = if device_lost { crate::vk::context::report_device_fault() } else { Vec::new() };
-    for (reported, precision) in faults {
+fn report_diagnostics(
+    why: &str,
+    card: Option<(accounts::BudgetSample, bool)>,
+    send: std::sync::mpsc::Sender<pengvin_core::diagnostics::gpu::Title>,
+) {
+    use pengvin_core::diagnostics::gpu::{Owner, Resources, State};
+    let device_lost = card.is_some();
+    let mut title = fault::unfinished(why, card);
+    let mut found = Resources::default();
+    let faults = if device_lost { crate::vk::context::report_device_fault(&mut title.vulkan) } else { Vec::new() };
+    let looked = !faults.is_empty();
+    for (index, reported, precision) in faults {
         let (at, len) = crate::vk::context::fault_window(reported, precision);
-        crate::host_rt::report_fault(at, len);
+        match crate::host_rt::report_fault(at, len) {
+            Some(owners) => owners.into_iter().for_each(|owner| found.overlap(index, owner, State::Live, None)),
+            None => found.unchecked(Owner::RayTracingBuffer),
+        }
         let owners = textures::owners_of(at, len);
         let gone = crate::vk::image::let_go_over(at, len);
         let blocks = crate::vk::memory::whose(at, len);
-        let slabs = crate::vk::directory::slabs_over(at, len);
-        let dir_blocks = crate::vk::directory::blocks_over(at, len);
         let range = format!("{at:#x}..={:#x}", at + (len - 1));
         if owners.is_none() {
+            found.unchecked(Owner::Texture);
             tracing::error!(address = format_args!("{reported:#x}"), %range, "device fault: the texture store is held by another thread, our images not looked at");
         }
         if gone.is_none() {
+            found.unchecked(Owner::ImageMemory);
             tracing::error!(address = format_args!("{reported:#x}"), %range, "device fault: the ring of image memory let go is held by another thread, not looked at");
         }
         let (textures_looked, ring_looked) = (owners.is_some(), gone.is_some());
         let (owners, gone) = (owners.unwrap_or_default(), gone.unwrap_or_default());
         for owner in &owners {
+            found.overlap(index, owner.owner, owner.state, None);
             tracing::error!(address = format_args!("{reported:#x}"), %range, %owner, "device fault: one of our images overlaps the possible fault range now");
         }
         for what in &gone {
+            let state = if what.destroyed { State::Destroyed } else { State::LetGo };
+            found.overlap(index, Owner::ImageMemory, state, Some(what.frames_since));
             tracing::error!(address = format_args!("{reported:#x}"), %range, %what, "device fault: image memory let go recently overlaps the possible fault range");
         }
         for block in &blocks {
+            match block {
+                crate::vk::memory::Whose::Live(block) => {
+                    found.overlap(index, block.owner, if block.in_use { State::Live } else { State::LiveFree }, None)
+                }
+                crate::vk::memory::Whose::Freed(block) => found.overlap(index, block.owner, State::Freed, block.frames_since),
+                crate::vk::memory::Whose::Skipped(block) => found.unchecked(block.owner),
+            }
             match block {
                 crate::vk::memory::Whose::Live(block) => tracing::error!(
                     address = format_args!("{reported:#x}"),
@@ -391,54 +420,6 @@ fn report_diagnostics(why: &str, device_lost: bool) {
                 ),
             }
         }
-        for slab in &slabs {
-            match slab {
-                crate::vk::directory::SlabMatch::Live(slab) => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    %slab,
-                    "device fault: a live directory slab overlaps the possible fault range now"
-                ),
-                crate::vk::directory::SlabMatch::Freed(slab) => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    %slab,
-                    "device fault: a directory slab freed recently overlapped the possible fault range"
-                ),
-                crate::vk::directory::SlabMatch::Skipped => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    "device fault: the directory slab tracker is held by another thread, not looked at"
-                ),
-            }
-        }
-        for block in &dir_blocks {
-            match block {
-                crate::vk::directory::BlockMatch::Live(block) => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    %block,
-                    "device fault: a live directory block overlaps the possible fault range now"
-                ),
-                crate::vk::directory::BlockMatch::DroppedPendingRetire(block) => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    %block,
-                    "device fault: a dropped directory block awaiting GPU retire overlaps the possible fault range"
-                ),
-                crate::vk::directory::BlockMatch::Retired(block) => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    %block,
-                    "device fault: a retired directory block overlapped the possible fault range"
-                ),
-                crate::vk::directory::BlockMatch::Skipped => tracing::error!(
-                    address = format_args!("{reported:#x}"),
-                    %range,
-                    "device fault: the directory block tracker is held by another thread, not looked at"
-                ),
-            }
-        }
         let looked = textures_looked && ring_looked;
         if looked && owners.is_empty() && gone.is_empty() {
             tracing::error!(
@@ -449,8 +430,17 @@ fn report_diagnostics(why: &str, device_lost: bool) {
         }
     }
     if device_lost {
-        last_binds::tell(why);
+        if fault::enabled() {
+            title.execution = Some(fault::execution());
+            if let Some(memory) = &mut title.memory {
+                memory.budget = fault::budget();
+            }
+        }
+        title.shaders = last_binds::tell(why);
     }
+    title.resources = looked.then_some(found);
+    title.finished = true;
+    let _ = send.send(title);
     crate::host_rt::run_ends();
     accounts::tell(AT_DEVICE_LOSS);
 }

@@ -27,6 +27,7 @@ use crate::model::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
+use pengvin_link::{hosts, official};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
@@ -47,6 +48,8 @@ pub struct Services {
     pub validate: fn(&Config) -> Result<()>,
     pub controls: fn() -> serde_json::Value,
     pub report: fn(std::fs::File, &str) -> Result<Report, ReportIssue>,
+    /// Called after each run that ends: when runs take turns on several graphics cards, the next one starts on the next card.
+    pub next_card: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 #[derive(Args)]
 pub struct Cli {
@@ -62,6 +65,8 @@ enum Command {
     Host {
         #[arg(long)]
         key_file: Option<PathBuf>,
+        #[arg(long, value_name = "RECEIVER_ID")]
+        diagnostics: Option<iroh::EndpointId>,
     },
     Run {
         source: String,
@@ -263,12 +268,24 @@ fn metric(raw: &str) -> Result<study::Metric> {
         serde_json::json!({"name":name,"unit":unit,"phase":phase,"reduce":reduce,"window":window}),
     )?)
 }
-fn apply_settings(config: &mut Config, args: &[String]) -> Result<()> {
-    for raw in args {
-        let (key, value) = raw.split_once('=').context("expected KEY=VALUE")?;
+fn assign(config: &mut Config, parameter: bool, key: &str, value: &str) -> Result<()> {
+    if parameter {
+        config.parameters.insert(key.to_owned(), value.parse()?);
+    } else {
         config
             .set
             .insert(key.to_owned(), Scalar::Text(value.to_owned()));
+    }
+    Ok(())
+}
+fn apply(config: &mut Config, args: &[String], parameter: bool) -> Result<()> {
+    for raw in args {
+        let (key, value) = raw.split_once('=').context(if parameter {
+            "expected NAME=INTEGER"
+        } else {
+            "expected KEY=VALUE"
+        })?;
+        assign(config, parameter, key, value)?;
     }
     Ok(())
 }
@@ -355,6 +372,24 @@ fn read_patch(path: &Path) -> Result<Vec<u8>> {
     Ok(patch)
 }
 
+const RUSH_HOUR_FILES: [&str; 5] = [
+    "crates/pengvin-runtime/src/route/rush_hour.rs",
+    "crates/pengvin-runtime/src/route/rush_hour/pursuit.rs",
+    "crates/pengvin-runtime/src/route/rush_hour/gear.rs",
+    "crates/pengvin-runtime/src/route/rush_hour/lane.rs",
+    "crates/pengvin-core/src/measurement/rush_hour.rs",
+];
+
+fn rush_hour_digest(file: impl Fn(&str) -> Result<Vec<u8>>) -> Result<String> {
+    let mut route_hash = blake3::Hasher::new();
+    for path in RUSH_HOUR_FILES {
+        let bytes = file(path)
+            .context("This build does not have Rush hour. Apply a compatible --instrument revision to every setup.")?;
+        route_hash.update(blake3::hash(&bytes).as_bytes());
+    }
+    Ok(route_hash.finalize().to_hex().to_string())
+}
+
 impl Spec {
     fn sweep(&mut self, settings: &[String], params: &[String]) -> Result<()> {
         if settings.is_empty() && params.is_empty() {
@@ -391,25 +426,13 @@ impl Spec {
                     } else {
                         setup.name.map(|n| format!("{n} {value}"))
                     };
-                    if parameter {
-                        ensure!(
-                            !setup.config.parameters.contains_key(key),
-                            "{key} already has a fixed value"
-                        );
-                        setup
-                            .config
-                            .parameters
-                            .insert(key.to_owned(), value.parse()?);
+                    let fixed = if parameter {
+                        setup.config.parameters.contains_key(key)
                     } else {
-                        ensure!(
-                            !setup.config.set.contains_key(key),
-                            "{key} already has a fixed value"
-                        );
-                        setup
-                            .config
-                            .set
-                            .insert(key.to_owned(), Scalar::Text(value.to_owned()));
-                    }
+                        setup.config.set.contains_key(key)
+                    };
+                    ensure!(!fixed, "{key} already has a fixed value");
+                    assign(&mut setup.config, parameter, key, value)?;
                     expanded.push(setup);
                 }
             }
@@ -418,13 +441,11 @@ impl Spec {
         Ok(())
     }
     fn options(baseline: String, candidate: Option<String>, o: &Options) -> Self {
-        let mode = match o.scenario {
-            Some(model::Scenario::ShaderReplay | model::Scenario::Compilation) => {
-                model::Mode::Compilation
-            }
-            Some(model::Scenario::Startup) => model::Mode::FirstUse,
-            _ => model::Mode::Performance,
-        };
+        let mode = Settings {
+            scenario: o.scenario.unwrap_or_default(),
+            ..Default::default()
+        }
+        .mode();
         let label = match (mode, candidate.is_some()) {
             (model::Mode::Performance, false) => "Performance benchmark",
             (model::Mode::Performance, true) => "Performance comparison",
@@ -534,18 +555,7 @@ impl Spec {
                 None => tree,
             };
             if self.settings.scenario == model::Scenario::RushHour {
-                let mut route_hash = blake3::Hasher::new();
-                for path in [
-                    "crates/pengvin-loader/src/route/rush_hour.rs",
-                    "crates/pengvin-loader/src/route/rush_hour/pursuit.rs",
-                    "crates/pengvin-loader/src/route/rush_hour/gear.rs",
-                    "crates/pengvin-core/src/measurement/rush_hour.rs",
-                ] {
-                    let bytes = sources.file(&tree, path)
-                        .context("This build does not have Rush hour. Apply a compatible --instrument revision to every setup.")?;
-                    route_hash.update(blake3::hash(&bytes).as_bytes());
-                }
-                let digest = route_hash.finalize().to_hex().to_string();
+                let digest = rush_hour_digest(|path| sources.file(&tree, path))?;
                 ensure!(
                     route.get_or_insert_with(|| digest.clone()) == &digest,
                     "Rush hour differs between setups"
@@ -567,13 +577,10 @@ impl Spec {
                 prepared.insert(tree.clone(), sources.prepare(&tree, bases, blobs)?);
             }
             let build = prepared[&tree].clone();
-            let runtime = sources
-                .file(&tree, "crates/pengvin-core/src/measurement.rs")
-                .is_ok();
-            let instruments = sources
-                .file(&tree, "crates/pengvin-core/src/measurement/instruments.rs")
-                .is_ok();
-            let views = sources.file(&tree, "crates/pengvin-core/src/measurement/view.rs").is_ok();
+            let has = |path| sources.file(&tree, path).is_ok();
+            let runtime = has("crates/pengvin-core/src/measurement.rs");
+            let instruments = has("crates/pengvin-core/src/measurement/instruments.rs");
+            let views = has("crates/pengvin-core/src/measurement/view.rs");
             inputs.push(serde_json::json!({"view_checks":views,"pr":self.pr.filter(|_| merge.is_some()),"patch":patch_id,"instrument_patch":overlay_id,"mesa_from":mesa,"mesa_patch":patch,"instruments":instruments,"source":source,"merge":merge,"instrument":instrument,"snapshot":build.content,"changed":changed,"measurement_runtime":runtime}));
             builds.push(model::Variant {
                 name: v.name,
@@ -587,7 +594,7 @@ impl Spec {
         };
         let request = self.settings;
         let mut settings = Settings {
-            configuration: inputs.iter().all(|i| i["instruments"] == true),
+            configuration: every(&inputs, "instruments"),
             metrics: request.metrics,
             shots: request.shots,
             points: request.points,
@@ -636,10 +643,10 @@ impl Spec {
         }
         let gameplay = settings.launches_title();
         let minimum = if settings.native() {
-            ensure!(inputs.iter().all(|i| i["view_checks"] == true && i["instruments"] == true),
+            ensure!(every(&inputs, "view_checks") && every(&inputs, "instruments"),
                 "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
             if settings.scenario == model::Scenario::RushHour {
-                model::RUSH_HOUR
+                model::FULL_RUSH_HOUR
             } else {
                 model::VERIFIED
             }
@@ -657,11 +664,28 @@ impl Spec {
             sample: self.sample,
         };
         exp.validate()?;
+        if !exp.settings.shots.is_empty() {
+            let budget = exp.plan.pixel_budget();
+            for i in 0..exp.plan.variants.len() {
+                let Some(output @ [width, height]) = exp.config(i).resolution else { continue };
+                let mut pixels = 0;
+                for (j, shot) in exp.settings.shots.iter().enumerate() {
+                    let [_, _, w, h] = shot.region(output).with_context(|| {
+                        format!("Setup {i}: capture {} falls outside {width}×{height}", j + 1)
+                    })?;
+                    pixels += w as usize * h as usize;
+                }
+                ensure!(
+                    pixels <= budget,
+                    "Setup {i} needs {pixels} pixels per pass, but each pass allows {budget}"
+                );
+            }
+        }
         let needs_instruments = !exp.settings.metrics.is_empty()
             || exp.settings.dispatch.is_some()
             || exp.plan.variants.iter().any(|v| {
                 !v.config.parameters.is_empty()
-                    || matches!(v.config.precompile, Some(Precompile::Off))
+                    || v.config.precompile_off()
                     || v.config.set.contains_key("audio.mute")
                     || v.config.set.contains_key("display.depth_of_field")
             });
@@ -672,18 +696,26 @@ impl Spec {
         Ok((exp, inputs))
     }
 }
-fn hosts() -> impl Iterator<Item = iroh::EndpointId> {
-    include_str!("../hosts")
-        .lines()
-        .filter_map(|s| s.split_whitespace().next())
-        .map(|s| s.parse().expect("invalid experiment host"))
-}
-fn official() -> Result<iroh::EndpointId> {
-    hosts().next().context("no experiments host configured")
-}
 fn export(value: &impl serde::Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+fn describe(exp: &Experiment, inputs: &[serde_json::Value]) -> serde_json::Value {
+    serde_json::json!({
+        "title": exp.title,
+        "min_protocol": exp.min_protocol,
+        "save": exp.save,
+        "inputs": inputs,
+        "names": exp.plan.names(),
+        "configs": exp.configs(),
+        "target": exp.target,
+        "sample": exp.sample,
+        "settings": exp.settings,
+        "order": exp.plan.order,
+    })
+}
+fn every(inputs: &[serde_json::Value], key: &str) -> bool {
+    inputs.iter().all(|i| i[key] == true)
 }
 fn studio_authorized(path: &Path) -> Result<()> {
     let identity: iroh::EndpointId = std::fs::read_to_string(path.join("host-id"))?
@@ -697,7 +729,7 @@ fn studio_authorized(path: &Path) -> Result<()> {
 }
 fn require_runtime(inputs: &[serde_json::Value]) -> Result<()> {
     ensure!(
-        inputs.iter().all(|i| i["measurement_runtime"] == true),
+        every(inputs, "measurement_runtime"),
         "a selected build lacks the measurement runtime; use --instrument with a compatible revision"
     );
     Ok(())
@@ -759,16 +791,9 @@ async fn create(
             stride: op.dispatch_stride.unwrap_or(1),
         });
     }
-    let apply_params = |config: &mut Config, params: &[String]| -> Result<()> {
-        for raw in params {
-            let (name, value) = raw.split_once('=').context("expected NAME=INTEGER")?;
-            config.parameters.insert(name.to_owned(), value.parse()?);
-        }
-        Ok(())
-    };
     for variant in &mut spec.variants {
-        apply_settings(&mut variant.config, &op.set)?;
-        apply_params(&mut variant.config, &op.param)?;
+        apply(&mut variant.config, &op.set, false)?;
+        apply(&mut variant.config, &op.param, true)?;
         variant.config.defaults |= op.defaults;
     }
     if !op.candidate_set.is_empty()
@@ -791,8 +816,8 @@ async fn create(
         if let Some(mesa) = op.candidate_mesa {
             spec.variants[1].mesa = Some(mesa);
         }
-        apply_settings(&mut spec.variants[1].config, &op.candidate_set)?;
-        apply_params(&mut spec.variants[1].config, &op.candidate_param)?;
+        apply(&mut spec.variants[1].config, &op.candidate_set, false)?;
+        apply(&mut spec.variants[1].config, &op.candidate_param, true)?;
     }
     spec.sweep(&op.sweep, &op.sweep_param)?;
     if !op.order.is_empty() {
@@ -866,16 +891,14 @@ async fn create(
     if op.preview {
         let tmp = tempfile::tempdir()?;
         let (exp, inputs) = spec.prepare(repo, &bases, tmp.path())?;
-        let available = inputs.iter().all(|i| i["measurement_runtime"] == true);
+        let available = every(&inputs, "measurement_runtime");
         let matches = host::Host::open(path)?
             .machines()?
             .into_iter()
             .filter(|m| {
                 available
-                    && m.capabilities.protocol >= exp.min_protocol
-                    && m.capabilities.supports_driver(&exp)
+                    && m.capabilities.supports(&exp)
                     && exp.target.allows(&m.id)
-                    && exp.target.matches(&m.capabilities.hardware)
                     && exp
                         .plan
                         .builds()
@@ -883,21 +906,11 @@ async fn create(
                         .all(|b| b.best(&m.capabilities.bases).is_some())
             })
             .collect::<Vec<_>>();
-        return export(&serde_json::json!({
-            "title":exp.title,
-            "min_protocol": exp.min_protocol,
-            "save": exp.save,
-            "inputs": inputs,
-            "measurement_runtime":available,
-            "names": exp.plan.names(),
-            "configs": (0..exp.plan.variants.len()).map(|i|exp.config(i)).collect::<Vec<_>>(),
-            "target": exp.target,
-            "sample": exp.sample,
-            "matching": matches.len(),
-            "machines": matches,
-            "settings": exp.settings,
-            "order": exp.plan.sequence(),
-        }));
+        let mut plan = describe(&exp, &inputs);
+        plan["measurement_runtime"] = available.into();
+        plan["matching"] = matches.len().into();
+        plan["machines"] = serde_json::to_value(&matches)?;
+        return export(&plan);
     }
     if op.local {
         let blobs = tempfile::tempdir()?;
@@ -952,9 +965,9 @@ async fn create(
         if let Some(dir) = op.images {
             result.images(&dir, "local")?;
         }
-        let metrics = result.summary(&exp);
+        let metrics = result.metrics(&exp, model::Passes::All);
         export(
-            &serde_json::json!({"columns":evidence::columns(),"settings":exp.settings,"configs":(0..exp.plan.variants.len()).map(|i|exp.config(i)).collect::<Vec<_>>(),"order":exp.plan.order,"names":exp.plan.names(),"inputs":inputs,"instruments":result.samples(&exp.settings),"mode":mode,"execution":result,"observations":result.observations(),"outcome":result.outcome,"failure":result.failure_message(),"metrics":metrics}),
+            &serde_json::json!({"columns":evidence::columns(),"settings":exp.settings,"configs":exp.configs(),"order":exp.plan.order,"names":exp.plan.names(),"inputs":inputs,"instruments":result.samples(&exp.settings),"mode":mode,"execution":result,"observations":result.observations(),"outcome":result.outcome,"failure":result.failure_message(),"metrics":metrics}),
         )?;
         ensure!(
             result.outcome == model::Outcome::Completed,
@@ -978,7 +991,12 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
             .enable_all()
             .build()
     };
-    if let Command::Host { key_file } = cli.command {
+    if let Command::Host {
+        key_file,
+        diagnostics,
+    } = cli.command
+    {
+        pengvin_link::Access::check()?;
         storage::folder(&path)?;
         let key: iroh::SecretKey = match key_file {
             Some(file) => std::fs::read_to_string(file)?.trim().parse()?,
@@ -988,8 +1006,16 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
             !signing::authorities().any(|signer| signer == key.public()),
             "Use a separate network key"
         );
+        if let Some(id) = diagnostics {
+            ensure!(
+                id != key.public()
+                    && !hosts().any(|host| host == id)
+                    && !signing::authorities().any(|signer| signer == id),
+                "Use a separate diagnostics key"
+            );
+        }
         confinement::restrict(&path)?;
-        return runtime()?.block_on(host::serve(path, key));
+        return runtime()?.block_on(host::serve(path, key, diagnostics));
     }
     let repo = cli.checkout.unwrap_or(std::env::current_dir()?);
     runtime()?.block_on(dispatch(cli.command, path, repo, services))
@@ -1032,6 +1058,9 @@ async fn dispatch(
             let host = host::Host::open(&path)?;
             let mut spec = host.experiment(id)?;
             spec.authenticate(id, false)?;
+            if spec.settings.scenario == model::Scenario::RushHour {
+                spec.min_protocol = spec.min_protocol.max(model::FULL_RUSH_HOUR);
+            }
             if abba {
                 ensure!(spec.plan.variants.len() == 2, "ABBA requires two variants");
                 spec.plan.order = vec![0, 1, 1, 0];
@@ -1041,13 +1070,9 @@ async fn dispatch(
         }
         Command::Plan { id } => {
             let host = host::Host::open(&path)?;
-            let exp = host.experiment(id)?;
-            export(&serde_json::json!({
-                "id":id,"title":exp.title,"inputs":host.inputs(id)?,"settings":exp.settings,
-                "names":exp.plan.names(),"order":exp.plan.order,"target":exp.target,"sample":exp.sample,
-                "min_protocol":exp.min_protocol,"save":exp.save,
-                "configs":(0..exp.plan.variants.len()).map(|i|exp.config(i)).collect::<Vec<_>>(),
-            }))
+            let mut plan = describe(&host.experiment(id)?, &host.inputs(id)?);
+            plan["id"] = id.into();
+            export(&plan)
         }
         Command::Controls => export(&(services.controls)()),
         Command::Protocol => export(&model::PROTOCOL),
@@ -1093,5 +1118,28 @@ async fn dispatch(
         ),
         Command::Move { id, before } => host::Host::open(&path)?.move_before(id, before),
         Command::Close { id } => host::Host::open(&path)?.close(id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rush_hour_digest_reads_every_route_file_of_this_tree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let route = "crates/pengvin-runtime/src/route";
+        let shipped = std::fs::read_dir(root.join(route).join("rush_hour"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|name| format!("{route}/rush_hour/{name}"))
+            .chain([format!("{route}/rush_hour.rs")]);
+
+        let digest = rush_hour_digest(|path| Ok(std::fs::read(root.join(path))?));
+
+        assert!(digest.is_ok(), "{digest:?}");
+        for path in shipped {
+            assert!(RUSH_HOUR_FILES.contains(&path.as_str()), "{path} is not part of the digest");
+        }
     }
 }

@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,10 +11,10 @@ use pengvin_win32::com::{
     E_NOTIMPL, E_POINTER, Guid, register_activate_audio_interface_async, register_class_factory,
 };
 
+use super::lock;
 use super::sink::{AudioSink, AudioSpec, SinkBackend, SampleFormat};
+use super::xaudio2::{title_in, title_out};
 use crate::modules::xgameruntime::{HRESULT, S_OK};
-
-pub mod spatial;
 
 pub const S_FALSE: HRESULT = 1;
 pub const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
@@ -149,6 +150,7 @@ pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 pub const VT_EMPTY: u16 = 0;
+pub const VT_UI4: u16 = 19;
 pub const VT_LPWSTR: u16 = 31;
 pub const VT_BLOB: u16 = 65;
 
@@ -222,6 +224,19 @@ pub const PKEY_AUDIO_ENGINE_DEVICE_FORMAT: PropertyKey = PropertyKey {
     ),
     pid: 0,
 };
+
+/// `PKEY_AudioEndpoint_FormFactor`: what kind of device the endpoint is, an `EndpointFormFactor`.
+pub const PKEY_AUDIO_ENDPOINT_FORM_FACTOR: PropertyKey = PropertyKey {
+    fmtid: Guid::from_fields(
+        0x1DA5_D803,
+        0xD492,
+        0x4EDD,
+        [0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E],
+    ),
+    pid: 0,
+};
+
+const FORM_FACTOR_SPEAKERS: u32 = 1;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -441,10 +456,14 @@ pub(crate) fn guid_text(g: &Guid) -> String {
     )
 }
 
+fn cleared<T>(out: *mut *mut T) -> bool {
+    title_out(out, ptr::null_mut()) == S_OK
+}
+
 pub(crate) fn refused(at: &'static str, iid: &Guid) {
     static SEEN: Mutex<Vec<(&'static str, Guid)>> = Mutex::new(Vec::new());
     {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = lock(&SEEN);
         if seen.iter().any(|(a, g)| *a == at && g == iid) {
             return;
         }
@@ -457,97 +476,216 @@ pub(crate) fn refused(at: &'static str, iid: &Guid) {
     );
 }
 
-fn com_add_ref(object: *mut c_void) -> u32 {
-    let add_ref: extern "win64" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(*(*(object as *const *const usize)).add(1)) };
-    add_ref(object)
-}
-
-fn com_release(object: *mut c_void) -> u32 {
-    let release: extern "win64" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(*(*(object as *const *const usize)).add(2)) };
-    release(object)
-}
-
-fn activated(iid: Guid, forced_backend: Option<SinkBackend>) -> Option<*mut c_void> {
-    if iid == IID_IAUDIO_CLIENT || iid == IID_IAUDIO_CLIENT2 || iid == IID_IAUDIO_CLIENT3 {
-        Some(new_audio_client(forced_backend).cast())
-    } else if iid == spatial::IID_ISPATIAL_AUDIO_CLIENT
-        || iid == spatial::IID_ISPATIAL_AUDIO_CLIENT2
-    {
-        Some(spatial::new_client(forced_backend))
-    } else {
-        None
-    }
-}
-
-#[repr(C)]
-pub struct IMMDeviceEnumeratorVtbl {
-    pub QueryInterface: extern "win64" fn(*mut IMMDeviceEnumerator, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut IMMDeviceEnumerator) -> u32,
-    pub Release: extern "win64" fn(*mut IMMDeviceEnumerator) -> u32,
-    pub EnumAudioEndpoints: extern "win64" fn(*mut IMMDeviceEnumerator, u32, u32, *mut *mut c_void) -> HRESULT,
-    pub GetDefaultAudioEndpoint: extern "win64" fn(*mut IMMDeviceEnumerator, u32, u32, *mut *mut c_void) -> HRESULT,
-    pub GetDevice: extern "win64" fn(*mut IMMDeviceEnumerator, *const u16, *mut *mut c_void) -> HRESULT,
-    pub RegisterEndpointNotificationCallback: extern "win64" fn(*mut IMMDeviceEnumerator, *mut c_void) -> HRESULT,
-    pub UnregisterEndpointNotificationCallback: extern "win64" fn(*mut IMMDeviceEnumerator, *mut c_void) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct IMMDeviceEnumerator {
-    pub vtable: *const IMMDeviceEnumeratorVtbl,
-    ref_count: AtomicU32,
-    forced_backend: Option<SinkBackend>,
-}
-
-static DEVICE_ENUMERATOR_VTBL: IMMDeviceEnumeratorVtbl = IMMDeviceEnumeratorVtbl {
-    QueryInterface: enumerator_query_interface,
-    AddRef: enumerator_add_ref,
-    Release: enumerator_release,
-    EnumAudioEndpoints: enumerator_enum_audio_endpoints,
-    GetDefaultAudioEndpoint: enumerator_get_default_audio_endpoint,
-    GetDevice: enumerator_get_device,
-    RegisterEndpointNotificationCallback: enumerator_register_notification,
-    UnregisterEndpointNotificationCallback: enumerator_unregister_notification,
-};
-
-extern "win64" fn enumerator_query_interface(
-    this: *mut IMMDeviceEnumerator,
+pub(super) fn query_interface(
+    this: *mut c_void,
     riid: *const Guid,
     ppv: *mut *mut c_void,
+    iids: &[Guid],
+    at: &'static str,
+    add_ref: impl FnOnce() -> u32,
 ) -> HRESULT {
-    if ppv.is_null() {
+    if !cleared(ppv) {
         return E_POINTER;
     }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
+    let Some(iid) = title_in(riid) else {
+        return E_POINTER;
+    };
+    if iid != IID_IUNKNOWN && !iids.contains(&iid) {
+        refused(at, &iid);
+        return E_NOINTERFACE;
+    }
+    if add_ref() == 0 {
         return E_POINTER;
     }
-    let iid = unsafe { *riid };
-    if iid == IID_IUNKNOWN || iid == IID_IMMDEVICE_ENUMERATOR {
-        enumerator_add_ref(this);
-        unsafe { *ppv = this.cast() };
-        S_OK
-    } else {
-        refused("IMMDeviceEnumerator::QueryInterface", &iid);
-        E_NOINTERFACE
+    title_out(ppv, this)
+}
+
+trait Vtable: 'static {
+    const TABLE: &'static Self;
+    const QUERY: &'static str;
+    const IDS: &'static [Guid];
+}
+
+#[repr(C)]
+pub struct Object<V: 'static, T> {
+    pub vtable: &'static V,
+    refs: AtomicU32,
+    inner: T,
+}
+
+impl<V: 'static, T> Object<V, T> {
+    fn publish(inner: T) -> *mut Self where V: Vtable {
+        Box::into_raw(Box::new(Self {
+            vtable: V::TABLE,
+            refs: AtomicU32::new(1),
+            inner,
+        }))
     }
-}
 
-extern "win64" fn enumerator_add_ref(this: *mut IMMDeviceEnumerator) -> u32 {
-    // SAFETY: valid COM object pointer.
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
-}
+    extern "win64" fn query_interface(
+        this: *mut Self,
+        riid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HRESULT where V: Vtable {
+        query_interface(this.cast(), riid, out, V::IDS, V::QUERY, || Self::add_ref(this))
+    }
 
-extern "win64" fn enumerator_release(this: *mut IMMDeviceEnumerator) -> u32 {
-    // SAFETY: valid COM object pointer allocated via `Box::into_raw`.
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(unsafe { Box::from_raw(this) });
-        0
-    } else {
+    extern "win64" fn add_ref(this: *mut Self) -> u32 {
+        unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    extern "win64" fn release(this: *mut Self) -> u32 {
+        let prev = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            drop(unsafe { Box::from_raw(this) });
+        }
         prev - 1
+    }
+}
+
+/// The COM objects of one kind the title holds, by address, each with its reference count.
+///
+/// A call on one of our objects is answered from a table, never by reading the title's pointer.
+/// Begins: when the object is published to the title. During a call: the call holds the object
+/// (`Arc`) from its one lookup to its return, so a concurrent destroy or release cannot free it
+/// or let another object take its address mid-call. Ends: when the object is destroyed or its
+/// last reference released; from then until the allocator reuses the address, the pointer is
+/// refused (`E_POINTER`, `XAUDIO2_E_INVALID_CALL`, a count of 0).
+///
+/// Not covered: COM objects the title calls through must have their address as handle; once a
+/// later object of the same kind is allocated there, a stale pointer is that object's pointer
+/// and is answered as it, as on the console; we never read freed memory but cannot tell the two
+/// apart. Same for a voice passed as an argument and for task-queue port handles. APU
+/// connections and task-queue handles are opaque, so they are generated numbers never reused: a
+/// disconnected or closed handle is refused for the rest of the process. A task-queue handle
+/// also resolves, borrowed, while the runtime itself still owns the queue (pending delayed
+/// callback, in-flight XAsync work, process queue): usable and duplicable, closing it does
+/// nothing.
+pub(super) struct Live<T>(Mutex<BTreeMap<usize, (Arc<T>, u32)>>);
+
+impl<T> Live<T> {
+    pub(super) const fn new() -> Self {
+        Live(Mutex::new(BTreeMap::new()))
+    }
+
+    /// Hands `object` out with one reference; the title calls through the address returned.
+    pub(super) fn add(&self, object: T) -> *mut T {
+        let object = Arc::new(object);
+        let at = Arc::as_ptr(&object).cast_mut();
+        lock(&self.0).insert(at as usize, (object, 1));
+        at
+    }
+
+    /// Every live object with its count.
+    pub(super) fn all(&self) -> Vec<(Arc<T>, u32)> {
+        lock(&self.0).values().map(|(object, refs)| (Arc::clone(object), *refs)).collect()
+    }
+
+    pub(super) fn get(&self, this: *const T) -> Option<Arc<T>> {
+        lock(&self.0)
+            .get(&(this as usize))
+            .map(|(object, _)| Arc::clone(object))
+    }
+
+    /// The count after one more reference; 0 for an object that is not live.
+    pub(super) fn add_ref(&self, this: *const T) -> u32 {
+        lock(&self.0)
+            .get_mut(&(this as usize))
+            .map_or(0, |(_, refs)| {
+                *refs += 1;
+                *refs
+            })
+    }
+
+    /// The count after one reference fewer, with the object once none is left: it is dropped,
+    /// with its [`Drop`], when the caller lets go of it, outside this lock.
+    pub(super) fn release(&self, this: *const T) -> (u32, Option<Arc<T>>) {
+        let mut live = lock(&self.0);
+        let Some((_, refs)) = live.get_mut(&(this as usize)) else {
+            return (0, None);
+        };
+        *refs -= 1;
+        if *refs > 0 {
+            return (*refs, None);
+        }
+        (0, live.remove(&(this as usize)).map(|(object, _)| object))
+    }
+}
+
+macro_rules! interface {
+    ($object:ident: $vtbl:ident = $table:ident $(($inner:ty; $($id:ident),+))? {
+        $($slot:ident($($arg:ty),*) $(-> $ret:ty)? = $method:expr;)*
+    }) => {
+        $(
+            pub type $object = Object<$vtbl, $inner>;
+
+            impl Vtable for $vtbl {
+                const TABLE: &'static Self = &$table;
+                const QUERY: &'static str = concat!(stringify!($object), "::QueryInterface");
+                const IDS: &'static [Guid] = &[$($id),+];
+            }
+        )?
+
+        #[repr(C)]
+        pub struct $vtbl {
+            pub QueryInterface: extern "win64" fn(*mut $object, *const Guid, *mut *mut c_void) -> HRESULT,
+            pub AddRef: extern "win64" fn(*mut $object) -> u32,
+            pub Release: extern "win64" fn(*mut $object) -> u32,
+            $(pub $slot: extern "win64" fn(*mut $object $(, $arg)*) $(-> $ret)?,)*
+        }
+
+        static $table: $vtbl = $vtbl {
+            QueryInterface: $object::query_interface,
+            AddRef: $object::add_ref,
+            Release: $object::release,
+            $($slot: $method,)*
+        };
+    };
+}
+
+pub mod spatial;
+
+fn new_device(forced_backend: Option<SinkBackend>) -> *mut c_void {
+    IMMDevice::publish(forced_backend).cast()
+}
+
+#[repr(C)]
+struct UnknownVtbl {
+    _query_interface: usize,
+    add_ref: extern "win64" fn(*mut c_void) -> u32,
+    release: extern "win64" fn(*mut c_void) -> u32,
+}
+
+fn com_add_ref(object: *mut c_void) {
+    let methods = unsafe { &**object.cast::<*const UnknownVtbl>() };
+    (methods.add_ref)(object);
+}
+
+fn com_release(object: *mut c_void) {
+    let methods = unsafe { &**object.cast::<*const UnknownVtbl>() };
+    (methods.release)(object);
+}
+
+fn activate(iid: Guid, backend: Option<SinkBackend>, at: &'static str) -> Result<*mut c_void, HRESULT> {
+    if IAudioClient3Vtbl::IDS.contains(&iid) {
+        Ok(new_audio_client(backend).cast())
+    } else if spatial::supports_client(iid) {
+        Ok(spatial::new_client(backend))
+    } else {
+        refused(at, &iid);
+        Err(E_NOINTERFACE)
+    }
+}
+
+interface! {
+    IMMDeviceEnumerator: IMMDeviceEnumeratorVtbl = DEVICE_ENUMERATOR_VTBL
+        (Option<SinkBackend>; IID_IMMDEVICE_ENUMERATOR) {
+        EnumAudioEndpoints(u32, u32, *mut *mut c_void) -> HRESULT = enumerator_enum_audio_endpoints;
+        GetDefaultAudioEndpoint(u32, u32, *mut *mut c_void) -> HRESULT
+            = enumerator_get_default_audio_endpoint;
+        GetDevice(*const u16, *mut *mut c_void) -> HRESULT = enumerator_get_device;
+        RegisterEndpointNotificationCallback(*mut c_void) -> HRESULT = enumerator_notification;
+        UnregisterEndpointNotificationCallback(*mut c_void) -> HRESULT = enumerator_notification;
     }
 }
 
@@ -557,29 +695,23 @@ extern "win64" fn enumerator_enum_audio_endpoints(
     dw_state_mask: u32,
     pp_devices: *mut *mut c_void,
 ) -> HRESULT {
-    if pp_devices.is_null() {
+    if !cleared(pp_devices) {
         return E_POINTER;
     }
-    unsafe { *pp_devices = ptr::null_mut() };
     if data_flow > E_ALL {
         return E_INVALIDARG;
     }
-    let forced_backend = unsafe { (*this).forced_backend };
-    let count = if (data_flow == E_RENDER || data_flow == E_ALL)
-        && (dw_state_mask & DEVICE_STATE_ACTIVE) != 0
-    {
-        1
-    } else {
-        0
+    let endpoints = Endpoints {
+        count: u32::from(
+            (data_flow == E_RENDER || data_flow == E_ALL)
+                && (dw_state_mask & DEVICE_STATE_ACTIVE) != 0,
+        ),
+        forced_backend: unsafe { (*this).inner },
     };
-    let col = Box::new(IMMDeviceCollection {
-        vtable: &DEVICE_COLLECTION_VTBL,
-        ref_count: AtomicU32::new(1),
-        count,
-        forced_backend,
-    });
-    unsafe { *pp_devices = Box::into_raw(col).cast() };
-    S_OK
+    title_out(
+        pp_devices,
+        IMMDeviceCollection::publish(endpoints).cast(),
+    )
 }
 
 extern "win64" fn enumerator_get_default_audio_endpoint(
@@ -588,10 +720,9 @@ extern "win64" fn enumerator_get_default_audio_endpoint(
     role: u32,
     pp_endpoint: *mut *mut c_void,
 ) -> HRESULT {
-    if pp_endpoint.is_null() {
+    if !cleared(pp_endpoint) {
         return E_POINTER;
     }
-    unsafe { *pp_endpoint = ptr::null_mut() };
     // ERole: eConsole (0), eMultimedia (1), eCommunications (2).
     if role > 2 || data_flow > E_CAPTURE {
         return E_INVALIDARG;
@@ -599,14 +730,7 @@ extern "win64" fn enumerator_get_default_audio_endpoint(
     if data_flow == E_CAPTURE {
         return E_NOTFOUND;
     }
-    let forced_backend = unsafe { (*this).forced_backend };
-    let dev = Box::new(IMMDevice {
-        vtable: &DEVICE_VTBL,
-        ref_count: AtomicU32::new(1),
-        forced_backend,
-    });
-    unsafe { *pp_endpoint = Box::into_raw(dev).cast() };
-    S_OK
+    title_out(pp_endpoint, new_device(unsafe { (*this).inner }))
 }
 
 extern "win64" fn enumerator_get_device(
@@ -614,28 +738,16 @@ extern "win64" fn enumerator_get_device(
     pwstr_id: *const u16,
     pp_device: *mut *mut c_void,
 ) -> HRESULT {
-    if pp_device.is_null() {
+    if !cleared(pp_device) || pwstr_id.is_null() {
         return E_POINTER;
     }
-    unsafe { *pp_device = ptr::null_mut() };
-    if pwstr_id.is_null() {
-        return E_POINTER;
-    }
-    let id = unsafe { read_utf16_lossy(pwstr_id) };
-    if id != DEFAULT_DEVICE_ID {
+    if unsafe { read_utf16_lossy(pwstr_id) } != DEFAULT_DEVICE_ID {
         return E_NOTFOUND;
     }
-    let forced_backend = unsafe { (*this).forced_backend };
-    let dev = Box::new(IMMDevice {
-        vtable: &DEVICE_VTBL,
-        ref_count: AtomicU32::new(1),
-        forced_backend,
-    });
-    unsafe { *pp_device = Box::into_raw(dev).cast() };
-    S_OK
+    title_out(pp_device, new_device(unsafe { (*this).inner }))
 }
 
-extern "win64" fn enumerator_register_notification(
+extern "win64" fn enumerator_notification(
     _this: *mut IMMDeviceEnumerator,
     p_client: *mut c_void,
 ) -> HRESULT {
@@ -646,89 +758,24 @@ extern "win64" fn enumerator_register_notification(
     }
 }
 
-extern "win64" fn enumerator_unregister_notification(
-    _this: *mut IMMDeviceEnumerator,
-    p_client: *mut c_void,
-) -> HRESULT {
-    if p_client.is_null() {
-        E_POINTER
-    } else {
-        S_OK
+interface! {
+    IMMDeviceCollection: IMMDeviceCollectionVtbl = DEVICE_COLLECTION_VTBL
+        (Endpoints; IID_IMMDEVICE_COLLECTION) {
+        GetCount(*mut u32) -> HRESULT = collection_get_count;
+        Item(u32, *mut *mut c_void) -> HRESULT = collection_item;
     }
 }
 
-#[repr(C)]
-pub struct IMMDeviceCollectionVtbl {
-    pub QueryInterface: extern "win64" fn(*mut IMMDeviceCollection, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut IMMDeviceCollection) -> u32,
-    pub Release: extern "win64" fn(*mut IMMDeviceCollection) -> u32,
-    pub GetCount: extern "win64" fn(*mut IMMDeviceCollection, *mut u32) -> HRESULT,
-    pub Item: extern "win64" fn(*mut IMMDeviceCollection, u32, *mut *mut c_void) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct IMMDeviceCollection {
-    pub vtable: *const IMMDeviceCollectionVtbl,
-    ref_count: AtomicU32,
+pub struct Endpoints {
     count: u32,
     forced_backend: Option<SinkBackend>,
-}
-
-static DEVICE_COLLECTION_VTBL: IMMDeviceCollectionVtbl = IMMDeviceCollectionVtbl {
-    QueryInterface: collection_query_interface,
-    AddRef: collection_add_ref,
-    Release: collection_release,
-    GetCount: collection_get_count,
-    Item: collection_item,
-};
-
-extern "win64" fn collection_query_interface(
-    this: *mut IMMDeviceCollection,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
-        return E_POINTER;
-    }
-    let iid = unsafe { *riid };
-    if iid == IID_IUNKNOWN || iid == IID_IMMDEVICE_COLLECTION {
-        collection_add_ref(this);
-        unsafe { *ppv = this.cast() };
-        S_OK
-    } else {
-        refused("IMMDeviceCollection::QueryInterface", &iid);
-        E_NOINTERFACE
-    }
-}
-
-extern "win64" fn collection_add_ref(this: *mut IMMDeviceCollection) -> u32 {
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
-}
-
-extern "win64" fn collection_release(this: *mut IMMDeviceCollection) -> u32 {
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(unsafe { Box::from_raw(this) });
-        0
-    } else {
-        prev - 1
-    }
 }
 
 extern "win64" fn collection_get_count(
     this: *mut IMMDeviceCollection,
     pc_devices: *mut u32,
 ) -> HRESULT {
-    if pc_devices.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *pc_devices = (*this).count };
-    S_OK
+    title_out(pc_devices, unsafe { (*this).inner.count })
 }
 
 extern "win64" fn collection_item(
@@ -736,87 +783,22 @@ extern "win64" fn collection_item(
     n_device: u32,
     pp_device: *mut *mut c_void,
 ) -> HRESULT {
-    if pp_device.is_null() {
+    if !cleared(pp_device) {
         return E_POINTER;
     }
-    unsafe { *pp_device = ptr::null_mut() };
-    let count = unsafe { (*this).count };
-    if n_device >= count {
+    let endpoints = unsafe { &(*this).inner };
+    if n_device >= endpoints.count {
         return E_INVALIDARG;
     }
-    let forced_backend = unsafe { (*this).forced_backend };
-    let dev = Box::new(IMMDevice {
-        vtable: &DEVICE_VTBL,
-        ref_count: AtomicU32::new(1),
-        forced_backend,
-    });
-    unsafe { *pp_device = Box::into_raw(dev).cast() };
-    S_OK
+    title_out(pp_device, new_device(endpoints.forced_backend))
 }
 
-#[repr(C)]
-pub struct IMMDeviceVtbl {
-    pub QueryInterface: extern "win64" fn(*mut IMMDevice, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut IMMDevice) -> u32,
-    pub Release: extern "win64" fn(*mut IMMDevice) -> u32,
-    pub Activate: extern "win64" fn(*mut IMMDevice, *const Guid, u32, *mut c_void, *mut *mut c_void) -> HRESULT,
-    pub OpenPropertyStore: extern "win64" fn(*mut IMMDevice, u32, *mut *mut c_void) -> HRESULT,
-    pub GetId: extern "win64" fn(*mut IMMDevice, *mut *mut u16) -> HRESULT,
-    pub GetState: extern "win64" fn(*mut IMMDevice, *mut u32) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct IMMDevice {
-    pub vtable: *const IMMDeviceVtbl,
-    ref_count: AtomicU32,
-    forced_backend: Option<SinkBackend>,
-}
-
-static DEVICE_VTBL: IMMDeviceVtbl = IMMDeviceVtbl {
-    QueryInterface: device_query_interface,
-    AddRef: device_add_ref,
-    Release: device_release,
-    Activate: device_activate,
-    OpenPropertyStore: device_open_property_store,
-    GetId: device_get_id,
-    GetState: device_get_state,
-};
-
-extern "win64" fn device_query_interface(
-    this: *mut IMMDevice,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
-        return E_POINTER;
-    }
-    let iid = unsafe { *riid };
-    if iid == IID_IUNKNOWN || iid == IID_IMMDEVICE {
-        device_add_ref(this);
-        unsafe { *ppv = this.cast() };
-        S_OK
-    } else {
-        refused("IMMDevice::QueryInterface", &iid);
-        E_NOINTERFACE
-    }
-}
-
-extern "win64" fn device_add_ref(this: *mut IMMDevice) -> u32 {
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
-}
-
-extern "win64" fn device_release(this: *mut IMMDevice) -> u32 {
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(unsafe { Box::from_raw(this) });
-        0
-    } else {
-        prev - 1
+interface! {
+    IMMDevice: IMMDeviceVtbl = DEVICE_VTBL(Option<SinkBackend>; IID_IMMDEVICE) {
+        Activate(*const Guid, u32, *mut c_void, *mut *mut c_void) -> HRESULT = device_activate;
+        OpenPropertyStore(u32, *mut *mut c_void) -> HRESULT = device_open_property_store;
+        GetId(*mut *mut u16) -> HRESULT = device_get_id;
+        GetState(*mut u32) -> HRESULT = device_get_state;
     }
 }
 
@@ -827,24 +809,15 @@ extern "win64" fn device_activate(
     _p_activation_params: *mut c_void,
     pp_interface: *mut *mut c_void,
 ) -> HRESULT {
-    if pp_interface.is_null() {
+    if !cleared(pp_interface) {
         return E_POINTER;
     }
-    unsafe { *pp_interface = ptr::null_mut() };
-    if iid.is_null() {
+    let Some(requested) = title_in(iid) else {
         return E_POINTER;
-    }
-    let requested = unsafe { *iid };
-    let forced_backend = unsafe { (*this).forced_backend };
-    match activated(requested, forced_backend) {
-        Some(interface) => {
-            unsafe { *pp_interface = interface };
-            S_OK
-        }
-        None => {
-            refused("IMMDevice::Activate", &requested);
-            E_NOINTERFACE
-        }
+    };
+    match activate(requested, unsafe { (*this).inner }, "IMMDevice::Activate") {
+        Ok(client) => title_out(pp_interface, client),
+        Err(hr) => hr,
     }
 }
 
@@ -856,113 +829,46 @@ extern "win64" fn device_open_property_store(
     if pp_properties.is_null() {
         return E_POINTER;
     }
-    let store = Box::new(IPropertyStore {
-        vtable: &PROPERTY_STORE_VTBL,
-        ref_count: AtomicU32::new(1),
-    });
-    unsafe { *pp_properties = Box::into_raw(store).cast() };
-    S_OK
+    title_out(
+        pp_properties,
+        IPropertyStore::publish(()).cast(),
+    )
 }
 
 extern "win64" fn device_get_id(_this: *mut IMMDevice, ppstr_id: *mut *mut u16) -> HRESULT {
     if ppstr_id.is_null() {
         return E_POINTER;
     }
-    let ptr = alloc_co_task_utf16(DEFAULT_DEVICE_ID);
-    if ptr.is_null() {
+    let id = alloc_co_task_utf16(DEFAULT_DEVICE_ID);
+    if id.is_null() {
         return E_OUTOFMEMORY;
     }
-    unsafe { *ppstr_id = ptr };
-    S_OK
+    title_out(ppstr_id, id)
 }
 
 extern "win64" fn device_get_state(_this: *mut IMMDevice, pdw_state: *mut u32) -> HRESULT {
-    if pdw_state.is_null() {
-        return E_POINTER;
+    title_out(pdw_state, DEVICE_STATE_ACTIVE)
+}
+
+interface! {
+    IPropertyStore: IPropertyStoreVtbl = PROPERTY_STORE_VTBL((); IID_IPROPERTY_STORE) {
+        GetCount(*mut u32) -> HRESULT = propstore_get_count;
+        GetAt(u32, *mut PropertyKey) -> HRESULT = propstore_get_at;
+        GetValue(*const PropertyKey, *mut PropVariant) -> HRESULT = propstore_get_value;
+        SetValue(*const PropertyKey, *const PropVariant) -> HRESULT = propstore_set_value;
+        Commit() -> HRESULT = propstore_commit;
     }
-    unsafe { *pdw_state = DEVICE_STATE_ACTIVE };
-    S_OK
 }
-
-#[repr(C)]
-pub struct IPropertyStoreVtbl {
-    pub QueryInterface: extern "win64" fn(*mut IPropertyStore, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut IPropertyStore) -> u32,
-    pub Release: extern "win64" fn(*mut IPropertyStore) -> u32,
-    pub GetCount: extern "win64" fn(*mut IPropertyStore, *mut u32) -> HRESULT,
-    pub GetAt: extern "win64" fn(*mut IPropertyStore, u32, *mut PropertyKey) -> HRESULT,
-    pub GetValue: extern "win64" fn(*mut IPropertyStore, *const PropertyKey, *mut PropVariant) -> HRESULT,
-    pub SetValue: extern "win64" fn(*mut IPropertyStore, *const PropertyKey, *const PropVariant) -> HRESULT,
-    pub Commit: extern "win64" fn(*mut IPropertyStore) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct IPropertyStore {
-    pub vtable: *const IPropertyStoreVtbl,
-    ref_count: AtomicU32,
-}
-
-static PROPERTY_STORE_VTBL: IPropertyStoreVtbl = IPropertyStoreVtbl {
-    QueryInterface: propstore_query_interface,
-    AddRef: propstore_add_ref,
-    Release: propstore_release,
-    GetCount: propstore_get_count,
-    GetAt: propstore_get_at,
-    GetValue: propstore_get_value,
-    SetValue: propstore_set_value,
-    Commit: propstore_commit,
-};
 
 const STORE_KEYS: &[PropertyKey] = &[
     PKEY_DEVICE_FRIENDLY_NAME,
     PKEY_DEVICE_INTERFACE_FRIENDLY_NAME,
     PKEY_AUDIO_ENGINE_DEVICE_FORMAT,
+    PKEY_AUDIO_ENDPOINT_FORM_FACTOR,
 ];
 
-extern "win64" fn propstore_query_interface(
-    this: *mut IPropertyStore,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
-        return E_POINTER;
-    }
-    let iid = unsafe { *riid };
-    if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_STORE {
-        propstore_add_ref(this);
-        unsafe { *ppv = this.cast() };
-        S_OK
-    } else {
-        refused("IPropertyStore::QueryInterface", &iid);
-        E_NOINTERFACE
-    }
-}
-
-extern "win64" fn propstore_add_ref(this: *mut IPropertyStore) -> u32 {
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
-}
-
-extern "win64" fn propstore_release(this: *mut IPropertyStore) -> u32 {
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(unsafe { Box::from_raw(this) });
-        0
-    } else {
-        prev - 1
-    }
-}
-
 extern "win64" fn propstore_get_count(_this: *mut IPropertyStore, c_props: *mut u32) -> HRESULT {
-    if c_props.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *c_props = STORE_KEYS.len() as u32 };
-    S_OK
+    title_out(c_props, STORE_KEYS.len() as u32)
 }
 
 extern "win64" fn propstore_get_at(
@@ -976,8 +882,7 @@ extern "win64" fn propstore_get_at(
     let Some(&key) = STORE_KEYS.get(i_prop as usize) else {
         return E_INVALIDARG;
     };
-    unsafe { *p_key = key };
-    S_OK
+    title_out(p_key, key)
 }
 
 extern "win64" fn propstore_get_value(
@@ -997,19 +902,16 @@ extern "win64" fn propstore_get_value(
         data0: 0,
         data1: 0,
     };
-    if k == PKEY_DEVICE_FRIENDLY_NAME || k == PKEY_DEVICE_INTERFACE_FRIENDLY_NAME {
+    let value = if k == PKEY_DEVICE_FRIENDLY_NAME || k == PKEY_DEVICE_INTERFACE_FRIENDLY_NAME {
         let wide = alloc_co_task_utf16(DEFAULT_FRIENDLY_NAME);
         if wide.is_null() {
             return E_OUTOFMEMORY;
         }
-        unsafe {
-            *pv = PropVariant {
-                vt: VT_LPWSTR,
-                data0: wide as usize as u64,
-                ..empty
-            };
+        PropVariant {
+            vt: VT_LPWSTR,
+            data0: wide as usize as u64,
+            ..empty
         }
-        S_OK
     } else if k == PKEY_AUDIO_ENGINE_DEVICE_FORMAT {
         let fmt_ptr = alloc_mix_format();
         if fmt_ptr.is_null() {
@@ -1017,19 +919,18 @@ extern "win64" fn propstore_get_value(
         }
         // Windows x64 BLOB layout: `cbSize: u32` (+ 4 bytes pad) in data0,
         // `pBlobData: *mut u8` in data1.
-        unsafe {
-            *pv = PropVariant {
-                vt: VT_BLOB,
-                data0: std::mem::size_of::<WaveFormatExtensible>() as u64,
-                data1: fmt_ptr as usize as u64,
-                ..empty
-            };
+        PropVariant {
+            vt: VT_BLOB,
+            data0: std::mem::size_of::<WaveFormatExtensible>() as u64,
+            data1: fmt_ptr as usize as u64,
+            ..empty
         }
-        S_OK
+    } else if k == PKEY_AUDIO_ENDPOINT_FORM_FACTOR {
+        PropVariant { vt: VT_UI4, data0: u64::from(FORM_FACTOR_SPEAKERS), ..empty }
     } else {
-        unsafe { *pv = empty };
-        S_OK
-    }
+        empty
+    };
+    title_out(pv, value)
 }
 
 extern "win64" fn propstore_set_value(
@@ -1053,159 +954,82 @@ struct ActiveStream {
     pending_frames: u32,
 }
 
-struct AudioClientCore {
+pub struct AudioClientCore {
     forced_backend: Option<SinkBackend>,
     stream: Mutex<Option<ActiveStream>>,
 }
 
-#[repr(C)]
-pub struct IAudioClient3Vtbl {
-    // IUnknown (0..2)
-    pub QueryInterface: extern "win64" fn(*mut IAudioClient, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut IAudioClient) -> u32,
-    pub Release: extern "win64" fn(*mut IAudioClient) -> u32,
-    // IAudioClient (3..14)
-    pub Initialize: extern "win64" fn(
-        *mut IAudioClient,
-        u32,
-        u32,
-        i64,
-        i64,
-        *const WaveFormatEx,
-        *const Guid,
-    ) -> HRESULT,
-    pub GetBufferSize: extern "win64" fn(*mut IAudioClient, *mut u32) -> HRESULT,
-    pub GetStreamLatency: extern "win64" fn(*mut IAudioClient, *mut i64) -> HRESULT,
-    pub GetCurrentPadding: extern "win64" fn(*mut IAudioClient, *mut u32) -> HRESULT,
-    pub IsFormatSupported: extern "win64" fn(
-        *mut IAudioClient,
-        u32,
-        *const WaveFormatEx,
-        *mut *mut WaveFormatEx,
-    ) -> HRESULT,
-    pub GetMixFormat: extern "win64" fn(*mut IAudioClient, *mut *mut WaveFormatEx) -> HRESULT,
-    pub GetDevicePeriod: extern "win64" fn(*mut IAudioClient, *mut i64, *mut i64) -> HRESULT,
-    pub Start: extern "win64" fn(*mut IAudioClient) -> HRESULT,
-    pub Stop: extern "win64" fn(*mut IAudioClient) -> HRESULT,
-    pub Reset: extern "win64" fn(*mut IAudioClient) -> HRESULT,
-    pub SetEventHandle: extern "win64" fn(*mut IAudioClient, *mut c_void) -> HRESULT,
-    pub GetService: extern "win64" fn(*mut IAudioClient, *const Guid, *mut *mut c_void) -> HRESULT,
-    // IAudioClient2 (15..17)
-    pub IsOffloadCapable: extern "win64" fn(*mut IAudioClient, u32, *mut i32) -> HRESULT,
-    pub SetClientProperties: extern "win64" fn(*mut IAudioClient, *const c_void) -> HRESULT,
-    pub GetBufferSizeLimits: extern "win64" fn(
-        *mut IAudioClient,
-        *const WaveFormatEx,
-        i32,
-        *mut i64,
-        *mut i64,
-    ) -> HRESULT,
-    // IAudioClient3 (18..20)
-    pub GetSharedModeEnginePeriod: extern "win64" fn(
-        *mut IAudioClient,
-        *const WaveFormatEx,
-        *mut u32,
-        *mut u32,
-        *mut u32,
-        *mut u32,
-    ) -> HRESULT,
-    pub GetCurrentSharedModeEnginePeriod: extern "win64" fn(
-        *mut IAudioClient,
-        *mut *mut WaveFormatEx,
-        *mut u32,
-    ) -> HRESULT,
-    pub InitializeSharedAudioStream: extern "win64" fn(
-        *mut IAudioClient,
-        u32,
-        u32,
-        *const WaveFormatEx,
-        *const Guid,
-    ) -> HRESULT,
+type Served<V> = Object<V, Arc<AudioClientCore>>;
+
+fn with_stream<V: 'static>(
+    this: *mut Served<V>,
+    f: impl FnOnce(&mut ActiveStream) -> HRESULT,
+) -> HRESULT {
+    lock(&unsafe { &*this }.inner.stream)
+        .as_mut()
+        .map_or(AUDCLNT_E_NOT_INITIALIZED, f)
 }
 
-#[repr(C)]
-pub struct IAudioClient {
-    pub vtable: *const IAudioClient3Vtbl,
-    ref_count: AtomicU32,
-    core: Arc<AudioClientCore>,
+fn answer<V: 'static, A>(
+    this: *mut Served<V>,
+    out: *mut A,
+    f: impl FnOnce(&ActiveStream) -> A,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    with_stream(this, |stream| title_out(out, f(stream)))
 }
 
-static AUDIO_CLIENT_VTBL: IAudioClient3Vtbl = IAudioClient3Vtbl {
-    QueryInterface: client_query_interface,
-    AddRef: client_add_ref,
-    Release: client_release,
-    Initialize: client_initialize,
-    GetBufferSize: client_get_buffer_size,
-    GetStreamLatency: client_get_stream_latency,
-    GetCurrentPadding: client_get_current_padding,
-    IsFormatSupported: client_is_format_supported,
-    GetMixFormat: client_get_mix_format,
-    GetDevicePeriod: client_get_device_period,
-    Start: client_start,
-    Stop: client_stop,
-    Reset: client_reset,
-    SetEventHandle: client_set_event_handle,
-    GetService: client_get_service,
-    IsOffloadCapable: client_is_offload_capable,
-    SetClientProperties: client_set_client_properties,
-    GetBufferSizeLimits: client_get_buffer_size_limits,
-    GetSharedModeEnginePeriod: client_get_shared_mode_engine_period,
-    GetCurrentSharedModeEnginePeriod: client_get_current_shared_mode_engine_period,
-    InitializeSharedAudioStream: client_initialize_shared_audio_stream,
-};
+interface! {
+    IAudioClient: IAudioClient3Vtbl = AUDIO_CLIENT_VTBL
+        (Arc<AudioClientCore>; IID_IAUDIO_CLIENT, IID_IAUDIO_CLIENT2, IID_IAUDIO_CLIENT3) {
+        // IAudioClient (3..14)
+        Initialize(u32, u32, i64, i64, *const WaveFormatEx, *const Guid) -> HRESULT = client_initialize;
+        GetBufferSize(*mut u32) -> HRESULT = client_get_buffer_size;
+        GetStreamLatency(*mut i64) -> HRESULT = client_get_stream_latency;
+        GetCurrentPadding(*mut u32) -> HRESULT = client_get_current_padding;
+        IsFormatSupported(u32, *const WaveFormatEx, *mut *mut WaveFormatEx) -> HRESULT
+            = client_is_format_supported;
+        GetMixFormat(*mut *mut WaveFormatEx) -> HRESULT = client_get_mix_format;
+        GetDevicePeriod(*mut i64, *mut i64) -> HRESULT = client_get_device_period;
+        Start() -> HRESULT = client_start;
+        Stop() -> HRESULT = client_stop;
+        Reset() -> HRESULT = client_reset;
+        SetEventHandle(*mut c_void) -> HRESULT = client_set_event_handle;
+        GetService(*const Guid, *mut *mut c_void) -> HRESULT = client_get_service;
+        // IAudioClient2 (15..17)
+        IsOffloadCapable(u32, *mut i32) -> HRESULT = client_is_offload_capable;
+        SetClientProperties(*const c_void) -> HRESULT = client_set_client_properties;
+        GetBufferSizeLimits(*const WaveFormatEx, i32, *mut i64, *mut i64) -> HRESULT
+            = client_get_buffer_size_limits;
+        // IAudioClient3 (18..20)
+        GetSharedModeEnginePeriod(*const WaveFormatEx, *mut u32, *mut u32, *mut u32, *mut u32) -> HRESULT
+            = client_get_shared_mode_engine_period;
+        GetCurrentSharedModeEnginePeriod(*mut *mut WaveFormatEx, *mut u32) -> HRESULT
+            = client_get_current_shared_mode_engine_period;
+        InitializeSharedAudioStream(u32, u32, *const WaveFormatEx, *const Guid) -> HRESULT
+            = client_initialize_shared_audio_stream;
+    }
+}
 
 fn new_audio_client(forced_backend: Option<SinkBackend>) -> *mut IAudioClient {
-    let client = Box::new(IAudioClient {
-        vtable: &AUDIO_CLIENT_VTBL,
-        ref_count: AtomicU32::new(1),
-        core: Arc::new(AudioClientCore {
-            forced_backend,
-            stream: Mutex::new(None),
-        }),
-    });
-    Box::into_raw(client)
+    IAudioClient::publish(Arc::new(AudioClientCore {
+        forced_backend,
+        stream: Mutex::new(None),
+    }))
 }
 
-extern "win64" fn client_query_interface(
-    this: *mut IAudioClient,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
-        return E_POINTER;
-    }
-    let iid = unsafe { *riid };
-    if iid == IID_IUNKNOWN
-        || iid == IID_IAUDIO_CLIENT
-        || iid == IID_IAUDIO_CLIENT2
-        || iid == IID_IAUDIO_CLIENT3
-    {
-        client_add_ref(this);
-        unsafe { *ppv = this.cast() };
-        S_OK
-    } else {
-        refused("IAudioClient::QueryInterface", &iid);
-        E_NOINTERFACE
-    }
+fn default_period_frames(sample_rate: u32) -> u32 {
+    hns_to_frames(DEFAULT_DEVICE_PERIOD_HNS, sample_rate).max(64)
 }
 
-extern "win64" fn client_add_ref(this: *mut IAudioClient) -> u32 {
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
+fn min_period_frames(sample_rate: u32) -> u32 {
+    hns_to_frames(MIN_DEVICE_PERIOD_HNS, sample_rate).max(32)
 }
 
-extern "win64" fn client_release(this: *mut IAudioClient) -> u32 {
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(unsafe { Box::from_raw(this) });
-        0
-    } else {
-        prev - 1
-    }
+fn accepted_format(p_format: *const WaveFormatEx) -> Result<ParsedFormat, HRESULT> {
+    parse_wave_format(p_format).inspect_err(|_| super::census::wasapi_refused())
 }
 
 extern "win64" fn client_initialize(
@@ -1215,7 +1039,7 @@ extern "win64" fn client_initialize(
     hns_buffer_duration: i64,
     hns_periodicity: i64,
     p_format: *const WaveFormatEx,
-    audio_session_guid: *const Guid,
+    _audio_session_guid: *const Guid,
 ) -> HRESULT {
     initialize_with_source(
         this,
@@ -1224,12 +1048,10 @@ extern "win64" fn client_initialize(
         hns_buffer_duration,
         hns_periodicity,
         p_format,
-        audio_session_guid,
         "wasapi",
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn initialize_with_source(
     this: *mut IAudioClient,
     share_mode: u32,
@@ -1237,32 +1059,45 @@ pub(super) fn initialize_with_source(
     hns_buffer_duration: i64,
     hns_periodicity: i64,
     p_format: *const WaveFormatEx,
-    _audio_session_guid: *const Guid,
     source: &'static str,
 ) -> HRESULT {
     if share_mode != AUDCLNT_SHAREMODE_SHARED && share_mode != AUDCLNT_SHAREMODE_EXCLUSIVE {
         return E_INVALIDARG;
     }
-    let format = match parse_wave_format(p_format) {
-        Ok(f) => f,
-        Err(hr) => {
-            super::census::wasapi_refused();
-            return hr;
-        }
-    };
+    match accepted_format(p_format) {
+        Ok(format) => initialize(
+            this,
+            share_mode,
+            stream_flags,
+            hns_buffer_duration,
+            hns_periodicity,
+            format,
+            source,
+        ),
+        Err(hr) => hr,
+    }
+}
 
-    let core = unsafe { &(*this).core };
-    let mut guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
+fn initialize(
+    this: *mut IAudioClient,
+    share_mode: u32,
+    stream_flags: u32,
+    hns_buffer_duration: i64,
+    hns_periodicity: i64,
+    format: ParsedFormat,
+    source: &'static str,
+) -> HRESULT {
+    let core = unsafe { &(*this).inner };
+    let mut guard = lock(&core.stream);
     if guard.is_some() {
         return AUDCLNT_E_ALREADY_INITIALIZED;
     }
 
-    let default_period = hns_to_frames(DEFAULT_DEVICE_PERIOD_HNS, format.sample_rate).max(64);
-    let min_period = hns_to_frames(MIN_DEVICE_PERIOD_HNS, format.sample_rate).max(32);
     let period_frames = if hns_periodicity > 0 {
-        hns_to_frames(hns_periodicity, format.sample_rate).max(min_period)
+        hns_to_frames(hns_periodicity, format.sample_rate)
+            .max(min_period_frames(format.sample_rate))
     } else {
-        default_period
+        default_period_frames(format.sample_rate)
     };
     let requested_buffer = if hns_buffer_duration > 0 {
         hns_to_frames(hns_buffer_duration, format.sample_rate)
@@ -1281,11 +1116,7 @@ pub(super) fn initialize_with_source(
         reserve_frames: super::sink::reserve_frames(format.sample_rate) as u32,
     };
 
-    let sink = match core.forced_backend {
-        Some(kind) => AudioSink::open_with_backend_for(spec, kind, source),
-        None => AudioSink::open_for(spec, source),
-    };
-    let sink = match sink {
+    let sink = match AudioSink::open_with(spec, core.forced_backend, source) {
         Ok(s) => s,
         Err(err) => {
             tracing::error!(
@@ -1297,14 +1128,8 @@ pub(super) fn initialize_with_source(
         }
     };
 
-    let encoding = match format.encoding {
-        ClientSampleEncoding::F32 => 1,
-        ClientSampleEncoding::I16 => 2,
-        ClientSampleEncoding::I24 => 3,
-        ClientSampleEncoding::I32 => 4,
-    };
     super::census::wasapi_open(super::census::wasapi_format(
-        encoding,
+        format.encoding as u64 + 1,
         format.channels,
         format.sample_rate,
         share_mode == AUDCLNT_SHAREMODE_EXCLUSIVE,
@@ -1325,49 +1150,28 @@ extern "win64" fn client_get_buffer_size(
     this: *mut IAudioClient,
     p_num_buffer_frames: *mut u32,
 ) -> HRESULT {
-    if p_num_buffer_frames.is_null() {
-        return E_POINTER;
-    }
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    unsafe { *p_num_buffer_frames = stream.sink.spec().buffer_frames };
-    S_OK
+    answer(this, p_num_buffer_frames, |stream| {
+        stream.sink.spec().buffer_frames
+    })
 }
 
 extern "win64" fn client_get_stream_latency(
     this: *mut IAudioClient,
     phns_latency: *mut i64,
 ) -> HRESULT {
-    if phns_latency.is_null() {
-        return E_POINTER;
-    }
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    let spec = stream.sink.spec();
-    unsafe { *phns_latency = frames_to_hns(spec.period_frames, spec.sample_rate) };
-    S_OK
+    answer(this, phns_latency, |stream| {
+        let spec = stream.sink.spec();
+        frames_to_hns(spec.period_frames, spec.sample_rate)
+    })
 }
 
 extern "win64" fn client_get_current_padding(
     this: *mut IAudioClient,
     p_num_padding_frames: *mut u32,
 ) -> HRESULT {
-    if p_num_padding_frames.is_null() {
-        return E_POINTER;
-    }
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    unsafe { *p_num_padding_frames = stream.sink.padding_frames() };
-    S_OK
+    answer(this, p_num_padding_frames, |stream| {
+        stream.sink.padding_frames()
+    })
 }
 
 extern "win64" fn client_is_format_supported(
@@ -1376,9 +1180,7 @@ extern "win64" fn client_is_format_supported(
     p_format: *const WaveFormatEx,
     pp_closest_match: *mut *mut WaveFormatEx,
 ) -> HRESULT {
-    if !pp_closest_match.is_null() {
-        unsafe { *pp_closest_match = ptr::null_mut() };
-    }
+    title_out(pp_closest_match, ptr::null_mut());
     if share_mode != AUDCLNT_SHAREMODE_SHARED && share_mode != AUDCLNT_SHAREMODE_EXCLUSIVE {
         return E_INVALIDARG;
     }
@@ -1395,7 +1197,7 @@ extern "win64" fn client_is_format_supported(
             if closest.is_null() {
                 return E_OUTOFMEMORY;
             }
-            unsafe { *pp_closest_match = closest };
+            title_out(pp_closest_match, closest);
             S_FALSE
         }
         Err(hr) => hr,
@@ -1413,8 +1215,7 @@ extern "win64" fn client_get_mix_format(
     if fmt.is_null() {
         return E_OUTOFMEMORY;
     }
-    unsafe { *pp_device_format = fmt };
-    S_OK
+    title_out(pp_device_format, fmt)
 }
 
 extern "win64" fn client_get_device_period(
@@ -1425,60 +1226,47 @@ extern "win64" fn client_get_device_period(
     if phns_default_device_period.is_null() && phns_minimum_device_period.is_null() {
         return E_POINTER;
     }
-    if !phns_default_device_period.is_null() {
-        unsafe { *phns_default_device_period = DEFAULT_DEVICE_PERIOD_HNS };
-    }
-    if !phns_minimum_device_period.is_null() {
-        unsafe { *phns_minimum_device_period = MIN_DEVICE_PERIOD_HNS };
-    }
+    title_out(phns_default_device_period, DEFAULT_DEVICE_PERIOD_HNS);
+    title_out(phns_minimum_device_period, MIN_DEVICE_PERIOD_HNS);
     S_OK
 }
 
 extern "win64" fn client_start(this: *mut IAudioClient) -> HRESULT {
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    if stream.sink.is_running() {
-        return AUDCLNT_E_NOT_STOPPED;
-    }
-    if stream.event_callback && stream.event_handle.is_none() {
-        return AUDCLNT_E_EVENTHANDLE_NOT_SET;
-    }
-    stream.sink.start();
-    S_OK
+    with_stream(this, |stream| {
+        if stream.sink.is_running() {
+            return AUDCLNT_E_NOT_STOPPED;
+        }
+        if stream.event_callback && stream.event_handle.is_none() {
+            return AUDCLNT_E_EVENTHANDLE_NOT_SET;
+        }
+        stream.sink.start();
+        S_OK
+    })
 }
 
 /// Whether the client's stream plays.
 fn client_running(this: *mut IAudioClient) -> bool {
     // SAFETY: `this` is a client its owner still holds.
-    let core = unsafe { &(*this).core };
-    core.stream.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|stream| stream.sink.is_running())
+    let core = unsafe { &(*this).inner };
+    lock(&core.stream).as_ref().is_some_and(|stream| stream.sink.is_running())
 }
 
 extern "win64" fn client_stop(this: *mut IAudioClient) -> HRESULT {
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    stream.sink.stop();
-    S_OK
+    with_stream(this, |stream| {
+        stream.sink.stop();
+        S_OK
+    })
 }
 
 extern "win64" fn client_reset(this: *mut IAudioClient) -> HRESULT {
-    let core = unsafe { &(*this).core };
-    let mut guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_mut() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    if stream.sink.is_running() {
-        return AUDCLNT_E_NOT_STOPPED;
-    }
-    stream.pending_frames = 0;
-    stream.sink.reset();
-    S_OK
+    with_stream(this, |stream| {
+        if stream.sink.is_running() {
+            return AUDCLNT_E_NOT_STOPPED;
+        }
+        stream.pending_frames = 0;
+        stream.sink.reset();
+        S_OK
+    })
 }
 
 extern "win64" fn client_set_event_handle(
@@ -1488,20 +1276,17 @@ extern "win64" fn client_set_event_handle(
     if event_handle.is_null() {
         return E_INVALIDARG;
     }
-    let core = unsafe { &(*this).core };
-    let mut guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_mut() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    if !stream.event_callback {
-        return AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
-    }
     let raw_handle = event_handle as usize;
-    stream.event_handle = Some(raw_handle);
-    stream.sink.set_period_callback(Some(Arc::new(move || {
-        let _ = pengvin_win32::sync::SetEvent(raw_handle as *mut c_void);
-    })));
-    S_OK
+    with_stream(this, |stream| {
+        if !stream.event_callback {
+            return AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
+        }
+        stream.event_handle = Some(raw_handle);
+        stream.sink.set_period_callback(Some(Arc::new(move || {
+            let _ = pengvin_win32::sync::SetEvent(raw_handle as *mut c_void);
+        })));
+        S_OK
+    })
 }
 
 extern "win64" fn client_get_service(
@@ -1509,49 +1294,28 @@ extern "win64" fn client_get_service(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() {
+    if !cleared(ppv) {
         return E_POINTER;
     }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
+    let Some(iid) = title_in(riid) else {
         return E_POINTER;
+    };
+    let core = unsafe { &(*this).inner };
+    if lock(&core.stream).is_none() {
+        return AUDCLNT_E_NOT_INITIALIZED;
     }
-    let core = unsafe { &(*this).core };
-    {
-        let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            return AUDCLNT_E_NOT_INITIALIZED;
-        }
-    }
-    let iid = unsafe { *riid };
-    if iid == IID_IAUDIO_RENDER_CLIENT {
-        let obj = Box::new(IAudioRenderClient {
-            vtable: &RENDER_CLIENT_VTBL,
-            ref_count: AtomicU32::new(1),
-            core: Arc::clone(core),
-        });
-        unsafe { *ppv = Box::into_raw(obj).cast() };
-        S_OK
+    let core = Arc::clone(core);
+    let service: *mut c_void = if iid == IID_IAUDIO_RENDER_CLIENT {
+        IAudioRenderClient::publish(core).cast()
     } else if iid == IID_IAUDIO_CLOCK || iid == IID_IAUDIO_CLOCK2 {
-        let obj = Box::new(IAudioClock {
-            vtable: &AUDIO_CLOCK_VTBL,
-            ref_count: AtomicU32::new(1),
-            core: Arc::clone(core),
-        });
-        unsafe { *ppv = Box::into_raw(obj).cast() };
-        S_OK
+        IAudioClock::publish_for(core, iid)
     } else if iid == IID_ISIMPLE_AUDIO_VOLUME {
-        let obj = Box::new(ISimpleAudioVolume {
-            vtable: &SIMPLE_VOLUME_VTBL,
-            ref_count: AtomicU32::new(1),
-            core: Arc::clone(core),
-        });
-        unsafe { *ppv = Box::into_raw(obj).cast() };
-        S_OK
+        ISimpleAudioVolume::publish(core).cast()
     } else {
         refused("IAudioClient::GetService", &iid);
-        E_NOINTERFACE
-    }
+        return E_NOINTERFACE;
+    };
+    title_out(ppv, service)
 }
 
 extern "win64" fn client_is_offload_capable(
@@ -1559,11 +1323,7 @@ extern "win64" fn client_is_offload_capable(
     _category: u32,
     pb_offload_capable: *mut i32,
 ) -> HRESULT {
-    if pb_offload_capable.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *pb_offload_capable = 0 };
-    S_OK
+    title_out(pb_offload_capable, 0)
 }
 
 extern "win64" fn client_set_client_properties(
@@ -1589,11 +1349,8 @@ extern "win64" fn client_get_buffer_size_limits(
     if let Err(hr) = parse_wave_format(p_format) {
         return hr;
     }
-    unsafe {
-        *phns_min = MIN_DEVICE_PERIOD_HNS;
-        *phns_max = MAX_BUFFER_DURATION_HNS;
-    }
-    S_OK
+    title_out(phns_min, MIN_DEVICE_PERIOD_HNS);
+    title_out(phns_max, MAX_BUFFER_DURATION_HNS)
 }
 
 extern "win64" fn client_get_shared_mode_engine_period(
@@ -1607,20 +1364,14 @@ extern "win64" fn client_get_shared_mode_engine_period(
     if p_default.is_null() || p_fundamental.is_null() || p_min.is_null() || p_max.is_null() {
         return E_POINTER;
     }
-    let fmt = match parse_wave_format(p_format) {
-        Ok(f) => f,
+    let rate = match parse_wave_format(p_format) {
+        Ok(f) => f.sample_rate,
         Err(hr) => return hr,
     };
-    let default_frames = hns_to_frames(DEFAULT_DEVICE_PERIOD_HNS, fmt.sample_rate).max(64);
-    let min_frames = hns_to_frames(MIN_DEVICE_PERIOD_HNS, fmt.sample_rate).max(32);
-    let max_frames = hns_to_frames(MAX_BUFFER_DURATION_HNS, fmt.sample_rate);
-    unsafe {
-        *p_default = default_frames;
-        *p_fundamental = min_frames;
-        *p_min = min_frames;
-        *p_max = max_frames;
-    }
-    S_OK
+    title_out(p_default, default_period_frames(rate));
+    title_out(p_fundamental, min_period_frames(rate));
+    title_out(p_min, min_period_frames(rate));
+    title_out(p_max, hns_to_frames(MAX_BUFFER_DURATION_HNS, rate))
 }
 
 extern "win64" fn client_get_current_shared_mode_engine_period(
@@ -1635,17 +1386,12 @@ extern "win64" fn client_get_current_shared_mode_engine_period(
     if fmt.is_null() {
         return E_OUTOFMEMORY;
     }
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let period = guard.as_ref().map_or_else(
+    let period = lock(&unsafe { &*this }.inner.stream).as_ref().map_or_else(
         || hns_to_frames(DEFAULT_DEVICE_PERIOD_HNS, DEFAULT_SAMPLE_RATE),
         |s| s.sink.spec().period_frames,
     );
-    unsafe {
-        *pp_format = fmt;
-        *p_current_period_in_frames = period;
-    }
-    S_OK
+    title_out(pp_format, fmt);
+    title_out(p_current_period_in_frames, period)
 }
 
 extern "win64" fn client_initialize_shared_audio_stream(
@@ -1653,92 +1399,33 @@ extern "win64" fn client_initialize_shared_audio_stream(
     stream_flags: u32,
     period_in_frames: u32,
     p_format: *const WaveFormatEx,
-    audio_session_guid: *const Guid,
+    _audio_session_guid: *const Guid,
 ) -> HRESULT {
-    let fmt = match parse_wave_format(p_format) {
+    let format = match accepted_format(p_format) {
         Ok(f) => f,
-        Err(hr) => {
-            super::census::wasapi_refused();
-            return hr;
-        }
+        Err(hr) => return hr,
     };
     let hns_period = if period_in_frames > 0 {
-        frames_to_hns(period_in_frames, fmt.sample_rate)
+        frames_to_hns(period_in_frames, format.sample_rate)
     } else {
         DEFAULT_DEVICE_PERIOD_HNS
     };
-    let hns_buffer = hns_period.saturating_mul(2);
-    initialize_with_source(
+    initialize(
         this,
         AUDCLNT_SHAREMODE_SHARED,
         stream_flags,
-        hns_buffer,
+        hns_period.saturating_mul(2),
         hns_period,
-        p_format,
-        audio_session_guid,
+        format,
         "wasapi-shared",
     )
 }
 
-#[repr(C)]
-pub struct IAudioRenderClientVtbl {
-    pub QueryInterface: extern "win64" fn(*mut IAudioRenderClient, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut IAudioRenderClient) -> u32,
-    pub Release: extern "win64" fn(*mut IAudioRenderClient) -> u32,
-    pub GetBuffer: extern "win64" fn(*mut IAudioRenderClient, u32, *mut *mut u8) -> HRESULT,
-    pub ReleaseBuffer: extern "win64" fn(*mut IAudioRenderClient, u32, u32) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct IAudioRenderClient {
-    pub vtable: *const IAudioRenderClientVtbl,
-    ref_count: AtomicU32,
-    core: Arc<AudioClientCore>,
-}
-
-static RENDER_CLIENT_VTBL: IAudioRenderClientVtbl = IAudioRenderClientVtbl {
-    QueryInterface: render_query_interface,
-    AddRef: render_add_ref,
-    Release: render_release,
-    GetBuffer: render_get_buffer,
-    ReleaseBuffer: render_release_buffer,
-};
-
-extern "win64" fn render_query_interface(
-    this: *mut IAudioRenderClient,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
-        return E_POINTER;
-    }
-    let iid = unsafe { *riid };
-    if iid == IID_IUNKNOWN || iid == IID_IAUDIO_RENDER_CLIENT {
-        render_add_ref(this);
-        unsafe { *ppv = this.cast() };
-        S_OK
-    } else {
-        refused("IAudioRenderClient::QueryInterface", &iid);
-        E_NOINTERFACE
-    }
-}
-
-extern "win64" fn render_add_ref(this: *mut IAudioRenderClient) -> u32 {
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
-}
-
-extern "win64" fn render_release(this: *mut IAudioRenderClient) -> u32 {
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(unsafe { Box::from_raw(this) });
-        0
-    } else {
-        prev - 1
+interface! {
+    IAudioRenderClient: IAudioRenderClientVtbl = RENDER_CLIENT_VTBL
+        (Arc<AudioClientCore>; IID_IAUDIO_RENDER_CLIENT) {
+        GetBuffer(u32, *mut *mut u8) -> HRESULT = render_get_buffer;
+        ReleaseBuffer(u32, u32) -> HRESULT = render_release_buffer;
     }
 }
 
@@ -1789,33 +1476,34 @@ extern "win64" fn render_get_buffer(
     pp_data: *mut *mut u8,
 ) -> HRESULT {
     pump_priority();
-    if pp_data.is_null() {
+    if !cleared(pp_data) {
         return E_POINTER;
     }
-    unsafe { *pp_data = ptr::null_mut() };
+    with_stream(this, |stream| {
+        if stream.pending_frames != 0 {
+            return AUDCLNT_E_OUT_OF_ORDER;
+        }
+        if num_frames_requested == 0 {
+            return S_OK;
+        }
+        if num_frames_requested > stream.sink.available_write_frames() {
+            return AUDCLNT_E_BUFFER_TOO_LARGE;
+        }
+        stream.staging.clear();
+        stream
+            .staging
+            .resize(num_frames_requested as usize * stream.format.block_align, 0);
+        stream.pending_frames = num_frames_requested;
+        title_out(pp_data, stream.staging.as_mut_ptr())
+    })
+}
 
-    let core = unsafe { &(*this).core };
-    let mut guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_mut() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    if stream.pending_frames != 0 {
-        return AUDCLNT_E_OUT_OF_ORDER;
-    }
-    if num_frames_requested == 0 {
-        return S_OK;
-    }
-    let available = stream.sink.available_write_frames();
-    if num_frames_requested > available {
-        return AUDCLNT_E_BUFFER_TOO_LARGE;
-    }
-
-    let bytes = num_frames_requested as usize * stream.format.block_align;
-    stream.staging.resize(bytes, 0);
-    stream.staging[..bytes].fill(0);
-    stream.pending_frames = num_frames_requested;
-    unsafe { *pp_data = stream.staging.as_mut_ptr() };
-    S_OK
+fn decoded<const N: usize, S>(raw: &[u8], sample: impl Fn([u8; N]) -> S) -> Vec<S> {
+    raw.as_chunks::<N>()
+        .0
+        .iter()
+        .map(|&bytes| sample(bytes))
+        .collect()
 }
 
 extern "win64" fn render_release_buffer(
@@ -1823,75 +1511,42 @@ extern "win64" fn render_release_buffer(
     num_frames_written: u32,
     dw_flags: u32,
 ) -> HRESULT {
-    let core = unsafe { &(*this).core };
-    let mut guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_mut() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    if num_frames_written == 0 {
-        stream.pending_frames = 0;
-        return S_OK;
-    }
-    if stream.pending_frames == 0 {
-        return AUDCLNT_E_OUT_OF_ORDER;
-    }
-    if num_frames_written > stream.pending_frames {
-        return AUDCLNT_E_INVALID_SIZE;
-    }
-
-    let frames = num_frames_written as usize;
-    let channels = usize::from(stream.format.channels);
-    let sample_count = frames * channels;
-    let silent = (dw_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-
-    if silent {
-        let zeroes = vec![0.0_f32; sample_count];
-        let _ = stream.sink.write_f32(&zeroes);
-    } else {
-        let bytes = frames * stream.format.block_align;
-        let raw = &stream.staging[..bytes];
-        match stream.format.encoding {
-            ClientSampleEncoding::F32 => {
-                let mut f32_buf = Vec::with_capacity(sample_count);
-                for chunk in raw.as_chunks::<4>().0 {
-                    f32_buf.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                }
-                let _ = stream.sink.write_f32(&f32_buf);
-            }
-            ClientSampleEncoding::I16 => {
-                let mut i16_buf = Vec::with_capacity(sample_count);
-                for chunk in raw.as_chunks::<2>().0 {
-                    i16_buf.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-                }
-                let _ = stream.sink.write_i16(&i16_buf);
-            }
-            ClientSampleEncoding::I24 => {
-                let mut f32_buf = Vec::with_capacity(sample_count);
-                for chunk in raw.as_chunks::<3>().0 {
-                    let sign = if (chunk[2] & 0x80) != 0 { 0xFF } else { 0x00 };
-                    let val = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], sign]);
-                    f32_buf.push((val as f32 / 8_388_608.0_f32).clamp(-1.0, 1.0));
-                }
-                let _ = stream.sink.write_f32(&f32_buf);
-            }
-            ClientSampleEncoding::I32 => {
-                let mut f32_buf = Vec::with_capacity(sample_count);
-                for chunk in raw.as_chunks::<4>().0 {
-                    let val = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    f32_buf.push((val as f64 / 2_147_483_648.0_f64).clamp(-1.0, 1.0) as f32);
-                }
-                let _ = stream.sink.write_f32(&f32_buf);
-            }
+    with_stream(this, |stream| {
+        if num_frames_written == 0 {
+            stream.pending_frames = 0;
+            return S_OK;
         }
-    }
-
-    stream.pending_frames = 0;
-    S_OK
+        if stream.pending_frames == 0 {
+            return AUDCLNT_E_OUT_OF_ORDER;
+        }
+        if num_frames_written > stream.pending_frames {
+            return AUDCLNT_E_INVALID_SIZE;
+        }
+        let frames = num_frames_written as usize;
+        let raw = &stream.staging[..frames * stream.format.block_align];
+        let sink = &stream.sink;
+        let _ = match stream.format.encoding {
+            _ if dw_flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 => {
+                sink.write_f32(&vec![0.0; frames * usize::from(stream.format.channels)])
+            }
+            ClientSampleEncoding::I16 => sink.write_i16(&decoded(raw, i16::from_le_bytes)),
+            ClientSampleEncoding::F32 => sink.write_f32(&decoded(raw, f32::from_le_bytes)),
+            ClientSampleEncoding::I24 => sink.write_f32(&decoded(raw, |[a, b, c]: [u8; 3]| {
+                ((i32::from_le_bytes([0, a, b, c]) >> 8) as f32 / 8_388_608.0).clamp(-1.0, 1.0)
+            })),
+            ClientSampleEncoding::I32 => sink.write_f32(&decoded(raw, |bytes: [u8; 4]| {
+                (f64::from(i32::from_le_bytes(bytes)) / 2_147_483_648.0).clamp(-1.0, 1.0) as f32
+            })),
+        };
+        stream.pending_frames = 0;
+        S_OK
+    })
 }
 
 #[repr(C)]
 pub struct IAudioClockVtbl {
-    pub QueryInterface: extern "win64" fn(*mut IAudioClock, *const Guid, *mut *mut c_void) -> HRESULT,
+    pub QueryInterface:
+        extern "win64" fn(*mut IAudioClock, *const Guid, *mut *mut c_void) -> HRESULT,
     pub AddRef: extern "win64" fn(*mut IAudioClock) -> u32,
     pub Release: extern "win64" fn(*mut IAudioClock) -> u32,
     pub GetFrequency: extern "win64" fn(*mut IAudioClock, *mut u64) -> HRESULT,
@@ -1900,10 +1555,25 @@ pub struct IAudioClockVtbl {
 }
 
 #[repr(C)]
+pub struct IAudioClock2Vtbl {
+    pub QueryInterface:
+        extern "win64" fn(*mut IAudioClock2, *const Guid, *mut *mut c_void) -> HRESULT,
+    pub AddRef: extern "win64" fn(*mut IAudioClock2) -> u32,
+    pub Release: extern "win64" fn(*mut IAudioClock2) -> u32,
+    pub GetDevicePosition: extern "win64" fn(*mut IAudioClock2, *mut u64, *mut u64) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct IAudioClock2 {
+    pub vtable: &'static IAudioClock2Vtbl,
+}
+
+#[repr(C)]
 pub struct IAudioClock {
-    pub vtable: *const IAudioClockVtbl,
-    ref_count: AtomicU32,
-    core: Arc<AudioClientCore>,
+    pub vtable: &'static IAudioClockVtbl,
+    pub clock2: IAudioClock2,
+    refs: AtomicU32,
+    inner: Arc<AudioClientCore>,
 }
 
 static AUDIO_CLOCK_VTBL: IAudioClockVtbl = IAudioClockVtbl {
@@ -1915,23 +1585,70 @@ static AUDIO_CLOCK_VTBL: IAudioClockVtbl = IAudioClockVtbl {
     GetCharacteristics: clock_get_characteristics,
 };
 
+static AUDIO_CLOCK2_VTBL: IAudioClock2Vtbl = IAudioClock2Vtbl {
+    QueryInterface: clock2_query_interface,
+    AddRef: clock2_add_ref,
+    Release: clock2_release,
+    GetDevicePosition: clock2_get_device_position,
+};
+
+impl IAudioClock {
+    fn publish_for(inner: Arc<AudioClientCore>, iid: Guid) -> *mut c_void {
+        let obj = Box::into_raw(Box::new(Self {
+            vtable: &AUDIO_CLOCK_VTBL,
+            clock2: IAudioClock2 {
+                vtable: &AUDIO_CLOCK2_VTBL,
+            },
+            refs: AtomicU32::new(1),
+            inner,
+        }));
+        if iid == IID_IAUDIO_CLOCK2 {
+            // SAFETY: `obj` was just allocated as a live `IAudioClock`.
+            unsafe { clock2_from_clock(obj) }.cast()
+        } else {
+            obj.cast()
+        }
+    }
+}
+
+#[inline]
+unsafe fn clock2_from_clock(this: *mut IAudioClock) -> *mut IAudioClock2 {
+    // SAFETY: `clock2` is a field of `IAudioClock`; byte offset preserves allocation provenance.
+    unsafe {
+        this.cast::<u8>()
+            .add(std::mem::offset_of!(IAudioClock, clock2))
+            .cast()
+    }
+}
+
+#[inline]
+unsafe fn clock_from_clock2(this: *mut IAudioClock2) -> *mut IAudioClock {
+    // SAFETY: `this` points to the embedded `clock2` subobject of a live `IAudioClock`.
+    unsafe {
+        this.cast::<u8>()
+            .sub(std::mem::offset_of!(IAudioClock, clock2))
+            .cast()
+    }
+}
+
 extern "win64" fn clock_query_interface(
     this: *mut IAudioClock,
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() {
+    if !cleared(ppv) {
         return E_POINTER;
     }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
+    let Some(iid) = title_in(riid) else {
         return E_POINTER;
-    }
-    let iid = unsafe { *riid };
-    if iid == IID_IUNKNOWN || iid == IID_IAUDIO_CLOCK || iid == IID_IAUDIO_CLOCK2 {
+    };
+    if iid == IID_IUNKNOWN || iid == IID_IAUDIO_CLOCK {
         clock_add_ref(this);
-        unsafe { *ppv = this.cast() };
-        S_OK
+        title_out(ppv, this.cast())
+    } else if iid == IID_IAUDIO_CLOCK2 {
+        clock_add_ref(this);
+        // SAFETY: `this` is a live `IAudioClock`.
+        title_out(ppv, unsafe { clock2_from_clock(this) }.cast())
     } else {
         refused("IAudioClock::QueryInterface", &iid);
         E_NOINTERFACE
@@ -1939,31 +1656,54 @@ extern "win64" fn clock_query_interface(
 }
 
 extern "win64" fn clock_add_ref(this: *mut IAudioClock) -> u32 {
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
+    unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 extern "win64" fn clock_release(this: *mut IAudioClock) -> u32 {
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
+    let prev = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
         drop(unsafe { Box::from_raw(this) });
-        0
-    } else {
-        prev - 1
     }
+    prev - 1
+}
+
+extern "win64" fn clock2_query_interface(
+    this: *mut IAudioClock2,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    clock_query_interface(unsafe { clock_from_clock2(this) }, riid, ppv)
+}
+
+extern "win64" fn clock2_add_ref(this: *mut IAudioClock2) -> u32 {
+    clock_add_ref(unsafe { clock_from_clock2(this) })
+}
+
+extern "win64" fn clock2_release(this: *mut IAudioClock2) -> u32 {
+    clock_release(unsafe { clock_from_clock2(this) })
+}
+
+extern "win64" fn clock2_get_device_position(
+    this: *mut IAudioClock2,
+    pu64_device_position: *mut u64,
+    pu64_qpc_position: *mut u64,
+) -> HRESULT {
+    clock_get_position(
+        unsafe { clock_from_clock2(this) },
+        pu64_device_position,
+        pu64_qpc_position,
+    )
 }
 
 extern "win64" fn clock_get_frequency(this: *mut IAudioClock, pu64_frequency: *mut u64) -> HRESULT {
     if pu64_frequency.is_null() {
         return E_POINTER;
     }
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    unsafe { *pu64_frequency = u64::from(stream.sink.spec().sample_rate) };
-    S_OK
+    lock(&unsafe { &*this }.inner.stream)
+        .as_ref()
+        .map_or(AUDCLNT_E_NOT_INITIALIZED, |stream| {
+            title_out(pu64_frequency, u64::from(stream.sink.spec().sample_rate))
+        })
 }
 
 extern "win64" fn clock_get_position(
@@ -1974,92 +1714,31 @@ extern "win64" fn clock_get_position(
     if pu64_position.is_null() {
         return E_POINTER;
     }
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    unsafe { *pu64_position = stream.sink.stats().frames_played };
-    if !pu64_qpc_position.is_null() {
-        unsafe { *pu64_qpc_position = monotonic_qpc_100ns() };
-    }
-    S_OK
+    lock(&unsafe { &*this }.inner.stream)
+        .as_ref()
+        .map_or(AUDCLNT_E_NOT_INITIALIZED, |stream| {
+            let played = stream.sink.stats().frames_played;
+            if !pu64_qpc_position.is_null() {
+                title_out(pu64_qpc_position, monotonic_qpc_100ns());
+            }
+            title_out(pu64_position, played)
+        })
 }
 
 extern "win64" fn clock_get_characteristics(
     _this: *mut IAudioClock,
     pdw_characteristics: *mut u32,
 ) -> HRESULT {
-    if pdw_characteristics.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *pdw_characteristics = AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ };
-    S_OK
+    title_out(pdw_characteristics, AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ)
 }
 
-#[repr(C)]
-pub struct ISimpleAudioVolumeVtbl {
-    pub QueryInterface: extern "win64" fn(*mut ISimpleAudioVolume, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut ISimpleAudioVolume) -> u32,
-    pub Release: extern "win64" fn(*mut ISimpleAudioVolume) -> u32,
-    pub SetMasterVolume: extern "win64" fn(*mut ISimpleAudioVolume, f32, *const Guid) -> HRESULT,
-    pub GetMasterVolume: extern "win64" fn(*mut ISimpleAudioVolume, *mut f32) -> HRESULT,
-    pub SetMute: extern "win64" fn(*mut ISimpleAudioVolume, i32, *const Guid) -> HRESULT,
-    pub GetMute: extern "win64" fn(*mut ISimpleAudioVolume, *mut i32) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct ISimpleAudioVolume {
-    pub vtable: *const ISimpleAudioVolumeVtbl,
-    ref_count: AtomicU32,
-    core: Arc<AudioClientCore>,
-}
-
-static SIMPLE_VOLUME_VTBL: ISimpleAudioVolumeVtbl = ISimpleAudioVolumeVtbl {
-    QueryInterface: volume_query_interface,
-    AddRef: volume_add_ref,
-    Release: volume_release,
-    SetMasterVolume: volume_set_master,
-    GetMasterVolume: volume_get_master,
-    SetMute: volume_set_mute,
-    GetMute: volume_get_mute,
-};
-
-extern "win64" fn volume_query_interface(
-    this: *mut ISimpleAudioVolume,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
-        return E_POINTER;
-    }
-    let iid = unsafe { *riid };
-    if iid == IID_IUNKNOWN || iid == IID_ISIMPLE_AUDIO_VOLUME {
-        volume_add_ref(this);
-        unsafe { *ppv = this.cast() };
-        S_OK
-    } else {
-        refused("ISimpleAudioVolume::QueryInterface", &iid);
-        E_NOINTERFACE
-    }
-}
-
-extern "win64" fn volume_add_ref(this: *mut ISimpleAudioVolume) -> u32 {
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
-}
-
-extern "win64" fn volume_release(this: *mut ISimpleAudioVolume) -> u32 {
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(unsafe { Box::from_raw(this) });
-        0
-    } else {
-        prev - 1
+interface! {
+    ISimpleAudioVolume: ISimpleAudioVolumeVtbl = SIMPLE_VOLUME_VTBL
+        (Arc<AudioClientCore>; IID_ISIMPLE_AUDIO_VOLUME) {
+        SetMasterVolume(f32, *const Guid) -> HRESULT = volume_set_master;
+        GetMasterVolume(*mut f32) -> HRESULT = volume_get_master;
+        SetMute(i32, *const Guid) -> HRESULT = volume_set_mute;
+        GetMute(*mut i32) -> HRESULT = volume_get_mute;
     }
 }
 
@@ -2071,29 +1750,14 @@ extern "win64" fn volume_set_master(
     if !f_level.is_finite() || !(0.0..=1.0).contains(&f_level) {
         return E_INVALIDARG;
     }
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    stream.sink.set_volume(f_level);
-    S_OK
+    with_stream(this, |stream| {
+        stream.sink.set_volume(f_level);
+        S_OK
+    })
 }
 
-extern "win64" fn volume_get_master(
-    this: *mut ISimpleAudioVolume,
-    pf_level: *mut f32,
-) -> HRESULT {
-    if pf_level.is_null() {
-        return E_POINTER;
-    }
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    unsafe { *pf_level = stream.sink.volume() };
-    S_OK
+extern "win64" fn volume_get_master(this: *mut ISimpleAudioVolume, pf_level: *mut f32) -> HRESULT {
+    answer(this, pf_level, |stream| stream.sink.volume())
 }
 
 extern "win64" fn volume_set_mute(
@@ -2101,98 +1765,30 @@ extern "win64" fn volume_set_mute(
     b_mute: i32,
     _event_context: *const Guid,
 ) -> HRESULT {
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    stream.sink.set_muted(b_mute != 0);
-    S_OK
+    with_stream(this, |stream| {
+        stream.sink.set_muted(b_mute != 0);
+        S_OK
+    })
 }
 
 extern "win64" fn volume_get_mute(this: *mut ISimpleAudioVolume, pb_mute: *mut i32) -> HRESULT {
-    if pb_mute.is_null() {
-        return E_POINTER;
-    }
-    let core = unsafe { &(*this).core };
-    let guard = core.stream.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(stream) = guard.as_ref() else {
-        return AUDCLNT_E_NOT_INITIALIZED;
-    };
-    unsafe { *pb_mute = i32::from(stream.sink.is_muted()) };
-    S_OK
+    answer(this, pb_mute, |stream| i32::from(stream.sink.is_muted()))
 }
 
-#[repr(C)]
-pub struct IActivateAudioInterfaceAsyncOperationVtbl {
-    pub QueryInterface: extern "win64" fn(*mut IActivateAudioInterfaceAsyncOperation, *const Guid, *mut *mut c_void) -> HRESULT,
-    pub AddRef: extern "win64" fn(*mut IActivateAudioInterfaceAsyncOperation) -> u32,
-    pub Release: extern "win64" fn(*mut IActivateAudioInterfaceAsyncOperation) -> u32,
-    pub GetActivateResult: extern "win64" fn(
-        *mut IActivateAudioInterfaceAsyncOperation,
-        *mut HRESULT,
-        *mut *mut c_void,
-    ) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct IActivateAudioInterfaceAsyncOperation {
-    pub vtable: *const IActivateAudioInterfaceAsyncOperationVtbl,
-    ref_count: AtomicU32,
-    result_hr: HRESULT,
-    activated: Mutex<*mut c_void>,
-}
-
-static ACTIVATE_OP_VTBL: IActivateAudioInterfaceAsyncOperationVtbl =
-    IActivateAudioInterfaceAsyncOperationVtbl {
-        QueryInterface: activate_op_query_interface,
-        AddRef: activate_op_add_ref,
-        Release: activate_op_release,
-        GetActivateResult: activate_op_get_result,
-    };
-
-extern "win64" fn activate_op_query_interface(
-    this: *mut IActivateAudioInterfaceAsyncOperation,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
-        return E_POINTER;
-    }
-    let iid = unsafe { *riid };
-    if iid == IID_IUNKNOWN || iid == IID_IACTIVATE_AUDIO_INTERFACE_ASYNC_OPERATION {
-        activate_op_add_ref(this);
-        unsafe { *ppv = this.cast() };
-        S_OK
-    } else {
-        refused(
-            "IActivateAudioInterfaceAsyncOperation::QueryInterface",
-            &iid,
-        );
-        E_NOINTERFACE
+interface! {
+    IActivateAudioInterfaceAsyncOperation: IActivateAudioInterfaceAsyncOperationVtbl = ACTIVATE_OP_VTBL
+        (Activation; IID_IACTIVATE_AUDIO_INTERFACE_ASYNC_OPERATION) {
+        GetActivateResult(*mut HRESULT, *mut *mut c_void) -> HRESULT = activate_op_get_result;
     }
 }
 
-extern "win64" fn activate_op_add_ref(this: *mut IActivateAudioInterfaceAsyncOperation) -> u32 {
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1 }
-}
+pub struct Activation(Result<*mut c_void, HRESULT>);
 
-extern "win64" fn activate_op_release(this: *mut IActivateAudioInterfaceAsyncOperation) -> u32 {
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        let op = unsafe { Box::from_raw(this) };
-        let ptr = *op.activated.lock().unwrap_or_else(|e| e.into_inner());
-        if !ptr.is_null() {
-            com_release(ptr);
+impl Drop for Activation {
+    fn drop(&mut self) {
+        if let Ok(client) = self.0 {
+            com_release(client);
         }
-        0
-    } else {
-        prev - 1
     }
 }
 
@@ -2204,16 +1800,15 @@ extern "win64" fn activate_op_get_result(
     if activate_result.is_null() || activated_interface.is_null() {
         return E_POINTER;
     }
-    let op = unsafe { &*this };
-    let client = *op.activated.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe { *activate_result = op.result_hr };
-    if !client.is_null() {
-        com_add_ref(client);
-        unsafe { *activated_interface = client };
-    } else {
-        unsafe { *activated_interface = ptr::null_mut() };
-    }
-    S_OK
+    let (result, interface) = match unsafe { (*this).inner.0 } {
+        Ok(client) => {
+            com_add_ref(client);
+            (S_OK, client)
+        }
+        Err(hr) => (hr, ptr::null_mut()),
+    };
+    title_out(activate_result, result);
+    title_out(activated_interface, interface)
 }
 
 #[repr(C)]
@@ -2242,29 +1837,15 @@ unsafe fn activate_audio_interface_async_impl(
     completion_handler: *mut c_void,
     activation_operation: *mut *mut c_void,
 ) -> HRESULT {
-    if !activation_operation.is_null() {
-        unsafe { *activation_operation = ptr::null_mut() };
-    }
-    if riid.is_null() || completion_handler.is_null() || activation_operation.is_null() {
+    if !cleared(activation_operation) || completion_handler.is_null() {
         return E_POINTER;
     }
-    let requested = unsafe { *riid };
-    let (result_hr, client) = match activated(requested, forced_backend) {
-        Some(interface) => (S_OK, interface),
-        None => {
-            refused("ActivateAudioInterfaceAsync", &requested);
-            (E_NOINTERFACE, ptr::null_mut())
-        }
+    let Some(requested) = title_in(riid) else {
+        return E_POINTER;
     };
-
-    let op = Box::into_raw(Box::new(IActivateAudioInterfaceAsyncOperation {
-        vtable: &ACTIVATE_OP_VTBL,
-        ref_count: AtomicU32::new(1),
-        result_hr,
-        activated: Mutex::new(client),
-    }));
-
-    unsafe { *activation_operation = op.cast() };
+    let result = activate(requested, forced_backend, "ActivateAudioInterfaceAsync");
+    let op = IActivateAudioInterfaceAsyncOperation::publish(Activation(result));
+    title_out(activation_operation, op.cast());
 
     let handler = completion_handler.cast::<IActivateAudioInterfaceCompletionHandler>();
     // SAFETY: valid COM completion handler with `ActivateCompleted` at slot 3.
@@ -2308,25 +1889,20 @@ pub unsafe fn create_mm_device_enumerator_with_backend(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() {
+    if !cleared(ppv) {
         return E_POINTER;
     }
-    unsafe { *ppv = ptr::null_mut() };
-    if riid.is_null() {
+    let Some(iid) = title_in(riid) else {
         return E_POINTER;
-    }
-    let iid = unsafe { *riid };
-    if iid != IID_IUNKNOWN && iid != IID_IMMDEVICE_ENUMERATOR {
+    };
+    if iid != IID_IUNKNOWN && !IMMDeviceEnumeratorVtbl::IDS.contains(&iid) {
         refused("CoCreateInstance(MMDeviceEnumerator)", &iid);
         return E_NOINTERFACE;
     }
-    let enumerator = Box::new(IMMDeviceEnumerator {
-        vtable: &DEVICE_ENUMERATOR_VTBL,
-        ref_count: AtomicU32::new(1),
-        forced_backend,
-    });
-    unsafe { *ppv = Box::into_raw(enumerator).cast() };
-    S_OK
+    title_out(
+        ppv,
+        IMMDeviceEnumerator::publish(forced_backend).cast(),
+    )
 }
 
 /// # Safety
@@ -2382,7 +1958,7 @@ mod tests {
         let mut dev_raw = ptr::null_mut();
         unsafe {
             assert_eq!(
-                ((*(*enumerator).vtable).GetDefaultAudioEndpoint)(
+                ((*enumerator).vtable.GetDefaultAudioEndpoint)(
                     enumerator,
                     E_RENDER,
                     0,
@@ -2395,7 +1971,7 @@ mod tests {
         let mut client_raw = ptr::null_mut();
         unsafe {
             assert_eq!(
-                ((*(*dev).vtable).Activate)(
+                ((*dev).vtable.Activate)(
                     dev,
                     &IID_IAUDIO_CLIENT,
                     0x17,
@@ -2437,7 +2013,7 @@ mod tests {
         assert!(!raw.is_null());
         let enumerator = raw.cast::<IMMDeviceEnumerator>();
         unsafe {
-            assert_eq!(((*(*enumerator).vtable).Release)(enumerator), 0);
+            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
         }
     }
 
@@ -2447,7 +2023,7 @@ mod tests {
         unsafe {
             let mut col_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*enumerator).vtable).EnumAudioEndpoints)(
+                ((*enumerator).vtable.EnumAudioEndpoints)(
                     enumerator,
                     E_RENDER,
                     DEVICE_STATE_ACTIVE,
@@ -2457,35 +2033,35 @@ mod tests {
             );
             let col = col_raw.cast::<IMMDeviceCollection>();
             let mut count = 0;
-            assert_eq!(((*(*col).vtable).GetCount)(col, &mut count), S_OK);
+            assert_eq!(((*col).vtable.GetCount)(col, &mut count), S_OK);
             assert_eq!(count, 1);
 
             let mut dev_raw = ptr::null_mut();
-            assert_eq!(((*(*col).vtable).Item)(col, 1, &mut dev_raw), E_INVALIDARG);
-            assert_eq!(((*(*col).vtable).Item)(col, 0, &mut dev_raw), S_OK);
+            assert_eq!(((*col).vtable.Item)(col, 1, &mut dev_raw), E_INVALIDARG);
+            assert_eq!(((*col).vtable.Item)(col, 0, &mut dev_raw), S_OK);
             let dev = dev_raw.cast::<IMMDevice>();
 
             let mut state = 0;
-            assert_eq!(((*(*dev).vtable).GetState)(dev, &mut state), S_OK);
+            assert_eq!(((*dev).vtable.GetState)(dev, &mut state), S_OK);
             assert_eq!(state, DEVICE_STATE_ACTIVE);
 
             let mut id_ptr = ptr::null_mut();
-            assert_eq!(((*(*dev).vtable).GetId)(dev, &mut id_ptr), S_OK);
+            assert_eq!(((*dev).vtable.GetId)(dev, &mut id_ptr), S_OK);
             assert_eq!(read_utf16_lossy(id_ptr), DEFAULT_DEVICE_ID);
 
             let mut dev2_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*enumerator).vtable).GetDevice)(enumerator, id_ptr, &mut dev2_raw),
+                ((*enumerator).vtable.GetDevice)(enumerator, id_ptr, &mut dev2_raw),
                 S_OK
             );
             assert!(!dev2_raw.is_null());
             let dev2 = dev2_raw.cast::<IMMDevice>();
-            assert_eq!(((*(*dev2).vtable).Release)(dev2), 0);
+            assert_eq!(((*dev2).vtable.Release)(dev2), 0);
             libc::free(id_ptr.cast());
 
             let mut ps_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*dev).vtable).OpenPropertyStore)(dev, 0, &mut ps_raw),
+                ((*dev).vtable.OpenPropertyStore)(dev, 0, &mut ps_raw),
                 S_OK
             );
             let ps = ps_raw.cast::<IPropertyStore>();
@@ -2498,7 +2074,7 @@ mod tests {
                 data1: 0,
             };
             assert_eq!(
-                ((*(*ps).vtable).GetValue)(ps, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv),
+                ((*ps).vtable.GetValue)(ps, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv),
                 S_OK
             );
             assert_eq!(pv.vt, VT_LPWSTR);
@@ -2507,23 +2083,29 @@ mod tests {
             libc::free(name_ptr.cast());
 
             assert_eq!(
-                ((*(*ps).vtable).GetValue)(ps, &PKEY_AUDIO_ENGINE_DEVICE_FORMAT, &mut pv),
+                ((*ps).vtable.GetValue)(ps, &PKEY_AUDIO_ENGINE_DEVICE_FORMAT, &mut pv),
                 S_OK
             );
             assert_eq!(pv.vt, VT_BLOB);
             assert_eq!(pv.data0 as usize, std::mem::size_of::<WaveFormatExtensible>());
             libc::free(pv.data1 as usize as *mut c_void);
 
+            assert_eq!(
+                ((*ps).vtable.GetValue)(ps, &PKEY_AUDIO_ENDPOINT_FORM_FACTOR, &mut pv),
+                S_OK
+            );
+            assert_eq!((pv.vt, pv.data0), (VT_UI4, u64::from(FORM_FACTOR_SPEAKERS)));
+
             let unknown_key = PropertyKey {
                 fmtid: IID_IUNKNOWN,
                 pid: 99,
             };
-            assert_eq!(((*(*ps).vtable).GetValue)(ps, &unknown_key, &mut pv), S_OK);
+            assert_eq!(((*ps).vtable.GetValue)(ps, &unknown_key, &mut pv), S_OK);
             assert_eq!(pv.vt, VT_EMPTY);
 
             let mut cap_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*enumerator).vtable).GetDefaultAudioEndpoint)(
+                ((*enumerator).vtable.GetDefaultAudioEndpoint)(
                     enumerator,
                     E_CAPTURE,
                     0,
@@ -2532,10 +2114,10 @@ mod tests {
                 E_NOTFOUND
             );
 
-            assert_eq!(((*(*ps).vtable).Release)(ps), 0);
-            assert_eq!(((*(*dev).vtable).Release)(dev), 0);
-            assert_eq!(((*(*col).vtable).Release)(col), 0);
-            assert_eq!(((*(*enumerator).vtable).Release)(enumerator), 0);
+            assert_eq!(((*ps).vtable.Release)(ps), 0);
+            assert_eq!(((*dev).vtable.Release)(dev), 0);
+            assert_eq!(((*col).vtable.Release)(col), 0);
+            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
         }
     }
 
@@ -2543,7 +2125,7 @@ mod tests {
     fn event_driven_wasapi_render_loop_with_n04_event_handle() {
         let (enumerator, dev, client) = activate_null_client();
         unsafe {
-            let vtbl = &*(*client).vtable;
+            let vtbl = (*client).vtable;
             let mut mix_ptr = ptr::null_mut();
             assert_eq!((vtbl.GetMixFormat)(client, &mut mix_ptr), S_OK);
             assert!(!mix_ptr.is_null());
@@ -2622,15 +2204,15 @@ mod tests {
             let vol = vol_raw.cast::<ISimpleAudioVolume>();
 
             assert_eq!(
-                ((*(*vol).vtable).SetMasterVolume)(vol, 1.5, ptr::null()),
+                ((*vol).vtable.SetMasterVolume)(vol, 1.5, ptr::null()),
                 E_INVALIDARG
             );
             assert_eq!(
-                ((*(*vol).vtable).SetMasterVolume)(vol, 0.5, ptr::null()),
+                ((*vol).vtable.SetMasterVolume)(vol, 0.5, ptr::null()),
                 S_OK
             );
             let mut level = 0.0;
-            assert_eq!(((*(*vol).vtable).GetMasterVolume)(vol, &mut level), S_OK);
+            assert_eq!(((*vol).vtable.GetMasterVolume)(vol, &mut level), S_OK);
             assert!((level - 0.5).abs() < 1e-6);
 
             assert_eq!((vtbl.Start)(client), S_OK);
@@ -2648,14 +2230,14 @@ mod tests {
 
                 let mut data = ptr::null_mut();
                 assert_eq!(
-                    ((*(*render).vtable).GetBuffer)(render, to_write, &mut data),
+                    ((*render).vtable.GetBuffer)(render, to_write, &mut data),
                     S_OK
                 );
                 assert!(!data.is_null());
 
                 let mut data2 = ptr::null_mut();
                 assert_eq!(
-                    ((*(*render).vtable).GetBuffer)(render, 1, &mut data2),
+                    ((*render).vtable.GetBuffer)(render, 1, &mut data2),
                     AUDCLNT_E_OUT_OF_ORDER
                 );
 
@@ -2669,10 +2251,10 @@ mod tests {
                         samples[i * 2] = s;
                         samples[i * 2 + 1] = s;
                     }
-                    assert_eq!(((*(*render).vtable).ReleaseBuffer)(render, to_write, 0), S_OK);
+                    assert_eq!(((*render).vtable.ReleaseBuffer)(render, to_write, 0), S_OK);
                 } else {
                     assert_eq!(
-                        ((*(*render).vtable).ReleaseBuffer)(
+                        ((*render).vtable.ReleaseBuffer)(
                             render,
                             to_write,
                             AUDCLNT_BUFFERFLAGS_SILENT
@@ -2685,10 +2267,10 @@ mod tests {
             let mut freq = 0;
             let mut pos = 0;
             let mut qpc = 0;
-            assert_eq!(((*(*clock).vtable).GetFrequency)(clock, &mut freq), S_OK);
+            assert_eq!(((*clock).vtable.GetFrequency)(clock, &mut freq), S_OK);
             assert_eq!(freq, 48_000);
             assert_eq!(
-                ((*(*clock).vtable).GetPosition)(clock, &mut pos, &mut qpc),
+                ((*clock).vtable.GetPosition)(clock, &mut pos, &mut qpc),
                 S_OK
             );
             assert!(pos >= 480, "expected >= 480 frames played, got {pos}");
@@ -2698,17 +2280,17 @@ mod tests {
             assert_eq!((vtbl.Stop)(client), S_OK);
             assert_eq!((vtbl.Reset)(client), S_OK);
             assert_eq!(
-                ((*(*clock).vtable).GetPosition)(clock, &mut pos, ptr::null_mut()),
+                ((*clock).vtable.GetPosition)(clock, &mut pos, ptr::null_mut()),
                 S_OK
             );
             assert_eq!(pos, 0);
 
-            assert_eq!(((*(*vol).vtable).Release)(vol), 0);
-            assert_eq!(((*(*clock).vtable).Release)(clock), 0);
-            assert_eq!(((*(*render).vtable).Release)(render), 0);
+            assert_eq!(((*vol).vtable.Release)(vol), 0);
+            assert_eq!(((*clock).vtable.Release)(clock), 0);
+            assert_eq!(((*render).vtable.Release)(render), 0);
             assert_eq!((vtbl.Release)(client), 0);
-            assert_eq!(((*(*dev).vtable).Release)(dev), 0);
-            assert_eq!(((*(*enumerator).vtable).Release)(enumerator), 0);
+            assert_eq!(((*dev).vtable.Release)(dev), 0);
+            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
             assert_ne!(pengvin_win32::sync::CloseHandle(event), 0);
         }
     }
@@ -2719,7 +2301,7 @@ mod tests {
         unsafe {
             let mut client3_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*client).vtable).QueryInterface)(client, &IID_IAUDIO_CLIENT3, &mut client3_raw),
+                ((*client).vtable.QueryInterface)(client, &IID_IAUDIO_CLIENT3, &mut client3_raw),
                 S_OK
             );
             let client3 = client3_raw.cast::<IAudioClient>();
@@ -2736,7 +2318,7 @@ mod tests {
 
             let (mut def_p, mut fund_p, mut min_p, mut max_p) = (0, 0, 0, 0);
             assert_eq!(
-                ((*(*client3).vtable).GetSharedModeEnginePeriod)(
+                ((*client3).vtable.GetSharedModeEnginePeriod)(
                     client3,
                     &pcm16,
                     &mut def_p,
@@ -2749,7 +2331,7 @@ mod tests {
             assert!(min_p > 0 && def_p >= min_p && max_p >= def_p);
 
             assert_eq!(
-                ((*(*client3).vtable).InitializeSharedAudioStream)(
+                ((*client3).vtable.InitializeSharedAudioStream)(
                     client3,
                     0,
                     def_p,
@@ -2760,43 +2342,43 @@ mod tests {
             );
 
             assert_eq!(
-                ((*(*client3).vtable).SetEventHandle)(client3, ptr::dangling_mut::<c_void>()),
+                ((*client3).vtable.SetEventHandle)(client3, ptr::dangling_mut::<c_void>()),
                 AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED
             );
 
             let mut buf_size = 0;
-            assert_eq!(((*(*client3).vtable).GetBufferSize)(client3, &mut buf_size), S_OK);
+            assert_eq!(((*client3).vtable.GetBufferSize)(client3, &mut buf_size), S_OK);
 
             let mut render_raw = ptr::null_mut();
             assert_eq!(
-                ((*(*client3).vtable).GetService)(client3, &IID_IAUDIO_RENDER_CLIENT, &mut render_raw),
+                ((*client3).vtable.GetService)(client3, &IID_IAUDIO_RENDER_CLIENT, &mut render_raw),
                 S_OK
             );
             let render = render_raw.cast::<IAudioRenderClient>();
 
             let mut data = ptr::null_mut();
             assert_eq!(
-                ((*(*render).vtable).GetBuffer)(render, buf_size + 1, &mut data),
+                ((*render).vtable.GetBuffer)(render, buf_size + 1, &mut data),
                 AUDCLNT_E_BUFFER_TOO_LARGE
             );
 
-            assert_eq!(((*(*render).vtable).GetBuffer)(render, 64, &mut data), S_OK);
+            assert_eq!(((*render).vtable.GetBuffer)(render, 64, &mut data), S_OK);
             assert_eq!(
-                ((*(*render).vtable).ReleaseBuffer)(render, 65, 0),
+                ((*render).vtable.ReleaseBuffer)(render, 65, 0),
                 AUDCLNT_E_INVALID_SIZE
             );
-            assert_eq!(((*(*render).vtable).ReleaseBuffer)(render, 0, 0), S_OK);
+            assert_eq!(((*render).vtable.ReleaseBuffer)(render, 0, 0), S_OK);
 
             let padding = || {
                 let mut padding = 0;
-                assert_eq!(((*(*client3).vtable).GetCurrentPadding)(client3, &mut padding), S_OK);
+                assert_eq!(((*client3).vtable.GetCurrentPadding)(client3, &mut padding), S_OK);
                 padding
             };
             let write = |frames: u32| {
                 let mut data = ptr::null_mut();
-                assert_eq!(((*(*render).vtable).GetBuffer)(render, frames, &mut data), S_OK);
+                assert_eq!(((*render).vtable.GetBuffer)(render, frames, &mut data), S_OK);
                 std::slice::from_raw_parts_mut(data.cast::<i16>(), frames as usize * 2).fill(16_384);
-                assert_eq!(((*(*render).vtable).ReleaseBuffer)(render, frames, 0), S_OK);
+                assert_eq!(((*render).vtable.ReleaseBuffer)(render, frames, 0), S_OK);
             };
             // The sink's reserve (40 ms at the stream's 44.1 kHz) fills first, unseen: the title is told
             // the queue is empty and has its whole buffer to write, however much of it fills the reserve.
@@ -2810,11 +2392,11 @@ mod tests {
             write(64);
             assert_eq!(padding(), 64);
 
-            assert_eq!(((*(*render).vtable).Release)(render), 0);
-            assert_eq!(((*(*client3).vtable).Release)(client3), 1);
-            assert_eq!(((*(*client).vtable).Release)(client), 0);
-            assert_eq!(((*(*dev).vtable).Release)(dev), 0);
-            assert_eq!(((*(*enumerator).vtable).Release)(enumerator), 0);
+            assert_eq!(((*render).vtable.Release)(render), 0);
+            assert_eq!(((*client3).vtable.Release)(client3), 1);
+            assert_eq!(((*client).vtable.Release)(client), 0);
+            assert_eq!(((*dev).vtable.Release)(dev), 0);
+            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
         }
     }
 
@@ -2836,13 +2418,13 @@ mod tests {
             let mut hr = E_FAIL;
             let mut iface = ptr::null_mut();
             unsafe {
-                if ((*(*op).vtable).GetActivateResult)(op, &mut hr, &mut iface) == S_OK
+                if ((*op).vtable.GetActivateResult)(op, &mut hr, &mut iface) == S_OK
                     && hr == S_OK
                     && !iface.is_null()
                 {
                     handler.got_client.store(true, Ordering::SeqCst);
                     let client = iface.cast::<IAudioClient>();
-                    let _ = ((*(*client).vtable).Release)(client);
+                    let _ = ((*client).vtable.Release)(client);
                 }
             }
             S_OK
@@ -2881,7 +2463,108 @@ mod tests {
         assert!(!op_raw.is_null());
         unsafe {
             let op = op_raw.cast::<IActivateAudioInterfaceAsyncOperation>();
-            assert_eq!(((*(*op).vtable).Release)(op), 0);
+            assert_eq!(((*op).vtable.Release)(op), 0);
+        }
+    }
+
+    #[test]
+    fn audio_clock2_vtable_slot3_and_cross_qi_identity() {
+        let (enumerator, dev, client) = activate_null_client();
+        unsafe {
+            let vtbl = (*client).vtable;
+
+            let mut fmt_ptr = ptr::null_mut();
+            assert_eq!((vtbl.GetMixFormat)(client, &mut fmt_ptr), S_OK);
+            assert_eq!(
+                (vtbl.Initialize)(
+                    client,
+                    AUDCLNT_SHAREMODE_SHARED,
+                    0,
+                    200_000,
+                    0,
+                    fmt_ptr,
+                    ptr::null(),
+                ),
+                S_OK
+            );
+            libc::free(fmt_ptr.cast());
+
+            // Obtain IAudioClock2 directly via GetService.
+            let mut clock2_raw = ptr::null_mut();
+            assert_eq!(
+                (vtbl.GetService)(client, &IID_IAUDIO_CLOCK2, &mut clock2_raw),
+                S_OK
+            );
+            assert!(!clock2_raw.is_null());
+            let clock2 = clock2_raw.cast::<IAudioClock2>();
+
+            // Vtable slot 3 must be GetDevicePosition(DevicePosition, QPCPosition), writing both.
+            let mut dev_pos = u64::MAX;
+            let mut qpc = 0u64;
+            assert_eq!(
+                ((*clock2).vtable.GetDevicePosition)(clock2, &mut dev_pos, &mut qpc),
+                S_OK
+            );
+            assert_eq!(dev_pos, 0);
+            assert!(qpc > 0, "GetDevicePosition must populate QPCPosition");
+
+            // Optional QPCPosition = NULL succeeds; DevicePosition = NULL returns E_POINTER.
+            assert_eq!(
+                ((*clock2).vtable.GetDevicePosition)(clock2, &mut dev_pos, ptr::null_mut()),
+                S_OK
+            );
+            assert_eq!(
+                ((*clock2).vtable.GetDevicePosition)(clock2, ptr::null_mut(), &mut qpc),
+                E_POINTER
+            );
+
+            // Cross-QI to IAudioClock and verify GetFrequency returns sample_rate (distinct from GetDevicePosition).
+            let mut clock1_raw = ptr::null_mut();
+            assert_eq!(
+                ((*clock2).vtable.QueryInterface)(clock2, &IID_IAUDIO_CLOCK, &mut clock1_raw),
+                S_OK
+            );
+            assert_ne!(
+                clock1_raw, clock2_raw,
+                "IAudioClock and IAudioClock2 need distinct vtables"
+            );
+            let clock1 = clock1_raw.cast::<IAudioClock>();
+            let mut freq = 0u64;
+            assert_eq!(((*clock1).vtable.GetFrequency)(clock1, &mut freq), S_OK);
+            assert_eq!(freq, 48_000);
+
+            // Cross-QI back from IAudioClock to IAudioClock2 returns the same IAudioClock2 pointer.
+            let mut clock2_again = ptr::null_mut();
+            assert_eq!(
+                ((*clock1).vtable.QueryInterface)(clock1, &IID_IAUDIO_CLOCK2, &mut clock2_again),
+                S_OK
+            );
+            assert_eq!(clock2_again, clock2_raw);
+
+            // COM identity: QueryInterface(IID_IUnknown) matches on both interfaces.
+            let mut unk_from_1 = ptr::null_mut();
+            let mut unk_from_2 = ptr::null_mut();
+            assert_eq!(
+                ((*clock1).vtable.QueryInterface)(clock1, &IID_IUNKNOWN, &mut unk_from_1),
+                S_OK
+            );
+            assert_eq!(
+                ((*clock2).vtable.QueryInterface)(clock2, &IID_IUNKNOWN, &mut unk_from_2),
+                S_OK
+            );
+            assert_eq!(unk_from_1, unk_from_2);
+            assert_eq!(unk_from_1, clock1_raw);
+
+            // Release all 5 references (ending on IAudioClock2 to test subobject-adjusted Release).
+            assert_eq!(((*clock1).vtable.Release)(unk_from_1.cast()), 4);
+            assert_eq!(((*clock1).vtable.Release)(unk_from_2.cast()), 3);
+            assert_eq!(((*clock1).vtable.Release)(clock1), 2);
+            assert_eq!(((*clock2).vtable.Release)(clock2_again.cast()), 1);
+            assert_eq!(((*clock2).vtable.Release)(clock2), 0);
+
+            assert_eq!((vtbl.Release)(client), 0);
+            assert_eq!(((*dev).vtable.Release)(dev), 0);
+            assert_eq!(((*enumerator).vtable.Release)(enumerator), 0);
         }
     }
 }

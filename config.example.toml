@@ -16,13 +16,15 @@
 # frame_start = "present_timed"  # what holds a frame's beginning: "off", "present_timed" or "anti_lag" (AMD Anti-Lag 2); default: "anti_lag"
 # frame_latency = 2              # frames the card may still be drawing: 2 records the next frame while the card draws the one before, at one frame more latency, and runs with frame_start "off" or "present_timed" ("anti_lag" steps aside); default: 1
 # refresh_slots = true           # frame generation presents one frame per refresh, mid-slot, so a compositor that keeps only the newest frame (niri) shows them all; default: false
+# xefg_async = false             # XeFG holds the graphics queue instead of overlapping the next frame on the compute queue; default: true
 # upscaler = "fsr4"              # "title" (the title's own), "fsr4", "fsr3" or "off"; default: "title"; FSR needs AMD's DLLs: pengvin setup fsr4
 # upscaler_quality = "quality"   # "native", "ultra_quality", "quality", "balanced", "performance" or "ultra_performance"; default: "quality"
+# neural_rendering = false      # DLSSNR-AMD on RDNA 4 with SDR or HDR10; needs its files: pengvin setup dlssnr
 # vignette = false               # false removes both the vignette and the screen colour gradient; default: true
 # depth_of_field = false         # blur outside the camera's focus; default: true; changes apply on the next launch
-# fast_shaders = true            # true swaps the title's shaders for PengVIn's faster rewrites; default: false; changes apply on the next launch
+# fast_shaders = true            # "auto" (default) uses selected replacements; true enables all compatible replacements; false disables them
 # heat_haze = true               # keep the title's atmospheric distortion from hot air (default on, changes live)
-# colour_filter = true           # remove the warm yellow-green tint in SDR (default off, changes live)
+# colour_filter = true           # remove the warm yellow-green tint (default off, changes live)
 # perf_hud = "full"              # F3 cycles off, mini, fps, frame, full and ultra (mini: one line, no panel) and saves the level here; default: off; benchmark flights start in ultra
 # perf_hud_alpha = 0.9           # Panel opacity from 0 to 1; default: 0.9 in ultra, 1 in the other visible modes
 # perf_hud_background = 0.5      # The panel's background opacity from 0 to 1, times perf_hud_alpha; its figures keep perf_hud_alpha; default: 1
@@ -48,6 +50,7 @@
 # late_split_fill = "mirror"     # what is made up where nothing is known: "smear" (the background beside it drawn out along the rows) or "mirror" (continued with its own detail); default: "smear"
 # look_beside_mm = 42            # with late_split_holes = "remember" and head_pose: the title's camera steps this far right and left in turn, to see behind near things while standing still; default: 0, off
 # eye_density = 27.5            # with openxr: pixels a degree in the eyes' pictures straight ahead; SteamVR streams the part looked at from them pixel for pixel; 0: the size the headset asks for; default: 0
+# eye_compare_s = 5              # shows the size the headset asks for and eye_density in turn, seconds each; default: 0, always eye_density
 # view_deg = 90                  # with openxr: how much of the headset's height is drawn, degrees; the same pixels over less, so all of it is sharper; 0: all of it; default: 90
 # test_lens = true               # tests without a headset only: the eyes of a Steam Frame, whatever the runtime says; default: false
 # inset = false                  # with openxr, late_split = "sbs" and AMD's upscaler a part of the view is upscaled a second time, finer than the rest; default: true

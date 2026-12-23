@@ -15,14 +15,6 @@ const DISCARD: (VkImageLayout, VkFlags64, VkFlags64) = (
     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
     VK_ACCESS_2_NONE,
 );
-const WRITTEN: VkMemoryBarrier2 = VkMemoryBarrier2 {
-    sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-    pNext: std::ptr::null(),
-    srcStageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-    srcAccessMask: VK_ACCESS_2_MEMORY_WRITE_BIT,
-    dstStageMask: VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-    dstAccessMask: VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-};
 
 pub(crate) struct Over<'a> {
     planes: Vec<(Plane<'a>, Placed)>,
@@ -31,11 +23,15 @@ pub(crate) struct Over<'a> {
 }
 
 impl Over<'_> {
-    pub(crate) fn track_hud(&mut self, frame: u64, extent: VkExtent2D, plane_count: usize) {
+    pub(crate) fn track_hud(&mut self, frame: u64, plane_count: usize) {
         // If placement discarded a plane, do not risk moving a mod overlay.
-        if self.planes.len() + 1 == plane_count && let Some((plane, placed)) = self.planes.first() {
-            self.motion = floating::motion(frame, plane.image.image, placed, extent);
+        if self.planes.len() + 1 == plane_count && let Some((plane, _)) = self.planes.first() {
+            self.motion = floating::motion(frame, plane.image);
         }
+    }
+
+    pub(crate) fn cached_view(&self) -> Option<VkImageView> {
+        Some(self.cached.as_ref()?.view)
     }
 
     pub(crate) fn moving(&self) -> bool {
@@ -91,16 +87,16 @@ impl Composer {
         })
     }
 
-    pub(crate) fn cache_layer(&self, over: &mut Over, extent: VkExtent2D, amd: bool) -> Option<()> {
+    pub(crate) fn cache_layer(&self, over: &mut Over, extent: VkExtent2D, in_place: bool) -> Option<()> {
         let (image, view, copy) = match self.output {
-            Output::Sdr if amd => return Some(()),
+            Output::Sdr if in_place => return Some(()),
             Output::Sdr => {
                 let (image, view, _) = self.intermediate(&self.staging, extent, self.format)?;
                 (image, view, None)
             }
             Output::Hdr10 => {
                 let (image, view, _) = self.grid(extent)?;
-                let copy = if amd {
+                let copy = if in_place {
                     let (source, view, _) =
                         self.intermediate(&self.staging, extent, self.format)?;
                     Some((source, view))
@@ -125,7 +121,7 @@ impl Composer {
     ) {
         let scene = &planes[..1];
         let hdr = (self.output == Output::Hdr10).then(|| {
-            if scene[0].shape().covers(extent) {
+            if scene[0].shape().covers(extent) && !self.correcting() {
                 Hdr::Unchanged
             } else {
                 Hdr::Grid(
@@ -144,7 +140,6 @@ impl Composer {
             Composition::Scene,
             hdr,
             Overlays::default(),
-            &[],
         );
     }
 
@@ -158,38 +153,79 @@ impl Composer {
         }
     }
 
+    pub(crate) fn record_over_scene(
+        &self,
+        cmd: VkCommandBuffer,
+        (image, view): (VkImage, VkImageView),
+        extent: VkExtent2D,
+        over: &Over,
+        overlays: Overlays<'_>,
+    ) -> Option<u64> {
+        // A PQ attachment cannot blend sRGB overlays directly. Combine the
+        // linear layer with a sampled copy just as on the generated frames.
+        if let Some((source, source_view)) = over.cached.as_ref().and_then(|layer| layer.copy) {
+            let elapsed = self.record_layer(cmd, extent, over, overlays, 0.0);
+            let layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            copy_shown(self.ctx, cmd, (image, layout), (source, SAMPLED), extent);
+            self.combine_layer(cmd, (source_view, SAMPLED.0), (image, view, layout), extent, over);
+            return elapsed;
+        }
+        let presented = (VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT);
+        self.barrier(cmd, None, &[transition(image, presented, DRAWN)]);
+        self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);
+        self.draw_over(cmd, 0, over, 0.0);
+        let elapsed = self.draw_overlays(cmd, 0, extent, overlays);
+        self.finish_frame(cmd, image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        elapsed.hud.map(|hud| hud + elapsed.banners)
+    }
+
     pub(crate) fn record_layer(
         &self,
         cmd: VkCommandBuffer,
         extent: VkExtent2D,
         over: &Over,
-        mut overlays: Overlays<PerfHud<'_>>,
-        extra: &[Option<PerfHud<'_>>],
+        overlays: Overlays<'_>,
         remaining: f32,
     ) -> Option<u64> {
         let layer = over.cached.as_ref()?;
+        self.record_layer_into(cmd, (layer.image, layer.view), extent, over, overlays, remaining)
+    }
+
+    pub(crate) fn record_phase_layer(
+        &self,
+        cmd: VkCommandBuffer,
+        extent: VkExtent2D,
+        over: &Over,
+        overlays: Overlays<'_>,
+        remaining: f32,
+        index: usize,
+    ) -> Option<VkImageView> {
+        let target = self.phase_layer(index, extent)?;
+        self.record_layer_into(cmd, target, extent, over, overlays, remaining);
+        Some(target.1)
+    }
+
+    fn record_layer_into(
+        &self,
+        cmd: VkCommandBuffer,
+        (image, view): (VkImage, VkImageView),
+        extent: VkExtent2D,
+        over: &Over,
+        overlays: Overlays<'_>,
+        remaining: f32,
+    ) -> Option<u64> {
         let onto = usize::from(self.output == Output::Hdr10);
         self.barrier(
             cmd,
             Some(&WRITTEN),
-            &[transition(layer.image, DISCARD, DRAWN)],
+            &[transition(image, DISCARD, DRAWN)],
         );
-        self.begin_clearing(cmd, layer.view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR, 0.0);
+        self.begin_clearing(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_CLEAR, 0.0);
         self.draw_over(cmd, onto, over, remaining);
-        let mut cost = None;
-        for (kind, overlay) in overlays.take_in_order() {
-            let draw_cost = self.draw_perf_hud(cmd, onto, extent, overlay);
-            if kind == OverlayKind::PerfHud || cost.is_none() {
-                cost = Some(draw_cost);
-            }
-        }
-        for overlay in extra.iter().flatten() {
-            let overlay_cost = self.draw_perf_hud(cmd, onto, extent, *overlay);
-            cost = Some(cost.map_or(overlay_cost, |c| c + overlay_cost));
-        }
+        let elapsed = self.draw_overlays(cmd, onto, extent, overlays);
         unsafe { (self.ctx.dev.cmd_end_rendering)(cmd) };
-        self.barrier(cmd, None, &[transition(layer.image, DRAWN, SAMPLED)]);
-        cost
+        self.barrier(cmd, None, &[transition(image, DRAWN, SAMPLED)]);
+        elapsed.hud.map(|hud| hud + elapsed.banners)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -200,14 +236,17 @@ impl Composer {
         output: (VkImage, VkImageView, VkImageLayout),
         extent: VkExtent2D,
         over: &Over,
+        mod_overlay: Option<PerfHud<'_>>,
+        controls: Option<PerfHud<'_>>,
         layered: Option<PerfHud<'_>>,
         overlays: &[Option<PerfHud<'_>>],
         generated: bool,
     ) {
+        let layers = Overlays { mod_overlay, controls, layered, banners: overlays, ..Default::default() };
         let remaining = if generated { 0.5 } else { 0.0 };
         if let Some((source, view)) = over.cached.as_ref().and_then(|layer| layer.copy) {
             if over.moving() {
-                self.record_layer(cmd, extent, over, Overlays { layered, ..Default::default() }, overlays, remaining);
+                self.record_layer(cmd, extent, over, layers, remaining);
             }
             copy_shown(self.ctx, cmd, frame, (source, SAMPLED), extent);
             self.combine_layer(cmd, (view, SAMPLED.0), output, extent, over);
@@ -218,12 +257,7 @@ impl Composer {
         self.barrier(cmd, Some(&WRITTEN), &[]);
         self.begin(cmd, view, extent, VK_ATTACHMENT_LOAD_OP_LOAD);
         self.draw_over(cmd, 0, over, remaining);
-        if let Some(layered) = layered {
-            self.draw_perf_hud(cmd, 0, extent, layered);
-        }
-        for overlay in overlays.iter().flatten() {
-            self.draw_perf_hud(cmd, 0, extent, *overlay);
-        }
+        self.draw_overlays(cmd, 0, extent, layers);
         self.finish_frame(cmd, image, layout);
     }
 
@@ -264,7 +298,7 @@ impl Composer {
         self.finish_frame(cmd, image, layout);
     }
 
-    fn finish_frame(
+    pub(super) fn finish_frame(
         &self,
         cmd: VkCommandBuffer,
         image: VkImage,

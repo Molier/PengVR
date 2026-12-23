@@ -44,6 +44,10 @@ impl ConsoleSide for D3d12x {
         sync::lane_points()
     }
 
+    fn active_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
+        sync::active_points()
+    }
+
     fn turn(&self, cmd: VkCommandBuffer) -> u64 {
         sync::turn(cmd)
     }
@@ -54,10 +58,6 @@ impl ConsoleSide for D3d12x {
 
     fn hold(&self, cmd: VkCommandBuffer, thing: Box<dyn Send>) {
         sync::hold(cmd, thing);
-    }
-
-    fn retire_submitted(&self, thing: Box<dyn Send>) {
-        sync::retire_submitted(thing);
     }
 
     fn retire_since(&self, thing: Box<dyn Send>, born: u64) {

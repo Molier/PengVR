@@ -1,12 +1,12 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{PipeReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use pengvin_core::logging;
+use crate::logging;
 use serde::Serialize;
 
 use super::channel::{self, Message};
@@ -194,6 +194,48 @@ pub(crate) struct Supervision<'a> {
     pub stop: &'a dyn Fn() -> Option<Stop>,
 }
 
+struct ChildPipe<'a> {
+    input: PipeReader,
+    ended: &'a PipeReader,
+    remaining: Option<usize>,
+}
+
+impl<'a> ChildPipe<'a> {
+    fn new(input: PipeReader, ended: &'a PipeReader) -> Self {
+        Self { input, ended, remaining: None }
+    }
+}
+
+impl Read for ChildPipe<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining.is_none() {
+            let mut fds = [&self.input, self.ended].map(|pipe| libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if fds[1].revents == 0 {
+                return self.input.read(buffer);
+            }
+            self.remaining = Some(rustix::io::ioctl_fionread(&self.input)? as usize);
+        }
+        let left = self.remaining.as_mut().unwrap();
+        let len = buffer.len().min(*left);
+        if len == 0 {
+            return Ok(0);
+        }
+        let n = self.input.read(&mut buffer[..len])?;
+        *left -= n;
+        Ok(n)
+    }
+}
+
 pub fn run<H: Serialize>(
     spec: &Spec<H>,
     reporter: &Reporter,
@@ -247,10 +289,15 @@ fn supervise<H: Serialize>(
 ) -> Result<Option<Ran>, Failure> {
     let Prepared {
         mut command,
-        handoff,
+        files,
+        note,
         channel,
     } = spec.prepare()?;
-    let (mut output, sink) = std::io::pipe().at("a pipe")?;
+    if let Some(note) = note {
+        reporter.note(note);
+    }
+    let (output, sink) = std::io::pipe().at("a pipe")?;
+    let (ended, live) = std::io::pipe().at("child exit notification")?;
     command.stdout(sink.try_clone().at("a pipe")?).stderr(sink);
     let held = stop.is_none().then(Held::signals);
     if stopped() {
@@ -279,7 +326,7 @@ fn supervise<H: Serialize>(
     spawned(pid);
     drop(held);
     drop(command);
-    drop(handoff);
+    drop(files);
     let listened = channel.map(|(reader, writer)| {
         drop(writer);
         reader
@@ -287,6 +334,8 @@ fn supervise<H: Serialize>(
     let mut said = Vec::new();
     let mut transport_errors = 0;
     let waited = std::thread::scope(|scope| {
+        let notify = live;
+        let mut output = ChildPipe::new(output, &ended);
         let mut log = log.and_then(|file| file.try_clone().ok()).map(PlainLog::new);
         scope.spawn(move || {
             let mut chunk = [0u8; 16384];
@@ -308,6 +357,7 @@ fn supervise<H: Serialize>(
             }
         });
         let heard = listened.map(|reader| {
+            let reader = ChildPipe::new(reader, &ended);
             scope.spawn(move || {
                 let mut heard = Vec::new();
                 let lost = channel::listen(reader, |message, lost| {
@@ -336,12 +386,22 @@ fn supervise<H: Serialize>(
             unsafe { libc::kill(-pid, libc::SIGKILL) };
             status.map(|status| (status, None))
         };
+        drop(notify);
         if let Some(heard) = heard {
             (said, transport_errors) = heard.join().unwrap_or_else(|_| (Vec::new(), 1));
         }
         waited
     });
     let (status, stop) = waited.at("waiting for the child")?;
+    // The launcher copies only the last 300 lines. Keep the build with the failure,
+    // even if the child died partway through its last line.
+    if !status.success()
+        && let Some(mut log) = log
+    {
+        let _ = writeln!(log);
+        reporter.output(b"\n");
+        reporter.log_build(log);
+    }
     let exit = match (status.code(), status.signal()) {
         (Some(code), _) => Exit::Code(code),
         (None, signal) => Exit::Signal(signal.unwrap_or(libc::SIGKILL)),
@@ -438,6 +498,48 @@ mod tests {
         assert_eq!(log.out, b"123456789", "written before the end of the stream");
     }
 
+    fn run_script(body: &str, reporter: &Reporter) -> (Exit, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("child");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = temp.path().join("run.log");
+        let file = File::create(&path).unwrap();
+        let spec = Spec {
+            unit: None,
+            exe: script,
+            command: "title",
+            env: Default::default(),
+            handoff: (),
+            channel: false,
+            inherit: Vec::new(),
+            tail: Vec::new(),
+        };
+
+        let result = run(&spec, reporter, Some(&file)).unwrap().unwrap();
+        (result.exit, std::fs::read_to_string(path).unwrap())
+    }
+
+    #[test]
+    fn a_failed_child_leaves_the_build_after_its_partial_line_in_both_logs() {
+        let _serial = serial();
+        let (send, received) = std::sync::mpsc::channel();
+        let reporter = Reporter::to(move |said| {
+            if let crate::run::Said::Output(bytes) = said {
+                send.send(bytes).unwrap();
+            }
+        });
+
+        let (exit, saved) = run_script("printf partial; exit 1", &reporter);
+
+        assert_eq!(exit, Exit::Code(1));
+        let live: Vec<_> = received.try_iter().flatten().collect();
+        assert_eq!(saved.as_bytes(), live);
+        let build = saved.strip_prefix("partial\n").unwrap();
+        assert!(build.contains(env!("CARGO_PKG_VERSION")));
+        assert!(build.contains(crate::revision::SHORT));
+    }
+
     #[test]
     fn the_child_keeps_the_signal_mask_from_before_spawn() {
         let _serial = serial();
@@ -450,40 +552,17 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("SigBlk:"))
             .unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let script = temp.path().join("read-mask");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-while IFS=: read -r name value; do
+        let script = r#"while IFS=: read -r name value; do
     if test "$name" = SigBlk; then
         printf '%s\n' "$value"
         break
     fi
 done < /proc/self/status
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = temp.path().join("mask");
-        let file = File::create(&path).unwrap();
-        let spec = Spec {
-            unit: None,
-            exe: script,
-            command: "read-mask",
-            env: Default::default(),
-            handoff: (),
-            channel: false,
-            inherit: Vec::new(),
-            tail: Vec::new(),
-        };
+"#;
 
-        let result = run(&spec, &Reporter::new(true), Some(&file))
-            .unwrap()
-            .unwrap();
+        let (exit, child) = run_script(script, &Reporter::new(true));
 
-        assert_eq!(result.exit, Exit::Code(0));
-        let child = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(exit, Exit::Code(0));
         assert_eq!(
             blocked(&child) & stop_signals,
             blocked(original) & stop_signals,

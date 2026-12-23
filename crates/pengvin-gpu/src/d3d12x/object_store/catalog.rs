@@ -1,13 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::super::first_use::{Request, Visit};
+use super::super::objects::StageInput;
 use super::super::pipeline::{Built, Refusal, Why};
+use super::layout::Peer;
+use super::receipts::{self, Receipts, Stages};
 use super::{ObjectStore, ObjectStoreIdentity, hex_32};
 
 pub(super) type Key = [u8; 32];
@@ -17,12 +21,6 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS stores(
     root TEXT PRIMARY KEY, vendor INTEGER, device INTEGER, uuid BLOB, version INTEGER,
     translator BLOB, layout BLOB, used INTEGER
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS generators(
-    root TEXT PRIMARY KEY, source BLOB
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS bindings(
-    root TEXT, key BLOB, slots BLOB, digest BLOB, PRIMARY KEY(root,key)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS binaries(
     root TEXT, key BLOB, digest BLOB, cost INTEGER DEFAULT 0, uses INTEGER DEFAULT 0,
@@ -46,17 +44,84 @@ CREATE TABLE IF NOT EXISTS members(
 CREATE TABLE IF NOT EXISTS jobs(
     root TEXT, key BLOB, objects BLOB, cost INTEGER, used INTEGER, status INTEGER, PRIMARY KEY(root,key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS first_requests_v1(
+    vendor INTEGER, device INTEGER, session INTEGER, position INTEGER, generation INTEGER, request BLOB,
+    PRIMARY KEY(vendor,device,session DESC,position)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS first_frames_v1(
+    vendor INTEGER, device INTEGER, session INTEGER, position INTEGER, frame INTEGER, phase INTEGER, variant BLOB,
+    PRIMARY KEY(vendor,device,session DESC,position)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS first_compilers_v1(
+    vendor INTEGER, device INTEGER, session INTEGER, stamp BLOB,
+    PRIMARY KEY(vendor,device,session DESC)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS predicted_variants_v1(
+    vendor INTEGER, device INTEGER, request BLOB, stamp BLOB, variant BLOB,
+    PRIMARY KEY(vendor,device,request)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sequence(
     root TEXT, key BLOB, phase INTEGER, position INTEGER, waits INTEGER, runs INTEGER, used INTEGER,
     PRIMARY KEY(root,key)
 ) WITHOUT ROWID;
 ";
 
+/// Atomically pre-creates a new SQLite file (`O_CREAT | O_EXCL`) and sets `FS_NOCOW_FL` on Btrfs
+/// so random-write database and WAL pages avoid CoW write-amplification without disabling
+/// compression/checksumming on the surrounding immutable shader-object directories. Existing files
+/// are never opened or closed (avoiding releasing another connection's process-wide POSIX locks).
+fn disable_cow_if_new(path: &Path) {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        use std::fs::OpenOptions;
+        use std::os::fd::AsRawFd;
+        const FS_IOC_GETFLAGS: libc::Ioctl = 0x8008_6601u32 as libc::Ioctl;
+        const FS_IOC_SETFLAGS: libc::Ioctl = 0x4008_6602u32 as libc::Ioctl;
+        const FS_NOCOW_FL: libc::c_long = 0x0080_0000;
+        let Ok(file) = OpenOptions::new().create_new(true).write(true).open(path) else {
+            return;
+        };
+        let fd = file.as_raw_fd();
+        let mut flags: libc::c_long = 0;
+        // SAFETY: `fd` is a live newly created empty file descriptor and `flags` is writable.
+        if unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS, &mut flags) } != 0 {
+            return;
+        }
+        if flags & FS_NOCOW_FL != 0 {
+            return;
+        }
+        flags |= FS_NOCOW_FL;
+        // SAFETY: as above; non-CoW filesystems return EOPNOTSUPP/EINVAL and are ignored.
+        let _ = unsafe { libc::ioctl(fd, FS_IOC_SETFLAGS, &flags) };
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    let _ = path;
+}
+
+const BATCH_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+const LIVE_BUSY_TIMEOUT: Duration = Duration::from_millis(25);
+const DISCARD_BATCH: usize = 256;
+const DELETE_STAGES_SQL: &str =
+    "DELETE FROM stages INDEXED BY stage_content WHERE root=? AND content=?";
+const DELETE_TRANSLATIONS_SQL: &str =
+    "DELETE FROM translations INDEXED BY modules WHERE digest=?";
+
 fn connect(base: &Path) -> rusqlite::Result<Connection> {
+    disable_cow_if_new(&base.join(DATABASE));
+    disable_cow_if_new(&base.join(format!("{DATABASE}-wal")));
+    disable_cow_if_new(&base.join(format!("{DATABASE}-shm")));
     let db = Connection::open(base.join(DATABASE))?;
-    db.busy_timeout(Duration::from_secs(2))?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA trusted_schema=OFF;")?;
+    db.busy_timeout(BATCH_BUSY_TIMEOUT)?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA wal_autocheckpoint=8192;
+         PRAGMA cache_size=-16384;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA trusted_schema=OFF;",
+    )?;
     db.execute_batch(SCHEMA)?;
+    db.execute_batch(receipts::SCHEMA)?;
     Ok(db)
 }
 
@@ -145,17 +210,29 @@ impl Outcome {
 pub(in crate::d3d12x) struct Catalog {
     db: Mutex<Connection>,
     _guard: File,
-    root: String,
+    pub(super) root: String,
+    pub(super) receipts: Receipts,
     base: PathBuf,
     identity: ObjectStoreIdentity,
+    session: OnceLock<i64>,
+    prior: OnceLock<HashMap<Key, smallvec::SmallVec<[Key; 1]>>>,
     pub restored: AtomicU64,
     pub translated: AtomicU64,
     pub recovered: AtomicU64,
+    pub(super) layout_hits: AtomicU64,
     pub saved_us: AtomicU64,
 }
 
 impl Catalog {
     pub(super) fn open(base: &Path, id: ObjectStoreIdentity) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_mode(base, id, super::super::objects::warm::listing())
+    }
+
+    fn open_with_mode(
+        base: &Path,
+        id: ObjectStoreIdentity,
+        live: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let guard = File::options()
             .read(true)
             .write(true)
@@ -174,23 +251,27 @@ impl Catalog {
                 id.device.1,
                 id.shader_binary_uuid,
                 id.shader_binary_version,
-                id.translator,
+                id.bindings,
                 id.layout
             ],
         )?;
-        db.execute(
-            "INSERT OR REPLACE INTO generators VALUES (?,?)",
-            params![root, pengvin_shader::SOURCE_HASH],
-        )?;
+        let receipts = Receipts::open(&db, &root)?;
+        if live {
+            db.busy_timeout(LIVE_BUSY_TIMEOUT)?;
+        }
         Ok(Self {
+            receipts,
             db: Mutex::new(db),
             _guard: guard,
             base: base.to_owned(),
             root,
             identity: id,
+            session: OnceLock::new(),
+            prior: OnceLock::new(),
             restored: AtomicU64::new(0),
             translated: AtomicU64::new(0),
             recovered: AtomicU64::new(0),
+            layout_hits: AtomicU64::new(0),
             saved_us: AtomicU64::new(0),
         })
     }
@@ -229,45 +310,103 @@ impl Catalog {
         Some(file)
     }
 
-    pub(super) fn peers(&self, spirv: bool) -> Vec<Peer> {
+    pub(super) fn prior_contents(&self, input: &Key) -> &[Key] {
+        let prior = self.prior.get_or_init(|| {
+            let id = self.identity;
+            self.access(|db| {
+                let mut query = db.prepare(
+                    "SELECT s.input,s.content FROM stores t CROSS JOIN stages s ON s.root=t.root
+                     WHERE t.vendor=?1 AND t.device=?2 AND t.uuid=?3 AND t.version<=?4
+                     LIMIT 65536",
+                )?;
+                let mut rows = query.query(params![id.device.0, id.device.1, id.shader_binary_uuid, id.shader_binary_version])?;
+                let mut sources = HashMap::<Key, smallvec::SmallVec<[Key; 1]>>::new();
+                while let Some(row) = rows.next()? {
+                    let (Ok(input), Ok(content)) = (row.get::<_, Key>(0), row.get::<_, Key>(1)) else { continue };
+                    let candidates = sources.entry(input).or_default();
+                    if candidates.len() < 16 && !candidates.contains(&content) {
+                        candidates.push(content);
+                    }
+                }
+                Ok(sources)
+            })
+            .unwrap_or_default()
+        });
+        prior.get(input).map_or(&[], |keys| keys.as_slice())
+    }
+
+    pub(in crate::d3d12x) fn previous_stores(&self) -> Vec<(PathBuf, bool)> {
         let id = self.identity;
+        let siblings = id.indexed.map(|layout| layout.compatible()).unwrap_or_default();
         self.access(|db| {
             let mut query = db.prepare(
-                "SELECT root,uuid,version,translator FROM stores
-                WHERE vendor=?1 AND device=?2 AND layout=?3 AND root<>?4
-                AND (?5 OR translator=?6 OR root IN (SELECT root FROM generators WHERE source=?9))
-                AND (uuid=?7 OR ?1=4318)
-                ORDER BY (uuid=?7 AND version<=?8) DESC, (uuid=?7) DESC, used DESC",
+                "SELECT root,translator,layout FROM stores
+                 WHERE vendor=? AND device=? AND uuid=? AND version=? AND root<>?
+                 ORDER BY used DESC",
             )?;
-            let mut seen = std::collections::HashSet::new();
-            let mut peers = Vec::new();
+            let mut rows = query.query(params![
+                id.device.0,
+                id.device.1,
+                id.shader_binary_uuid,
+                id.shader_binary_version,
+                self.root,
+            ])?;
+            let mut roots = Vec::new();
+            while let Some(row) = rows.next()? {
+                let (Ok(root), Ok(bindings)) = (row.get::<_, String>(0), row.get(1)) else {
+                    continue;
+                };
+                let layout = row.get(2)?;
+                let changed = layout != id.layout;
+                if changed && (bindings != id.bindings || !siblings.contains(&layout)) {
+                    continue;
+                }
+                let previous = ObjectStoreIdentity { bindings, layout, ..id };
+                if root == previous.dir_name() {
+                    roots.push((self.base.join(root), changed));
+                }
+            }
+            Ok(roots)
+        })
+        .unwrap_or_default()
+    }
+
+    pub(super) fn peers(&self) -> Vec<Peer> {
+        let id = self.identity;
+        let siblings = id.indexed.map(|layout| layout.compatible()).unwrap_or_default();
+        self.access(|db| {
+            let mut query = db.prepare(
+                "SELECT uuid,version,layout FROM stores
+                WHERE vendor=?1 AND device=?2 AND ((layout=?3 AND (uuid=?4 OR ?1=4318))
+                    OR (uuid=?4 AND version=?5))
+                GROUP BY uuid,version,layout
+                ORDER BY (uuid=?4 AND version<=?5) DESC, (uuid=?4) DESC, version DESC, max(used) DESC",
+            )?;
             let mut rows = query.query(params![
                 id.device.0,
                 id.device.1,
                 id.layout,
-                self.root,
-                spirv,
-                id.translator,
                 id.shader_binary_uuid,
-                id.shader_binary_version,
-                pengvin_shader::SOURCE_HASH,
+                id.shader_binary_version
             ])?;
+            let mut peers = Vec::new();
             while let Some(row) = rows.next()? {
                 let peer = ObjectStoreIdentity {
-                    shader_binary_uuid: row.get(1)?,
-                    shader_binary_version: row.get(2)?,
-                    translator: row.get(3)?,
+                    shader_binary_uuid: row.get(0)?,
+                    shader_binary_version: row.get(1)?,
+                    layout: row.get(2)?,
                     ..id
                 };
-                if row.get::<_, String>(0)? != peer.dir_name() {
+                let same_uuid = id.shader_binary_uuid == peer.shader_binary_uuid;
+                let same_driver = same_uuid && id.shader_binary_version == peer.shader_binary_version;
+                let nvk_compatible = same_uuid && id.shader_binary_version >= peer.shader_binary_version;
+                let same_layout = peer.layout == id.layout;
+                if (same_driver && same_layout) || (!same_layout && !siblings.contains(&peer.layout)) {
                     continue;
                 }
-                let name = if spirv { peer.spirv_dir_name() } else { peer.dir_name() };
-                if name != id.spirv_dir_name() && seen.insert(name.clone()) && self.base.join(&name).is_dir() {
-                    peers.push(Peer {
-                        path: self.base.join(name),
-                        check_slots: !spirv && id.translator != peer.translator,
-                    });
+                let path = self.base.join(peer.spirv_dir_name());
+                if path.is_dir() {
+                    peers.push(Peer { path, same_driver, nvk_compatible, same_layout });
                 }
             }
             Ok(peers)
@@ -302,6 +441,7 @@ impl Catalog {
     }
 
     pub(in crate::d3d12x) fn binary(&self, key: &Key, digest: &Key, cost: u64) {
+        let key = self.receipts.stages.resolve(key);
         self.access(|db| {
             db.prepare_cached(
                 "INSERT INTO binaries(root,key,digest,cost,used) VALUES (?,?,?,?,unixepoch())
@@ -312,7 +452,11 @@ impl Catalog {
     }
 
     pub(in crate::d3d12x) fn job(&self, key: &Key, objects: &[Key], cost: u64, status: Outcome) {
-        let files = job_files(&self.base.join(&self.root), objects).unwrap_or_default();
+        let files = if status == Outcome::Ready {
+            job_files(&self.base.join(&self.root), &self.receipts.stages, objects).unwrap_or_default()
+        } else {
+            pengvin_shader::SOURCE_HASH.as_bytes().to_vec()
+        };
         self.access(|db| {
             db.prepare_cached(
                 "INSERT INTO jobs VALUES (?,?,?,?,unixepoch(),?) ON CONFLICT(root,key) DO UPDATE SET
@@ -358,7 +502,7 @@ impl Catalog {
                     &id.layout,
                 ],
             )? {
-                return Ok("translator or sampler assignments changed");
+                return Ok("sampler assignments changed");
             }
             if exists("SELECT 1 FROM plans", &[])? {
                 return Ok("new device, driver or layout");
@@ -375,6 +519,10 @@ impl Catalog {
             "shader reuse: {recovered} binaries from other environments, {restored} SPIR-V hits, {translated} translations, {:.2}s of recorded work reused",
             saved_us as f64 / 1e6
         );
+        let layouts = self.layout_hits.load(Ordering::Relaxed);
+        if layouts > 0 {
+            line.push_str(&format!(", {layouts} reused across descriptor layouts"));
+        }
         if let Some(bytes) = super::budget::last_size(&self.base) {
             line.push_str(&format!(", {} MiB on disk at last check", bytes >> 20));
         }
@@ -424,41 +572,57 @@ fn fingerprint(path: &Path) -> Option<[u8; 24]> {
     Some(out)
 }
 
-fn job_files(dir: &Path, objects: &[Key]) -> Option<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(objects.len() * 56);
-    for key in objects {
-        bytes.extend_from_slice(key);
-        bytes.extend_from_slice(&fingerprint(&ObjectStore::entry_path_in(dir, key))?);
+fn job_files(dir: &Path, stages: &Stages, objects: &[Key]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(objects.len() * 88);
+    for input in objects {
+        let content = stages.resolve(input);
+        bytes.extend_from_slice(input);
+        bytes.extend_from_slice(&content);
+        bytes.extend_from_slice(&fingerprint(&ObjectStore::entry_path_in(dir, &content))?);
     }
     Some(bytes)
 }
 
-fn intact(dir: &Path, files: &[u8]) -> bool {
-    let (records, tail) = files.as_chunks::<56>();
+fn intact(stages: &Stages, files: &[u8], mut check: impl FnMut(Key, Key) -> Option<[u8; 24]>) -> bool {
+    let (records, tail) = files.as_chunks::<88>();
     !records.is_empty()
         && tail.is_empty()
         && records.iter().all(|row| {
-            let path = ObjectStore::entry_path_in(dir, row[..32].try_into().unwrap());
-            fingerprint(&path).is_some_and(|id| id == row[32..])
+            let input = row[..32].try_into().unwrap();
+            let content = stages.resolve(&input);
+            content == row[32..64] && check(input, content).is_some_and(|id| id == row[64..])
         })
 }
 
 impl Catalog {
     pub(in crate::d3d12x) fn covered(&self, key: &Key) -> bool {
-        let cost = self.access(|db| completed(db, &self.root, &self.base, key)).flatten();
-        if let Some(cost) = cost {
-            self.saved_us.fetch_add(cost, Ordering::Relaxed);
-        }
-        cost.is_some()
+        let Some(cost) = self
+            .access(|db| completed(db, &self.root, &self.base, &self.receipts.stages, key))
+            .flatten()
+        else {
+            return false;
+        };
+        self.saved_us.fetch_add(cost, Ordering::Relaxed);
+        true
     }
 }
 
-fn completed(db: &Connection, root: &str, base: &Path, key: &Key) -> rusqlite::Result<Option<u64>> {
+fn completed(
+    db: &Connection,
+    root: &str,
+    base: &Path,
+    stages: &Stages,
+    key: &Key,
+) -> rusqlite::Result<Option<u64>> {
     let job: Option<(Vec<u8>, i64)> = db
         .prepare_cached("SELECT objects,cost FROM jobs WHERE root=? AND key=? AND status=0")?
         .query_row(params![root, key], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
-    Ok(job.and_then(|(files, cost)| intact(&base.join(root), &files).then_some(cost.max(0) as u64)))
+    Ok(job.and_then(|(files, cost)| {
+        let dir = base.join(root);
+        intact(stages, &files, |_, key| fingerprint(&ObjectStore::entry_path_in(&dir, &key)))
+            .then_some(cost.max(0) as u64)
+    }))
 }
 
 fn shards(dir: &Path) -> Option<Vec<u8>> {
@@ -589,8 +753,13 @@ pub(in crate::d3d12x) fn matches(
                 params![proof, kind, seed, root, journal],
             );
         }
-        for key in additions(&journal)? {
-            completed(&db, &root, &base, &key).ok()??;
+        let extra = additions(&journal)?;
+        if !extra.is_empty() {
+            let valid = receipts::compatible(&db).ok()?;
+            let stages = Stages::load(&db, &root, &valid).ok()?;
+            for key in extra {
+                completed(&db, &root, &base, &stages, &key).ok()??;
+            }
         }
         Some(true)
     };
@@ -621,34 +790,138 @@ pub(super) fn priorities(base: &Path) -> HashMap<Key, (u64, u64, u64)> {
 }
 
 pub(super) fn discard_missing(base: &Path, removed: &std::collections::HashSet<Key>) {
+    if removed.is_empty() {
+        return;
+    }
     let discard = || -> rusqlite::Result<()> {
         let mut db = connect(base)?;
-        let tx = db.transaction()?;
-        for key in removed {
-            let roots: Vec<String> = tx
-                .prepare_cached("SELECT root FROM binaries WHERE key=?")?
-                .query_map([key], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for root in roots {
-                if valid_root(&root) && !ObjectStore::entry_path_in(&base.join(&root), key).exists() {
-                    tx.prepare_cached("DELETE FROM binaries WHERE root=? AND key=?")?
-                        .execute(params![root, key])?;
+        discard_missing_in(&mut db, base, removed, DISCARD_BATCH)?;
+        Ok(())
+    };
+    let _ = discard();
+}
+
+fn discard_missing_in(
+    db: &mut Connection,
+    base: &Path,
+    removed: &std::collections::HashSet<Key>,
+    batch_size: usize,
+) -> rusqlite::Result<usize> {
+    if removed.is_empty() {
+        return Ok(0);
+    }
+    // `binaries` is keyed by (root,key): a key alone would walk the whole table once per removed key, so each
+    // key is looked up under every root instead. Checks and filesystem stats run outside any write transaction,
+    // and confirmed deletes commit in small indexed batches so live title threads never stall on SQLite locks.
+    let roots: Vec<String> = db
+        .prepare(
+            "SELECT DISTINCT root FROM stores
+             UNION SELECT DISTINCT root FROM binaries
+             UNION SELECT DISTINCT root FROM stages",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?
+        .into_iter()
+        .filter(|root| valid_root(root))
+        .collect();
+    let root_dirs: Vec<(PathBuf, PathBuf)> = roots
+        .iter()
+        .map(|root| (base.join(root), base.join(format!("{root}-merged"))))
+        .collect();
+    let translations_dir = base.join("translations-v1");
+    let batch_limit = batch_size.max(1);
+    let mut drop_binaries: Vec<(usize, Key)> = Vec::new();
+    let mut drop_stages: Vec<(usize, Key)> = Vec::new();
+    let mut drop_translations: Vec<Key> = Vec::new();
+    let mut commits = 0usize;
+
+    let flush = |db: &mut Connection,
+                 drop_binaries: &mut Vec<(usize, Key)>,
+                 drop_stages: &mut Vec<(usize, Key)>,
+                 drop_translations: &mut Vec<Key>,
+                 commits: &mut usize|
+     -> rusqlite::Result<()> {
+        if drop_binaries.is_empty() && drop_stages.is_empty() && drop_translations.is_empty() {
+            return Ok(());
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            if !drop_binaries.is_empty() {
+                let mut del = tx.prepare_cached("DELETE FROM binaries WHERE root=? AND key=?")?;
+                for &(root_idx, ref key) in drop_binaries.iter() {
+                    del.execute(params![&roots[root_idx], key])?;
                 }
             }
+            if !drop_stages.is_empty() {
+                let mut del = tx.prepare_cached(DELETE_STAGES_SQL)?;
+                for &(root_idx, ref key) in drop_stages.iter() {
+                    del.execute(params![&roots[root_idx], key])?;
+                }
+            }
+            if !drop_translations.is_empty() {
+                let mut del = tx.prepare_cached(DELETE_TRANSLATIONS_SQL)?;
+                for key in drop_translations.iter() {
+                    del.execute([key])?;
+                }
+            }
+        }
+        tx.commit()?;
+        drop_binaries.clear();
+        drop_stages.clear();
+        drop_translations.clear();
+        *commits += 1;
+        Ok(())
+    };
+
+    for key in removed {
+        for (root_idx, root) in roots.iter().enumerate() {
+            let (has_binary, has_stage): (bool, bool) = db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM binaries WHERE root=?1 AND key=?2),
+                            EXISTS(SELECT 1 FROM stages WHERE root=?1 AND content=?2)",
+                )?
+                .query_row(params![root, key], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            if !(has_binary || has_stage) || ObjectStore::entry_path_in(&root_dirs[root_idx].0, key).exists() {
+                continue;
+            }
+            if has_binary {
+                drop_binaries.push((root_idx, *key));
+            }
+            if has_stage && !ObjectStore::entry_path_in(&root_dirs[root_idx].1, key).exists() {
+                drop_stages.push((root_idx, *key));
+            }
+        }
+        let has_translation: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM translations WHERE digest=?1)")?
+            .query_row([key], |row| row.get(0))?;
+        if has_translation {
             let hex = hex_32(key);
-            if !base
-                .join("translations-v1")
+            if !translations_dir
                 .join(&hex[..2])
                 .join(format!("{hex}.zst"))
                 .exists()
             {
-                tx.prepare_cached("DELETE FROM translations WHERE digest=?")?
-                    .execute([key])?;
+                drop_translations.push(*key);
             }
         }
-        tx.commit()
-    };
-    let _ = discard();
+        if drop_binaries.len() + drop_stages.len() + drop_translations.len() >= batch_limit {
+            flush(
+                db,
+                &mut drop_binaries,
+                &mut drop_stages,
+                &mut drop_translations,
+                &mut commits,
+            )?;
+        }
+    }
+    flush(
+        db,
+        &mut drop_binaries,
+        &mut drop_stages,
+        &mut drop_translations,
+        &mut commits,
+    )?;
+    Ok(commits)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -657,32 +930,368 @@ pub(in crate::d3d12x) struct History {
     pub position: usize,
     pub waits: u64,
     pub runs: u64,
+    pub used: i64,
 }
 
 impl History {
+    pub(in crate::d3d12x) fn merge(&mut self, other: Self) {
+        if other.used > self.used || (other.used == self.used && other.position < self.position) {
+            self.position = other.position;
+            self.phase = other.phase;
+            self.used = other.used;
+        }
+        self.waits = self.waits.max(other.waits);
+        self.runs = self.runs.max(other.runs);
+    }
+
     pub(in crate::d3d12x) fn priority(self, cost: u64) -> u64 {
         (cost.max(self.waits).min(120_000_000) + 1000).saturating_mul(self.runs.min(100) + 1)
     }
 }
 
+pub(in crate::d3d12x) struct WarmPaths<'a> {
+    catalog: &'a Catalog,
+    known: HashMap<Request, Key>,
+    listed: HashSet<Key>,
+    checked: HashMap<Key, Option<[u8; 24]>>,
+    ready: HashMap<Key, (Vec<Key>, u64)>,
+}
+
+impl WarmPaths<'_> {
+    pub(in crate::d3d12x) fn load(&mut self, requests: impl Iterator<Item = Request>) {
+        if self.known.is_empty() || self.listed.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let variants = requests
+            .filter_map(|id| self.known.get(&id).copied())
+            .filter(|key| !self.ready.contains_key(key) && seen.insert(*key))
+            .collect::<Vec<_>>();
+        let catalog = self.catalog;
+        let dir = catalog.base.join(&catalog.root);
+        for batch in variants.chunks(128) {
+            let records = catalog.access(|db| {
+                let tx = db.transaction()?;
+                let mut query = tx.prepare_cached("SELECT objects,cost FROM jobs WHERE root=? AND key=? AND status=0")?;
+                let mut records = Vec::with_capacity(batch.len());
+                for &key in batch {
+                    let mut rows = query.query(params![catalog.root, key])?;
+                    let Some(row) = rows.next()? else { continue };
+                    let Ok(objects) = row.get_ref(0)?.as_blob() else { continue };
+                    if (88..=8 * 88).contains(&objects.len()) && objects.len().is_multiple_of(88) {
+                        records.push((key, objects.to_vec(), row.get::<_, u64>(1).unwrap_or_default()));
+                    }
+                }
+                Ok(records)
+            });
+            for (key, objects, cost) in records.unwrap_or_default() {
+                let mut inputs = Vec::with_capacity(objects.len() / 88);
+                let valid = intact(&catalog.receipts.stages, &objects, |input, content| {
+                    if !self.listed.contains(&input) {
+                        return None;
+                    }
+                    inputs.push(input);
+                    *self.checked.entry(content).or_insert_with(|| fingerprint(&ObjectStore::entry_path_in(&dir, &content)))
+                });
+                if valid {
+                    self.ready.insert(key, (inputs, cost));
+                }
+            }
+        }
+    }
+
+    pub(in crate::d3d12x) fn get(&mut self, id: &Request) -> Option<&[Key]> {
+        let (inputs, cost) = self.ready.get_mut(self.known.get(id)?)?;
+        self.catalog.saved_us.fetch_add(std::mem::take(cost), Ordering::Relaxed);
+        Some(inputs.as_slice())
+    }
+}
+
 impl Catalog {
-    pub(in crate::d3d12x) fn history(&self) -> HashMap<Key, History> {
+    pub(in crate::d3d12x) fn needs_playback(&self, generation: u32, minimum: usize) -> bool {
+        let (vendor, device) = self.identity.device;
         self.access(|db| {
-            db.prepare("SELECT key,phase,position,waits,runs FROM sequence WHERE root=?")?
-                .query_map([&self.root], |r| {
-                    Ok((
-                        r.get(0)?,
-                        History {
-                            phase: r.get(1)?,
-                            position: r.get::<_, i64>(2)? as usize,
-                            waits: r.get::<_, i64>(3)? as u64,
-                            runs: r.get::<_, i64>(4)? as u64,
-                        },
-                    ))
-                })?
+            let before = self.session.get().copied().unwrap_or(i64::MAX);
+            db.query_row(
+                "SELECT generation FROM first_requests_v1 WHERE vendor=?1 AND device=?2 AND session IN (
+                     SELECT DISTINCT session FROM first_requests_v1 WHERE vendor=?1 AND device=?2 AND session<?3
+                     ORDER BY session DESC LIMIT 2
+                 ) GROUP BY session,generation HAVING count(*)>=?4 ORDER BY session DESC LIMIT 1",
+                params![vendor, device, before, minimum as i64],
+                |r| r.get::<_, u32>(0),
+            )
+            .optional()
+        })
+        .flatten() != Some(generation)
+    }
+
+    fn compiler_stamp(&self, generation: u32) -> Key {
+        let mut hash = blake3::Hasher::new();
+        hash.update(self.root.as_bytes());
+        hash.update(&generation.to_le_bytes());
+        hash.update(pengvin_shader::SOURCE_HASH.as_bytes());
+        let mode = crate::settings::settings().fast_shaders;
+        hash.update(&[mode.map_or(2, u8::from)]);
+        if mode != Some(false) && let Some(native) = super::super::precompile::native_shader_hash(mode.is_none()) {
+            hash.update(native.as_bytes());
+        }
+        *hash.finalize().as_bytes()
+    }
+
+    pub(in crate::d3d12x) fn predicted_variants(&self, generation: u32) -> HashMap<Request, Key> {
+        let (vendor, device) = self.identity.device;
+        let stamp = self.compiler_stamp(generation);
+        self.access(|db| {
+            db.prepare("SELECT request,variant FROM predicted_variants_v1 WHERE vendor=? AND device=? AND stamp=?")?
+                .query_map(params![vendor, device, stamp], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect()
         })
         .unwrap_or_default()
+    }
+
+    pub(in crate::d3d12x) fn remember_predictions(&self, generation: u32, variants: &[(Request, Key)]) -> usize {
+        if variants.is_empty() {
+            return 0;
+        }
+        let (vendor, device) = self.identity.device;
+        let stamp = self.compiler_stamp(generation);
+        self.access(|db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut ready = 0;
+            {
+                let mut write = tx.prepare_cached("INSERT OR REPLACE INTO predicted_variants_v1 VALUES (?,?,?,?,?)")?;
+                for (request, key) in variants {
+                    if completed(&tx, &self.root, &self.base, &self.receipts.stages, key)?.is_some() {
+                        ready += write.execute(params![vendor, device, request, stamp, key])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(ready)
+        })
+        .unwrap_or_default()
+    }
+
+    pub(in crate::d3d12x) fn record_requests(&self, generation: u32, requests: &[(i64, Visit)]) {
+        let (vendor, device) = self.identity.device;
+        self.access(|db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let session = if let Some(&current) = self.session.get() {
+                current
+            } else {
+                let next: i64 = tx.query_row(
+                    "SELECT coalesce(max(session),0)+1 FROM first_requests_v1 WHERE vendor=? AND device=?",
+                    params![vendor, device],
+                    |row| row.get(0),
+                )?;
+                tx.execute(
+                    "DELETE FROM first_requests_v1 WHERE vendor=?1 AND device=?2 AND session<?3 AND session<>(
+                         SELECT session FROM first_requests_v1 WHERE vendor=?1 AND device=?2
+                         GROUP BY session ORDER BY count(*) DESC,session DESC LIMIT 1
+                     )",
+                    params![vendor, device, next.saturating_sub(2)],
+                )?;
+                tx.execute(
+                    "DELETE FROM first_frames_v1 WHERE vendor=?1 AND device=?2 AND session NOT IN (
+                         SELECT DISTINCT session FROM first_requests_v1 WHERE vendor=?1 AND device=?2
+                     )",
+                    params![vendor, device],
+                )?;
+                tx.execute(
+                    "DELETE FROM first_compilers_v1 WHERE vendor=?1 AND device=?2 AND session NOT IN (
+                        SELECT DISTINCT session FROM first_requests_v1 WHERE vendor=?1 AND device=?2
+                    )",
+                    params![vendor, device],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO first_compilers_v1 VALUES (?,?,?,?)",
+                    params![vendor, device, next, self.compiler_stamp(generation)],
+                )?;
+                next
+            };
+            {
+                let mut write = tx.prepare_cached("INSERT INTO first_requests_v1 VALUES (?,?,?,?,?,?)")?;
+                let mut time = tx.prepare_cached("INSERT INTO first_frames_v1 VALUES (?,?,?,?,?,?,?)")?;
+                for (position, visit) in requests {
+                    write.execute(params![vendor, device, session, position, generation, visit.id])?;
+                    if let Some((frame, phase)) = visit.moment {
+                        time.execute(params![vendor, device, session, position, frame, phase, visit.key])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            let _ = self.session.set(session);
+            Ok(())
+        });
+    }
+
+    pub(in crate::d3d12x) fn visits(&self, generation: Option<u32>) -> ([Vec<Visit>; 3], [bool; 3]) {
+        let (vendor, device) = self.identity.device;
+        let compiler = generation.map(|version| self.compiler_stamp(version));
+        self.access(|db| {
+            let before = self.session.get().copied().unwrap_or(i64::MAX);
+            let mut query = db.prepare(
+                "WITH previous AS (
+                     SELECT session,count(*) AS n FROM first_requests_v1 WHERE vendor=?1 AND device=?2 AND session<?3
+                     GROUP BY session
+                 ) SELECT session,request,variant,frame,phase,stamp,generation FROM first_requests_v1
+                     LEFT JOIN first_frames_v1 USING(vendor,device,session,position)
+                     LEFT JOIN first_compilers_v1 USING(vendor,device,session)
+                     WHERE vendor=?1 AND device=?2 AND length(request)=?4 AND (session IN (SELECT session FROM previous ORDER BY session DESC LIMIT 2)
+                         OR session=(SELECT session FROM previous ORDER BY n DESC,session DESC LIMIT 1))
+                 ORDER BY session DESC,position",
+            )?;
+            let mut rows = query.query(params![vendor, device, before, std::mem::size_of::<Request>() as i64])?;
+            let mut runs = [Vec::new(), Vec::new(), Vec::new()];
+            let mut current = [false; 3];
+            let mut previous = None;
+            let mut run = 0;
+            while let Some(row) = rows.next()? {
+                let session: i64 = row.get(0)?;
+                if previous != Some(session) {
+                    run += usize::from(previous.replace(session).is_some());
+                    current[run] = compiler.is_some() && row.get::<_, Key>(5).ok() == compiler;
+                }
+                current[run] &= row.get::<_, u32>(6).ok() == generation;
+                let visit = Visit {
+                    id: row.get(1)?,
+                    key: row.get(2).unwrap_or_default(),
+                    moment: row.get(3).ok().zip(row.get(4).ok()),
+                };
+                runs[run].push(visit);
+            }
+            Ok((runs, current))
+        })
+        .unwrap_or_default()
+    }
+
+    pub(in crate::d3d12x) fn previous_requests(&self) -> [Vec<Request>; 3] {
+        self.visits(None).0.map(|run| run.into_iter().map(|visit| visit.id).collect())
+    }
+
+    pub(in crate::d3d12x) fn warm_paths(&self, known: HashMap<Request, Key>, listed: &[StageInput]) -> WarmPaths<'_> {
+        WarmPaths {
+            catalog: self,
+            known,
+            listed: listed.iter().map(StageInput::key).collect(),
+            checked: HashMap::new(),
+            ready: HashMap::new(),
+        }
+    }
+
+    pub(in crate::d3d12x) fn requested_stages(
+        &self,
+        variants: impl Iterator<Item = Key>,
+    ) -> (HashSet<Key>, HashMap<Key, u64>, HashMap<Key, Vec<Key>>) {
+        let (vendor, device) = self.identity.device;
+        self.access(|db| {
+            let mut query = db.prepare(
+                "SELECT jobs.objects,jobs.root,jobs.cost FROM stores CROSS JOIN jobs USING(root)
+                 WHERE vendor=?1 AND device=?2 AND key=?3 AND status=0 AND length(objects)>0
+                 ORDER BY jobs.used DESC LIMIT 1",
+            )?;
+            let mut cost = db.prepare(
+                "SELECT coalesce(nullif((SELECT cost FROM binaries WHERE root=?1 AND key=?2),0),(
+                    SELECT max(cost) FROM stores CROSS JOIN binaries USING(root)
+                    WHERE vendor=?3 AND device=?4 AND key=?2
+                ),0), (SELECT digest FROM binaries WHERE root=?1 AND key=?2)",
+            )?;
+            let mut stages = HashSet::new();
+            let mut costs = HashMap::new();
+            let mut owners = HashMap::<Key, Key>::new();
+            let mut seen = HashSet::new();
+            let mut images = HashMap::<Key, Key>::new();
+            let mut aliases = HashMap::new();
+            for key in variants {
+                if !seen.insert(key) {
+                    continue;
+                }
+                let mut rows = query.query(params![vendor, device, key])?;
+                let Some(row) = rows.next()? else { continue };
+                let files = row.get_ref(0)?.as_blob()?;
+                let root = row.get_ref(1)?.as_str()?;
+                let mut micros = 0u64;
+                let before = owners.len();
+                let mut previous = Vec::new();
+                for record in files.chunks_exact(88) {
+                    let input: Key = record[..32].try_into().unwrap();
+                    let content: Key = record[32..64].try_into().unwrap();
+                    stages.insert(input);
+                    let (image, time) = if let Some(&image) = images.get(&content) {
+                        (image, 0)
+                    } else {
+                        let (time, digest) = cost.query_row(params![root, content, vendor, device], |r| {
+                            Ok((r.get::<_, u64>(0)?, r.get::<_, Option<Key>>(1)?))
+                        })?;
+                        let image = digest.unwrap_or(content);
+                        images.insert(content, image);
+                        (image, time)
+                    };
+                    if let Some(&owner) = owners.get(&image) {
+                        if !previous.contains(&owner) {
+                            previous.push(owner);
+                        }
+                    } else {
+                        owners.insert(image, key);
+                        micros = micros.saturating_add(time);
+                    }
+                }
+                if owners.len() == before {
+                    if !previous.is_empty() && files.len().is_multiple_of(88) {
+                        aliases.insert(key, previous);
+                    }
+                } else if micros == 0 {
+                    micros = row.get::<_, u64>(2).unwrap_or_default();
+                }
+                if micros != 0 {
+                    costs.insert(key, micros);
+                }
+            }
+            Ok((stages, costs, aliases))
+        })
+        .unwrap_or_default()
+    }
+
+    pub(in crate::d3d12x) fn history(&self) -> HashMap<Key, History> {
+        self.access(|db| {
+            let id = self.identity;
+            db.prepare(
+                "SELECT key,phase,position,waits,runs,observed FROM (
+                    SELECT key,phase,position,waits,runs,sequence.used AS observed,
+                        row_number() OVER (PARTITION BY key ORDER BY sequence.used DESC,
+                            (sequence.root=?1) DESC,(layout=?4) DESC,stores.used DESC,sequence.root) AS rank
+                    FROM sequence JOIN stores USING(root) WHERE vendor=?2 AND device=?3
+                 ) WHERE rank=1",
+            )?
+            .query_map(params![self.root, id.device.0, id.device.1, id.layout], |r| {
+                Ok((
+                    r.get(0)?,
+                    History {
+                        phase: r.get(1)?,
+                        position: r.get::<_, i64>(2)? as usize,
+                        waits: r.get::<_, i64>(3)? as u64,
+                        runs: r.get::<_, i64>(4)? as u64,
+                        used: r.get(5)?,
+                    },
+                ))
+            })?
+            .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    pub(in crate::d3d12x) fn carry_history(&self, changes: &HashMap<Key, History>) {
+        if changes.is_empty() {
+            return;
+        }
+        self.access(|db| {
+            let tx = db.transaction()?;
+            for (key, old) in changes {
+                tx.prepare_cached("INSERT OR IGNORE INTO sequence VALUES (?,?,?,?,?,?,?)")?
+                    .execute(params![self.root, key, old.phase, old.position as i64, old.waits as i64, old.runs as i64, old.used])?;
+            }
+            tx.commit()
+        });
     }
 
     pub(in crate::d3d12x) fn learn(&self, phase: u8, position: usize, samples: &[(Key, u64)]) {
@@ -699,7 +1308,7 @@ impl Catalog {
                     tx.prepare_cached("UPDATE binaries SET uses=uses+1,used=unixepoch() WHERE root=? AND key=?")?;
                 for (key, wait) in samples {
                     history.execute(params![self.root, key, phase, position as i64, *wait as i64])?;
-                    touch.execute(params![self.root, key])?;
+                    touch.execute(params![self.root, self.receipts.stages.resolve(key)])?;
                 }
             }
             tx.commit()
@@ -708,10 +1317,11 @@ impl Catalog {
 
     pub(in crate::d3d12x) fn blocked(&self) -> HashMap<Key, Outcome> {
         self.access(|db| {
-            db.prepare("SELECT key,status FROM jobs WHERE root=? AND status IN (?,?,?)")?
+            db.prepare("SELECT key,status FROM jobs WHERE root=? AND objects=? AND status IN (?,?,?)")?
                 .query_map(
                     params![
                         self.root,
+                        pengvin_shader::SOURCE_HASH.as_bytes(),
                         Outcome::Translation as u8,
                         Outcome::Quarantined as u8,
                         Outcome::Pending as u8
@@ -736,12 +1346,14 @@ impl Catalog {
     pub(in crate::d3d12x) fn pending(&self, key: &Key) -> bool {
         self.access(|db| {
             db.prepare_cached(
-                "INSERT INTO jobs VALUES (?,?,x'',0,unixepoch(),?)
-            ON CONFLICT(root,key) DO UPDATE SET status=excluded.status,used=unixepoch() WHERE status NOT IN (?,?,?)",
+                "INSERT INTO jobs VALUES (?,?,?,0,unixepoch(),?)
+            ON CONFLICT(root,key) DO UPDATE SET status=excluded.status,objects=excluded.objects,used=unixepoch()
+            WHERE objects<>excluded.objects OR status NOT IN (?,?,?)",
             )?
             .execute(params![
                 self.root,
                 key,
+                pengvin_shader::SOURCE_HASH.as_bytes(),
                 Outcome::Pending as u8,
                 Outcome::Pending as u8,
                 Outcome::Quarantined as u8,
@@ -752,27 +1364,161 @@ impl Catalog {
     }
 }
 
-pub(super) struct Peer {
-    pub path: PathBuf,
-    pub check_slots: bool,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Catalog {
-    pub(in crate::d3d12x) fn bind(&self, object: &Key, slots: &[u8]) {
-        let digest = blake3::keyed_hash(object, slots);
-        self.access(|db| {
-            db.prepare_cached("INSERT OR REPLACE INTO bindings VALUES (?,?,?,?)")?
-                .execute(params![self.root, object, slots, digest.as_bytes()])
-        });
+    fn key(n: u32) -> Key {
+        let mut key = [0x5a; 32];
+        key[..4].copy_from_slice(&n.to_le_bytes());
+        key
     }
 
-    pub(super) fn bindings(&self, dir: &Path, object: &Key) -> Option<Vec<u8>> {
-        let root = dir.file_name()?.to_str()?;
-        let (slots, digest): (Vec<u8>, Key) = self.access(|db| {
-            db.prepare_cached("SELECT slots,digest FROM bindings WHERE root=? AND key=?")?
-                .query_row(params![root, object], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()
-        })??;
-        (blake3::keyed_hash(object, &slots).as_bytes() == &digest).then_some(slots)
+    #[test]
+    fn discarding_missing_objects_drops_only_the_rows_whose_files_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let (a, b) = ("v2-aaaaaaaaaaaaaaaa", "v2-bbbbbbbbbbbbbbbb");
+        let db = connect(base).unwrap();
+        for root in [a, b] {
+            for n in 0..3 {
+                db.execute("INSERT INTO binaries(root,key,digest) VALUES (?,?,?)", params![root, key(n), [0u8; 32]])
+                    .unwrap();
+            }
+        }
+        db.execute("INSERT INTO translations(recipe,signature,digest) VALUES (?,?,?)", params![[1u8], [1u8], key(0)])
+            .unwrap();
+        db.execute("INSERT INTO translations(recipe,signature,digest) VALUES (?,?,?)", params![[2u8], [2u8], key(1)])
+            .unwrap();
+        // Key 1 is still on disk under b and has its translation; key 2 was never removed.
+        let kept = ObjectStore::entry_path_in(&base.join(b), &key(1));
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"x").unwrap();
+        let translation = hex_32(&key(1));
+        let translation = base.join("translations-v1").join(&translation[..2]).join(format!("{translation}.zst"));
+        std::fs::create_dir_all(translation.parent().unwrap()).unwrap();
+        std::fs::write(&translation, b"x").unwrap();
+
+        discard_missing(base, &[key(0), key(1)].into_iter().collect());
+
+        let rows: Vec<(String, u32)> = db
+            .prepare("SELECT root,key FROM binaries ORDER BY root,key")
+            .unwrap()
+            .query_map([], |r| {
+                let key: Vec<u8> = r.get(1)?;
+                Ok((r.get(0)?, u32::from_le_bytes(key[..4].try_into().unwrap())))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, [(a.to_owned(), 2), (b.to_owned(), 1), (b.to_owned(), 2)]);
+        let translations: Vec<Vec<u8>> = db
+            .prepare("SELECT digest FROM translations")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(translations, [key(1).to_vec()]);
+    }
+
+    #[test]
+    fn catalog_connect_configures_wal_checkpoint_and_cache_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path()).unwrap();
+        let wal_pages: i64 = db.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();
+        let cache_size: i64 = db.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(wal_pages, 8192);
+        assert_eq!(cache_size, -16384);
+    }
+
+    #[test]
+    fn discard_missing_uses_stage_content_index_and_commits_in_bounded_batches() {
+        // Arrange: populate stages with multiple (input, proof) rows per content, plus -merged and live files.
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let root = "v2-aaaaaaaaaaaaaaaa";
+        let mut db = connect(base).unwrap();
+        let stages_plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {DELETE_STAGES_SQL}"))
+            .unwrap()
+            .query_map(params![root, key(0)], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            stages_plan.iter().any(|detail| detail.contains("INDEX stage_content")),
+            "DELETE FROM stages must use stage_content index, got {stages_plan:?}"
+        );
+        let trans_plan: Vec<String> = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {DELETE_TRANSLATIONS_SQL}"))
+            .unwrap()
+            .query_map([key(0)], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            trans_plan.iter().any(|detail| detail.contains("INDEX modules")),
+            "DELETE FROM translations must use modules index, got {trans_plan:?}"
+        );
+
+        // Contents 0..5 are removed; content 3 stays in -merged, content 4 stays in root, content 5 is not removed.
+        for n in 0..6u32 {
+            for copy in 0..2u32 {
+                db.execute(
+                    "INSERT INTO stages(root,input,proof,content,seal) VALUES (?,?,?,?,?)",
+                    params![root, key(100 + n * 2 + copy), key(200 + copy), key(n), [0u8; 32]],
+                )
+                .unwrap();
+            }
+        }
+        let kept_merged = ObjectStore::entry_path_in(&base.join(format!("{root}-merged")), &key(3));
+        std::fs::create_dir_all(kept_merged.parent().unwrap()).unwrap();
+        std::fs::write(&kept_merged, b"x").unwrap();
+        let kept_root = ObjectStore::entry_path_in(&base.join(root), &key(4));
+        std::fs::create_dir_all(kept_root.parent().unwrap()).unwrap();
+        std::fs::write(&kept_root, b"x").unwrap();
+
+        // Act: remove keys 0..5 with a small batch size (2) so multiple transactions must commit.
+        let removed: HashSet<Key> = (0..5u32).map(key).collect();
+        let commits = discard_missing_in(&mut db, base, &removed, 2).unwrap();
+
+        // Assert: 3 missing contents (0, 1, 2) commit across 2 batches (2 + 1), while 3, 4, and 5 remain.
+        assert_eq!(commits, 2, "3 deleted stage contents at batch_size=2 must commit in 2 transactions");
+        let remaining: Vec<u32> = db
+            .prepare("SELECT DISTINCT content FROM stages WHERE root=? ORDER BY content")
+            .unwrap()
+            .query_map([root], |r| {
+                let bytes: Vec<u8> = r.get(0)?;
+                Ok(u32::from_le_bytes(bytes[..4].try_into().unwrap()))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining, [3, 4, 5]);
+    }
+
+    #[test]
+    fn live_catalog_uses_short_busy_timeout_while_batch_keeps_full_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = ObjectStoreIdentity {
+            device: (0x1002, 0x7550),
+            shader_binary_uuid: [0x11; 16],
+            shader_binary_version: 3,
+            bindings: [0x22; 32],
+            layout: [0x33; 32],
+            indexed: None,
+        };
+        let cases = [
+            ("live title", true, LIVE_BUSY_TIMEOUT.as_millis() as i64),
+            ("batch / precompile", false, BATCH_BUSY_TIMEOUT.as_millis() as i64),
+        ];
+        for (name, live, want_ms) in cases {
+            let catalog = Catalog::open_with_mode(dir.path(), id, live).unwrap();
+            let got_ms: i64 = catalog
+                .access(|db| db.query_row("PRAGMA busy_timeout", [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(got_ms, want_ms, "case {name}");
+        }
     }
 }

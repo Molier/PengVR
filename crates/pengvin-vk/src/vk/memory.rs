@@ -8,7 +8,7 @@ use super::VkError;
 use super::context::VkContext;
 use super::ffi::{
     VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-    VK_MEMORY_PROPERTY_PROTECTED_BIT, VK_NULL_HANDLE,
+    VK_NULL_HANDLE,
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_SUCCESS, VkDeviceMemory, VkDeviceSize,
     VkMemoryAllocateInfo, VkMemoryRequirements,
 };
@@ -29,8 +29,7 @@ const COMPACT_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 const COMPACT_PINNED_COOLDOWN: Duration = Duration::from_secs(30);
 const COMPACT_INVALID_BASE_COOLDOWN: Duration = Duration::from_secs(8);
 const COMPACT_INVALID_MAX_COOLDOWN: Duration = Duration::from_secs(60);
-const COMPACT_GTT_MIN_FREE: u64 = 3072 << 20;
-const COMPACT_GTT_HIGH_WATER: u64 = 12288 << 20;
+const TARGET_POOL_BLOCK: u64 = 2 << 20;
 const CALLER_PAGES_MIN_BLOCK: u64 = 8 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,18 +57,10 @@ impl CompactPolicy {
     }
 
     fn from_budget(sample: crate::d3d12x::accounts::BudgetSample) -> Self {
-        if sample.vram_total == 0 {
-            return Self::tight();
-        }
-        let vram_reserve = crate::d3d12x::accounts::vram_reserve_bytes(sample.vram_total);
-        let vram_free = sample.vram_total.saturating_sub(sample.vram_used);
-        let gtt_pressured = sample.gtt_total > 0
-            && (sample.gtt_total.saturating_sub(sample.gtt_used) < COMPACT_GTT_MIN_FREE
-                || sample.gtt_used > COMPACT_GTT_HIGH_WATER);
-        if sample.evicted_vram == 0 && !gtt_pressured && vram_free >= (vram_reserve * 3) / 4 {
-            Self::comfortable()
-        } else {
+        if sample.vram_total == 0 || sample.tight() {
             Self::tight()
+        } else {
+            Self::comfortable()
         }
     }
 }
@@ -227,8 +218,6 @@ pub struct Allocation {
     zeroed: bool,
     aliasable: bool,
     used_for: Option<ImageUse>,
-    /// The title let go of the image this holds; the bytes come back once the card is done with it.
-    returning: AtomicBool,
 }
 
 impl Allocation {
@@ -258,7 +247,6 @@ impl Allocation {
             zeroed: false,
             aliasable,
             used_for: None,
-            returning: AtomicBool::new(false),
         }
     }
 
@@ -341,7 +329,6 @@ impl Allocation {
             zeroed: self.zeroed,
             aliasable: false,
             used_for: self.used_for,
-            returning: AtomicBool::new(false),
         };
         if let Some(used_for) = self.used_for {
             IN_USE.sub(used_for, self.size);
@@ -363,18 +350,87 @@ impl Allocation {
             IN_USE.sub(used_for, self.size);
         }
     }
+}
 
-    /// Whether the title has let go of the image this holds. Card-only bytes on their way back are room
-    /// [`Heap::card_block`] may count on: a title that rebuilds its render targets makes the new ones before
-    /// the card is done with the old.
-    pub(crate) fn set_returning(&self, on: bool) {
-        let card_only = HEAP.get().is_some_and(|heap| is_card_only(heap.ctx, self.memory_type));
-        if card_only && self.returning.swap(on, Ordering::AcqRel) != on {
-            if on {
-                RETURNING.left(self.size);
-            } else {
-                RETURNING.back(self.size);
+struct ImageBlock {
+    tally: Option<super::image::Tally>,
+    allocation: Allocation,
+    owners: Option<(Mutex<usize>, &'static Mutex<Returning>)>,
+}
+
+pub struct ImageMemory {
+    block: std::sync::Arc<ImageBlock>,
+    primary: bool,
+    released: AtomicBool,
+}
+
+impl std::ops::Deref for ImageMemory {
+    type Target = Allocation;
+
+    fn deref(&self) -> &Allocation {
+        &self.block.allocation
+    }
+}
+
+impl ImageMemory {
+    pub(super) fn new(allocation: Allocation, tally: Option<super::image::Tally>) -> Self {
+        let owners = HEAP.get().filter(|h| is_card_only(h.ctx, allocation.memory_type)).map(|h| {
+            let heap = h.ctx.memory_properties.memoryTypes[allocation.memory_type as usize].heapIndex;
+            (Mutex::new(1), &h.returning[heap as usize])
+        });
+        Self { block: std::sync::Arc::new(ImageBlock { allocation, owners, tally }), primary: true, released: AtomicBool::new(false) }
+    }
+
+    pub(super) fn primary_tally(&self) -> Option<&super::image::Tally> {
+        self.block.tally.as_ref().filter(|_| self.primary)
+    }
+
+    pub(super) fn last(&self) -> bool {
+        std::sync::Arc::strong_count(&self.block) == 1
+    }
+
+    pub(super) fn set_returning(&self, on: bool) {
+        let Some((owners, returning)) = &self.block.owners else { return };
+        let mut owners = locked(owners);
+        if self.released.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        if on {
+            *owners -= 1;
+            if *owners == 0 {
+                locked(returning).left(self.size);
             }
+        } else {
+            if *owners == 0 {
+                locked(returning).back(self.size);
+            }
+            *owners += 1;
+        }
+    }
+}
+
+impl Clone for ImageMemory {
+    fn clone(&self) -> Self {
+        let binding = Self { block: self.block.clone(), primary: false, released: AtomicBool::new(true) };
+        binding.set_returning(false);
+        binding
+    }
+}
+
+impl Drop for ImageMemory {
+    fn drop(&mut self) {
+        if !*self.released.get_mut() && !self.last() {
+            self.set_returning(true);
+        }
+    }
+}
+
+impl Drop for ImageBlock {
+    fn drop(&mut self) {
+        if let Some((owners, returning)) = &mut self.owners
+            && *owners.get_mut().unwrap_or_else(|e| e.into_inner()) == 0
+        {
+            locked(returning).back(self.allocation.size);
         }
     }
 }
@@ -382,33 +438,26 @@ impl Allocation {
 /// Card-only bytes of images the title has let go of that are not back in their blocks yet, and the part of
 /// them blocks have already grown on. A byte is spent once: what grows past the budget never exceeds what
 /// is on its way back.
+#[derive(Default)]
 struct Returning {
-    bytes: AtomicU64,
-    spent: AtomicU64,
+    bytes: u64,
+    spent: u64,
 }
 
-static RETURNING: Returning = Returning::new();
-
 impl Returning {
-    const fn new() -> Self {
-        Self { bytes: AtomicU64::new(0), spent: AtomicU64::new(0) }
+    fn left(&mut self, bytes: u64) {
+        self.bytes += bytes;
     }
 
-    fn left(&self, bytes: u64) {
-        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+    fn back(&mut self, bytes: u64) {
+        self.bytes -= bytes;
+        self.spent = self.spent.min(self.bytes);
     }
 
-    fn back(&self, bytes: u64) {
-        let rest = self.bytes.fetch_sub(bytes, Ordering::AcqRel) - bytes;
-        self.spent.fetch_min(rest, Ordering::AcqRel);
-    }
-
-    /// Takes `bytes` of the room on its way back, or None when less than that is unspent. Callers hold
-    /// [`Heap::card_growth`], so two growths never take the same bytes.
-    fn spend(&self, bytes: u64) -> Option<u64> {
-        let unspent = self.bytes.load(Ordering::Acquire).saturating_sub(self.spent.load(Ordering::Acquire));
+    fn spend(&mut self, bytes: u64) -> Option<u64> {
+        let unspent = self.bytes - self.spent;
         (unspent >= bytes).then(|| {
-            self.spent.fetch_add(bytes, Ordering::AcqRel);
+            self.spent += bytes;
             unspent
         })
     }
@@ -417,9 +466,6 @@ impl Returning {
 impl Drop for Allocation {
     fn drop(&mut self) {
         self.uncount();
-        if *self.returning.get_mut() {
-            RETURNING.back(self.size);
-        }
         if let Some(heap) = HEAP.get() {
             heap.give_back(self);
         }
@@ -440,6 +486,34 @@ pub struct Usage {
     pub space_used: u64,
     pub blocks: u64,
     pub allocations: u64,
+}
+
+/// Image memory as reported by `tell`, before rounding to MiB. Target counts
+/// are cumulative successful creations, including targets already retired.
+#[derive(Debug, serde::Serialize)]
+pub struct Snapshot {
+    pub kinds: Vec<KindSnapshot>,
+    pub render_targets: u64,
+    pub depth_targets: u64,
+    pub returning_bytes: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct KindSnapshot {
+    pub kind: u32,
+    pub place: &'static str,
+    pub blocks: u64,
+    pub capacity_bytes: u64,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub resident_free_bytes: u64,
+    pub largest_free_bytes: u64,
+    pub allocations: u64,
+    pub growing: u32,
+    pub empty_blocks: u64,
+    /// Nonempty blocks less than a quarter full, as in #2946.
+    pub blocks_under_25: u64,
+    pub free_under_25_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -516,10 +590,42 @@ struct Kind {
     refused: Option<(u64, Instant, u64)>,
 }
 
-static FREED: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+struct Buffer {
+    size: u64,
+    site: &'static std::panic::Location<'static>,
+}
+
+static BUFFERS: Mutex<BTreeMap<u64, Buffer>> = Mutex::new(BTreeMap::new());
+
+#[track_caller]
+pub(super) fn note_buffer(address: u64, size: u64) {
+    if address != 0 {
+        locked(&BUFFERS).insert(address, Buffer { size, site: std::panic::Location::caller() });
+    }
+}
+
+pub(super) fn forget_buffer(address: u64) {
+    if address != 0 && let Some(buffer) = locked(&BUFFERS).remove(&address) {
+        note_freed(address, buffer.size, Some(buffer.site));
+    }
+}
+
+struct Returned {
+    from: u64,
+    size: u64,
+    frame: u64,
+    site: Option<&'static std::panic::Location<'static>>,
+}
+
+fn buffer_origin(site: &std::panic::Location<'_>) -> String {
+    let file = site.file().rsplit('/').next().unwrap_or_default();
+    format!("buffer from {file}:{}", site.line())
+}
+
+static FREED: Mutex<std::collections::VecDeque<Returned>> = Mutex::new(std::collections::VecDeque::new());
 const FREED_KEPT: usize = 4096;
 
-fn note_freed(address: u64, size: u64) {
+fn note_freed(address: u64, size: u64, site: Option<&'static std::panic::Location<'static>>) {
     if address == 0 {
         return;
     }
@@ -527,7 +633,7 @@ fn note_freed(address: u64, size: u64) {
     if ring.len() >= FREED_KEPT {
         ring.pop_front();
     }
-    ring.push_back((address, size, crate::frame::current()));
+    ring.push_back(Returned { from: address, size, frame: crate::frame::current(), site });
 }
 
 fn free_at(free: &BTreeMap<u64, u64>, offset: u64) -> bool {
@@ -535,9 +641,22 @@ fn free_at(free: &BTreeMap<u64, u64>, offset: u64) -> bool {
 }
 
 pub enum Whose {
-    Live(String),
-    Freed(String),
-    Skipped(String),
+    Live(FaultBlock),
+    Freed(FaultBlock),
+    Skipped(FaultBlock),
+}
+
+pub struct FaultBlock {
+    pub owner: pengvin_core::diagnostics::gpu::Owner,
+    pub in_use: bool,
+    pub frames_since: Option<u64>,
+    pub text: String,
+}
+
+impl std::fmt::Display for FaultBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 fn without_waiting<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
@@ -549,24 +668,80 @@ fn without_waiting<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 }
 
 pub fn whose(at: u64, len: u64) -> Vec<Whose> {
-    let Some(heap) = HEAP.get() else {
-        return Vec::new();
-    };
+    use pengvin_core::diagnostics::gpu::Owner;
     let end = at.saturating_add(len.max(1));
     let mut out = Vec::new();
+    match without_waiting(&BUFFERS) {
+        Some(buffers) => {
+            for (&from, buffer) in buffers.range(..end) {
+                let size = buffer.size;
+                if from.saturating_add(size) <= at {
+                    continue;
+                }
+                let origin = buffer_origin(buffer.site);
+                let offset = at.saturating_sub(from);
+                out.push(Whose::Live(FaultBlock {
+                    owner: Owner::Heap,
+                    in_use: true,
+                    frames_since: None,
+                    text: format!("{origin} at {from:#x}+{size:#x}: the overlap begins at offset {offset:#x}"),
+                }));
+            }
+        }
+        None => out.push(Whose::Skipped(FaultBlock {
+            owner: Owner::Heap,
+            in_use: false,
+            frames_since: None,
+            text: "buffers: another thread holds their lock, not looked at".to_string(),
+        })),
+    }
+    if let Some(heap) = HEAP.get() {
+        heap_blocks(heap, at, end, &mut out);
+    }
+    match without_waiting(&FREED) {
+        Some(ring) => {
+            let now = crate::frame::current();
+            let hits = ring.iter().rev().filter(|r| r.from < end && r.from.saturating_add(r.size) > at);
+            for &Returned { from, size, frame, site } in hits.take(4) {
+                let origin = site.map_or_else(|| "a block".to_string(), buffer_origin);
+                out.push(Whose::Freed(FaultBlock {
+                    owner: Owner::Heap,
+                    in_use: false,
+                    frames_since: Some(now.saturating_sub(frame)),
+                    text: format!("{origin} at {from:#x}+{size:#x}, given back in frame {frame} (now {now})"),
+                }));
+            }
+        }
+        None => out.push(Whose::Skipped(FaultBlock {
+            owner: Owner::Heap,
+            in_use: false,
+            frames_since: None,
+            text: "blocks given back recently: another thread holds their lock, not looked at".to_string(),
+        })),
+    }
+    out
+}
+
+fn heap_blocks(heap: &Heap, at: u64, end: u64, out: &mut Vec<Whose>) {
+    use pengvin_core::diagnostics::gpu::Owner;
     for (k, kind) in heap.kinds.iter().enumerate() {
         let k = k as u32;
-        let name = if k == heap.space {
-            "address space for images held by pages".to_string()
+        let (owner, name) = if k == heap.space {
+            (Owner::ImageAddressSpace, "address space for images held by pages".to_string())
         } else if k == heap.pages {
-            "pages of images held by pages".to_string()
+            (Owner::ImagePages, "pages of images held by pages".to_string())
         } else if Some(k) == heap.title {
-            "title memory".to_string()
+            (Owner::TitleMemory, "title memory".to_string())
         } else {
-            format!("memory type {k}")
+            (Owner::Heap, format!("memory type {k}"))
         };
         let Some(kind) = without_waiting(kind) else {
-            out.push(Whose::Skipped(format!("{name}: another thread holds its lock, not looked at")));
+            out.push(Whose::Skipped(FaultBlock {
+                owner,
+                in_use: false,
+                frames_since: None,
+                text: format!("{name}: another thread holds its lock, not looked at"),
+            }));
             continue;
         };
         for (&id, b) in &kind.blocks {
@@ -575,24 +750,21 @@ pub fn whose(at: u64, len: u64) -> Vec<Whose> {
                 continue;
             }
             let offset = at.saturating_sub(from);
-            out.push(Whose::Live(format!(
-                "block {id} of {name} at {from:#x}+{:#x}: the overlap begins at offset {offset:#x}, {}; the block has {:#x} bytes in use{}",
-                b.size,
-                if b.whole || !free_at(&b.free, offset) { "in use" } else { "free (no allocation there)" },
-                b.used,
-                if b.whole { ", one allocation" } else { "" }
-            )));
+            let in_use = b.whole || !free_at(&b.free, offset);
+            out.push(Whose::Live(FaultBlock {
+                owner,
+                in_use,
+                frames_since: None,
+                text: format!(
+                    "block {id} of {name} at {from:#x}+{:#x}: the overlap begins at offset {offset:#x}, {}; the block has {:#x} bytes in use{}",
+                    b.size,
+                    if in_use { "in use" } else { "free (no allocation there)" },
+                    b.used,
+                    if b.whole { ", one allocation" } else { "" }
+                ),
+            }));
         }
     }
-    match without_waiting(&FREED) {
-        Some(ring) => {
-            for &(from, size, frame) in ring.iter().rev().filter(|&&(from, size, _)| from < end && from.saturating_add(size) > at).take(4) {
-                out.push(Whose::Freed(format!("a block at {from:#x}+{size:#x}, given back in frame {frame} (now {})", crate::frame::current())));
-            }
-        }
-        None => out.push(Whose::Skipped("blocks given back recently: another thread holds their lock, not looked at".to_string())),
-    }
-    out
 }
 
 static LET_GO: AtomicU64 = AtomicU64::new(0);
@@ -677,24 +849,19 @@ impl Kind {
             found = self.ranges.range((size + align - GRANULE, 0, 0)..).next().copied();
         }
         let (len, id, offset) = found?;
-        let at = offset.next_multiple_of(align);
-        let block = self.blocks.get_mut(&id)?;
-        self.ranges.remove(&(len, id, offset));
-        block.free.remove(&offset);
-        if at > offset {
-            block.free.insert(offset, at - offset);
-            self.ranges.insert((at - offset, id, offset));
+        self.commit_fit(len, id, offset, offset.next_multiple_of(align), size)
+    }
+
+    fn fit_card(&mut self, size: u64, align: u64) -> Option<(u64, u64)> {
+        if let Some(fit) = self.fit(size, align) {
+            return Some(fit);
         }
-        let (end, tail) = (at + size, offset + len - (at + size));
-        if tail > 0 {
-            block.free.insert(end, tail);
-            self.ranges.insert((tail, id, end));
-        }
-        block.used += size;
-        self.used += size;
-        self.taken += size;
-        self.allocations += 1;
-        Some((id, at))
+        let &(len, id, offset) = self
+            .ranges
+            .range((size, 0, 0)..)
+            .skip(NEAR_MISSES)
+            .find(|&&(len, _, offset)| offset.next_multiple_of(align) + size <= offset + len)?;
+        self.commit_fit(len, id, offset, offset.next_multiple_of(align), size)
     }
 
     fn for_each_clean_span(block: &Block, offset: u64, len: u64, allow_gone: bool, mut f: impl FnMut(u64, u64)) {
@@ -1037,14 +1204,24 @@ impl Kind {
         self.pace = Some((now, self.taken));
     }
 
+    fn occupy_whole(&mut self, id: u64) {
+        let block = self.blocks.get_mut(&id).expect("whole block");
+        debug_assert!(block.whole && block.used == 0);
+        block.used = block.size;
+        self.used += block.size;
+        self.taken += block.size;
+        self.allocations += 1;
+    }
+
+    fn reuse_whole(&mut self, size: u64) -> Option<u64> {
+        let (&id, _) = self.blocks.iter().find(|(_, b)| b.whole && b.used == 0 && b.size == size)?;
+        self.occupy_whole(id);
+        Some(id)
+    }
+
     fn take_whole(&mut self, backing: Backing, size: u64) -> u64 {
         let id = self.add(backing, size, true);
-        if let Some(block) = self.blocks.get_mut(&id) {
-            block.used = size;
-        }
-        self.used += size;
-        self.taken += size;
-        self.allocations += 1;
+        self.occupy_whole(id);
         id
     }
 
@@ -1422,7 +1599,7 @@ impl Kind {
                     noted(&COMPACT[3], size);
                 }
                 self.capacity -= size;
-                note_freed(block.backing.address as u64, block.size);
+                note_freed(block.backing.address as u64, block.size, None);
                 self.given -= block.gone.len() as u64 * GIVE_PIECE;
                 gone.push(block.backing);
             }
@@ -1482,6 +1659,35 @@ impl ImageUse {
     }
 }
 
+struct TargetCounts {
+    color: AtomicU64,
+    depth: AtomicU64,
+}
+
+impl TargetCounts {
+    const fn new() -> Self {
+        Self { color: AtomicU64::new(0), depth: AtomicU64::new(0) }
+    }
+
+    fn record(&self, usage: u32) -> ImageUse {
+        let what = ImageUse::of(usage);
+        match what {
+            ImageUse::Target => self.color.fetch_add(1, Ordering::Relaxed),
+            ImageUse::Depth => self.depth.fetch_add(1, Ordering::Relaxed),
+            _ => return what,
+        };
+        what
+    }
+}
+
+static TARGETS: TargetCounts = TargetCounts::new();
+
+/// Called once per image at the same point as the placement log, even on
+/// adapters where targets stay in title memory and that log is disabled.
+pub fn note_image_created(usage: u32) -> ImageUse {
+    TARGETS.record(usage)
+}
+
 const SIZE_CLASSES: [(&str, u64); 6] = [
     ("under_64k", 64 << 10),
     ("under_1m", 1 << 20),
@@ -1521,6 +1727,33 @@ impl InUse {
         let cell = Self::cell(what, class);
         (self.0[cell].load(Ordering::Relaxed), self.0[cell + 1].load(Ordering::Relaxed))
     }
+}
+
+pub(crate) fn reclaim_card_spares() -> bool {
+    let Some(heap) = HEAP.get() else {
+        return false;
+    };
+    let mut freed = false;
+    for (kind, lock) in heap.kinds.iter().enumerate() {
+        let kind = kind as u32;
+        if !device_local(heap.ctx, kind) {
+            continue;
+        }
+        let gone = {
+            let mut k = locked(lock);
+            if k.capacity == 0 {
+                continue;
+            }
+            k.surplus(0, true)
+        };
+        if !gone.is_empty() {
+            freed = true;
+            for backing in gone {
+                heap.release(kind, backing);
+            }
+        }
+    }
+    freed
 }
 
 pub(crate) fn tell_images(when: &str) {
@@ -1586,6 +1819,14 @@ enum Growth {
     Required,
 }
 
+fn target_block(size: u64) -> (bool, u64) {
+    if size >= TARGET_POOL_BLOCK {
+        (true, size.next_multiple_of(PAGE))
+    } else {
+        (false, TARGET_POOL_BLOCK)
+    }
+}
+
 struct Heap {
     ctx: &'static VkContext,
     title: Option<u32>,
@@ -1594,6 +1835,7 @@ struct Heap {
     kinds: Vec<Mutex<Kind>>,
     card_room: Vec<AtomicBool>,
     card_growth: Mutex<[u64; 16]>,
+    returning: [Mutex<Returning>; 16],
     growth_done: Condvar,
     bell: (Mutex<bool>, Condvar),
     woke: Condvar,
@@ -1613,11 +1855,12 @@ fn heap(ctx: &'static VkContext) -> &'static Heap {
         let card_block = ctx.host().pool.card_block;
         let heap = Heap {
             ctx,
-            title: crate::um::identity_type(),
+            title: if ctx.is_global() { crate::um::identity_type() } else { None },
             pages: count as u32,
             space: count as u32 + 1,
             kinds: (0..count + 2).map(|_| Mutex::new(Kind::default())).collect(),
             card_growth: Mutex::new([0; 16]),
+            returning: std::array::from_fn(|_| Mutex::new(Returning::default())),
             growth_done: Condvar::new(),
             card_room: (0..count as u32 + 2)
                 .map(|k| AtomicBool::new(k as usize >= count || !device_local(ctx, k) || ctx.device_local_fits(k, card_block)))
@@ -1703,7 +1946,8 @@ fn card_only_among(flags: impl Iterator<Item = u32>, bits: u32) -> Option<u32> {
     flags.zip(0u32..32).find_map(|(flags, k)| {
         (bits & (1 << k) != 0
             && flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0
-            && flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT) == 0)
+            && flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT == 0
+            && super::host::ordinary_memory(flags))
             .then_some(k)
     })
 }
@@ -1948,10 +2192,6 @@ pub fn grown_inline() -> u64 {
         .map_or(0, |heap| heap.grown_on_caller.load(Ordering::Relaxed))
 }
 
-pub fn images_used() -> u64 {
-    images_used_and_resident().0
-}
-
 pub fn images_used_and_resident() -> (u64, u64) {
     let Some(heap) = HEAP.get() else {
         return (0, 0);
@@ -2131,6 +2371,69 @@ fn piece_occupancy<'a>(blocks: impl IntoIterator<Item = (u64, &'a BTreeMap<u64, 
     p
 }
 
+impl Heap {
+    fn place(&self, kind: u32) -> &'static str {
+        if kind == self.space {
+            "addresses of images held by pages"
+        } else if kind == self.pages {
+            "pages"
+        } else if self.title == Some(kind) {
+            "title memory"
+        } else if device_local(self.ctx, kind) {
+            "card"
+        } else {
+            "ram"
+        }
+    }
+}
+
+impl Kind {
+    fn summary(&self, kind: u32, place: &'static str, block_size: u64, histogram: bool) -> Option<(KindSnapshot, Occupancy)> {
+        if self.capacity == 0 && self.growing == 0 {
+            return None;
+        }
+        let o = occupancy(self.blocks.values().map(|b| {
+            let ranges = histogram.then_some(&b.free).into_iter().flat_map(|free| free.values().copied());
+            (b.size, b.used, ranges)
+        }), block_size);
+        let row = KindSnapshot {
+            kind,
+            place,
+            blocks: self.blocks.len() as u64,
+            capacity_bytes: self.capacity,
+            used_bytes: self.used,
+            free_bytes: self.capacity - self.used,
+            resident_free_bytes: self.resident_free(),
+            largest_free_bytes: self.ranges.last().map_or(0, |&(len, _, _)| len),
+            allocations: self.allocations,
+            growing: self.growing,
+            empty_blocks: o.empty,
+            blocks_under_25: o.under_25,
+            free_under_25_bytes: o.low_free,
+        };
+        Some((row, o))
+    }
+}
+
+/// Samples one kind at a time without initializing a device or enabling probes.
+pub fn snapshot() -> Snapshot {
+    let mut kinds = Vec::new();
+    if let Some(heap) = HEAP.get() {
+        for (index, lock) in heap.kinds.iter().enumerate() {
+            let kind = index as u32;
+            if let Some((row, _)) = locked(lock).summary(kind, heap.place(kind), heap.block_size_for(kind), false) {
+                kinds.push(row);
+            }
+        }
+    }
+    Snapshot {
+        kinds,
+        render_targets: TARGETS.color.load(Ordering::Relaxed),
+        depth_targets: TARGETS.depth.load(Ordering::Relaxed),
+        returning_bytes: HEAP.get().map_or(0, |heap| heap.returning.iter().map(|room| locked(room).bytes).sum()),
+    }
+}
+
 pub fn tell(when: &str) {
     if !pengvin_probe::ON && when != crate::AT_DEVICE_LOSS {
         return;
@@ -2140,29 +2443,17 @@ pub fn tell(when: &str) {
     };
     for (kind, lock) in heap.kinds.iter().enumerate() {
         let k = locked(lock);
-        if k.capacity == 0 && k.growing == 0 {
+        let place = heap.place(kind as u32);
+        let block_size = heap.block_size_for(kind as u32);
+        let Some((row, o)) = k.summary(kind as u32, place, block_size, true) else {
             continue;
-        }
-        let place = if kind as u32 == heap.space {
-            "addresses of images held by pages"
-        } else if kind as u32 == heap.pages {
-            "pages"
-        } else if heap.title == Some(kind as u32) {
-            "title memory"
-        } else if device_local(heap.ctx, kind as u32) {
-            "card"
-        } else {
-            "ram"
         };
-        let empty = k.blocks.values().filter(|b| b.used == 0).count();
         let (under_half, free_under_half) = k
             .blocks
             .values()
             .filter(|b| b.used * 2 < b.size)
             .fold((0u64, 0u64), |(n, free), b| (n + 1, free + b.size - b.used));
         let pool = heap.ctx.host().pool;
-        let block_size = heap.block_size_for(kind as u32);
-        let o = occupancy(k.blocks.values().map(|b| (b.size, b.used, b.free.values().copied())), block_size);
         let p = if kind as u32 == heap.pages {
             piece_occupancy(k.blocks.values().map(|b| (b.size, &b.free)))
         } else {
@@ -2186,32 +2477,32 @@ pub fn tell(when: &str) {
             when,
             kind,
             place,
-            blocks = k.blocks.len(),
+            blocks = row.blocks,
             blocks_small = o.blocks_small,
             blocks_small_mb = o.blocks_small_bytes >> 20,
-            capacity_mb = k.capacity >> 20,
-            used_mb = k.used >> 20,
-            free_mb = (k.capacity - k.used) >> 20,
-            resident_free_mb = k.resident_free() >> 20,
+            capacity_mb = row.capacity_bytes >> 20,
+            used_mb = row.used_bytes >> 20,
+            free_mb = row.free_bytes >> 20,
+            resident_free_mb = row.resident_free_bytes >> 20,
             reserve_mb = k.reserve(&pool, heap.spare_limit(kind as u32)) >> 20,
             paced_spare_mb = k.spare >> 20,
-            empty_blocks = empty,
+            empty_blocks = row.empty_blocks,
             blocks_draining,
             blocks_cooldown,
             blocks_cooldown_free_mb = blocks_cooldown_free >> 20,
             blocks_under_half_used = under_half,
             blocks_under_half_used_mb = o.under_half_used >> 20,
             free_in_blocks_under_half_used_mb = free_under_half >> 20,
-            largest_free_mb = k.ranges.last().map_or(0, |&(len, _, _)| len) >> 20,
-            allocations = k.allocations,
-            growing = k.growing,
+            largest_free_mb = row.largest_free_bytes >> 20,
+            allocations = row.allocations,
+            growing = row.growing,
             blocks_used_0 = o.empty,
-            blocks_used_under_25 = o.under_25,
+            blocks_used_under_25 = row.blocks_under_25,
             blocks_used_25_to_50 = o.from_25,
             blocks_used_50_to_75 = o.from_50,
             blocks_used_75_up = o.from_75,
             blocks_under_25_held_mb = o.low_bytes >> 20,
-            blocks_under_25_free_mb = o.low_free >> 20,
+            blocks_under_25_free_mb = row.free_under_25_bytes >> 20,
             blocks_under_25_largest_free_mb = o.low_largest >> 20,
             free_in_ranges_under_512k_mb = o.free_under_512k >> 20,
             free_in_ranges_512k_to_2m_mb = o.free_512k_to_2m >> 20,
@@ -2437,7 +2728,14 @@ impl Heap {
         self.title == Some(kind) || kind >= self.pages
     }
 
+    fn target_pool(&self, kind: u32) -> bool {
+        self.title.is_some() && is_card_only(self.ctx, kind)
+    }
+
     fn spare_limit(&self, kind: u32) -> u64 {
+        if self.target_pool(kind) {
+            return 0;
+        }
         let pool = self.ctx.host().pool;
         let unified = kind == self.pages || self.title == Some(kind);
         if (unified && crate::d3d12x::accounts::cached_budget_sample().vram_low())
@@ -2553,7 +2851,7 @@ impl Heap {
         let address = if backing.address != 0 { backing.address as u64 + at } else { 0 };
         let window = if backing.window != 0 { backing.window + at as usize } else { 0 };
         let zeroed = kind == self.pages && unknown.is_empty();
-        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None, returning: AtomicBool::new(false) })
+        Some(Allocation { memory: backing.memory, offset: backing.base + at, size, memory_type: kind, address, window, block, unknown, zeroed, aliasable: false, used_for: None })
     }
 
     fn finish_packed_take(
@@ -2613,12 +2911,17 @@ impl Heap {
         let heap = self.ctx.memory_properties.memoryTypes[kind as usize].heapIndex;
         let index = heap as usize;
         let mut pending = locked(&self.card_growth);
+        let mut borrowed = None;
         while !self.ctx.device_local_fits(kind, pending[index].saturating_add(bytes)) {
             if pending[index] != 0 {
                 pending = self.growth_done.wait(pending).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
-            if let Some(returning) = RETURNING.spend(bytes) {
+            let mut room = locked(&self.returning[index]);
+            let prior = room.spent;
+            if let Some(returning) = room.spend(bytes) {
+                borrowed = Some(prior);
+                drop(room);
                 static TIMES: AtomicU64 = AtomicU64::new(0);
                 let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if times.is_power_of_two() {
@@ -2627,6 +2930,7 @@ impl Heap {
                 }
                 break;
             }
+            drop(room);
             self.card_room[kind as usize].store(false, Ordering::Release);
             if !reclaim || !crate::console_side::trim_heap(heap, true) || !self.ctx.device_local_fits(kind, bytes) {
                 return None;
@@ -2636,6 +2940,10 @@ impl Heap {
         pending[index] = pending[index].checked_add(bytes)?;
         drop(pending);
         let block = self.make_block(kind, bytes);
+        if block.is_none() && let Some(prior) = borrowed {
+            let mut room = locked(&self.returning[index]);
+            room.spent = room.spent.min(prior);
+        }
         locked(&self.card_growth)[index] -= bytes;
         self.growth_done.notify_all();
         block
@@ -2647,11 +2955,34 @@ impl Heap {
         let block_size = self.block_size_for(kind);
         let mut k = locked(lock);
         let pack_title = self.title == Some(kind);
+        let targets = matches!(grow, Growth::Budgeted) && self.target_pool(kind);
+        let (whole, bytes) = if targets {
+            target_block(size)
+        } else {
+            let whole = size > block_size / 2;
+            let min_caller = if whole {
+                0
+            } else if kind == self.pages {
+                CALLER_PAGES_MIN_BLOCK
+            } else if self.ours(kind) {
+                0
+            } else {
+                pool.caller_min_block(false, device_local(self.ctx, kind), size)
+            };
+            (whole, size.max(align).max(min_caller).next_multiple_of(self.granule(kind)))
+        };
         loop {
-            let fitted = if kind == self.pages {
+            let fitted = if targets && whole {
+                if let Some(block) = k.reuse_whole(bytes) {
+                    return self.allocation(&k, kind, block, 0, bytes, vec![(0, bytes)]);
+                }
+                None
+            } else if kind == self.pages {
                 k.fit_packed(size, align, true, true)
             } else if pack_title {
                 k.fit_packed(size, align, false, true)
+            } else if targets {
+                k.fit_card(size, align)
             } else {
                 k.fit(size, align)
             };
@@ -2666,7 +2997,7 @@ impl Heap {
                 }
                 let unknown = if kind == self.pages { k.take_zero(block, at, size) } else { vec![(0, size)] };
                 let allocation = self.allocation(&k, kind, block, at, size, unknown);
-                if k.ahead(block_size) < k.spare_wanted(pool.low_water) && !k.wanted && self.room(kind) {
+                if !targets && k.ahead(block_size) < k.spare_wanted(pool.low_water) && !k.wanted && self.room(kind) {
                     k.wanted = true;
                     drop(k);
                     self.ring();
@@ -2676,17 +3007,6 @@ impl Heap {
             if matches!(grow, Growth::Existing) {
                 return None;
             }
-            let whole = size > block_size / 2;
-            let min_caller = if whole {
-                0
-            } else if kind == self.pages {
-                CALLER_PAGES_MIN_BLOCK
-            } else if self.ours(kind) {
-                0
-            } else {
-                pool.caller_min_block(false, device_local(self.ctx, kind), size)
-            };
-            let bytes = size.max(align).max(min_caller).next_multiple_of(self.granule(kind));
             let let_go = LET_GO.load(Ordering::Acquire);
             if k.is_refused(bytes, Instant::now(), let_go) {
                 if kind == self.space {
@@ -2694,9 +3014,11 @@ impl Heap {
                 }
                 return None;
             }
-            k.wanted = true;
+            k.wanted |= !targets;
             drop(k);
-            self.ring();
+            if !targets {
+                self.ring();
+            }
             self.grown_on_caller.fetch_add(1, Ordering::Relaxed);
             let made = {
                 let _growing = pengvin_probe::span!("image memory: a block grows on the thread that needs it");
@@ -2888,7 +3210,7 @@ impl Heap {
                 }
                 let limit = self.spare_limit(kind);
                 let physical = kind == self.pages || self.title == Some(kind) || device_local(self.ctx, kind);
-                let quiet_below = if self.ctx.host().unified_memory() && physical { pool.low_water / 2 } else { 0 };
+                let quiet_below = if self.title.is_some() && physical { pool.low_water / 2 } else { 0 };
                 k.pace(limit, quiet_below);
                 let want = k.spare_wanted(pool.low_water).min(limit);
                 let keep = k.reserve(&pool, limit);
@@ -2982,7 +3304,7 @@ mod tests {
     fn card_only_memory_is_the_first_allowed_card_type_the_cpu_cannot_map() {
         const LOCAL: u32 = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         const VISIBLE: u32 = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-        const PROTECTED: u32 = VK_MEMORY_PROPERTY_PROTECTED_BIT;
+        const PROTECTED: u32 = crate::vk::ffi::VK_MEMORY_PROPERTY_PROTECTED_BIT;
         // RADV on a discrete card: VRAM, GTT, VRAM mapped by the CPU (BAR), then a protected VRAM type.
         let radv = [LOCAL, VISIBLE, LOCAL | VISIBLE, LOCAL | PROTECTED];
         let cases: [(&str, &[u32], u32, Option<u32>); 5] = [
@@ -3041,6 +3363,66 @@ mod tests {
             }
             (given, refused)
         }
+    }
+
+    #[test]
+    fn snapshot_separates_free_pieces_from_resident_and_partly_pinned_bytes() {
+        let mut k = kind_of(2);
+        take(&mut k, PAGE);
+        k.idle_runs(GIVE_PIECE, 0);
+        let (id, at, len) = k.idle_runs(GIVE_PIECE, 0)[0];
+        k.give(id, at, len, |_, _, _| true);
+
+        let (row, _) = k.summary(7, "pages", BLOCK, false).unwrap();
+        assert_eq!((row.blocks, row.empty_blocks, row.allocations), (2, 1, 1));
+        assert_eq!((row.capacity_bytes, row.used_bytes), (2 * BLOCK, PAGE));
+        assert_eq!((row.free_bytes, row.largest_free_bytes), (2 * BLOCK - PAGE, BLOCK));
+        assert_eq!(row.resident_free_bytes, 2 * BLOCK - PAGE - GIVE_PIECE);
+        assert_eq!((row.blocks_under_25, row.free_under_25_bytes), (1, BLOCK - PAGE));
+    }
+
+    #[test]
+    fn target_counts_include_attachment_uavs_once_and_exclude_plain_storage() {
+        use crate::vk::ffi::{
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT as COLOR, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT as DEPTH,
+            VK_IMAGE_USAGE_STORAGE_BIT as STORAGE,
+        };
+        let counts = TargetCounts::new();
+        for usage in [COLOR, DEPTH | STORAGE, STORAGE, COLOR | STORAGE] {
+            counts.record(usage);
+        }
+        assert_eq!(counts.color.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.depth.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn card_rebuild_finds_an_aligned_hole_after_many_near_misses() {
+        let mut k = Kind::default();
+        for n in 0..NEAR_MISSES as u64 {
+            k.add(Backing { memory: n + 1, base: 0, address: 0, window: 0 }, PAGE + GRANULE, false);
+            // Force the prefix into the new block, leaving every older hole intact.
+            k.fit(GRANULE, 2 * PAGE).unwrap();
+        }
+        let last = k.add(Backing { memory: 100, base: 0, address: 0, window: 0 }, PAGE, false);
+
+        assert_eq!(k.fit_card(PAGE, PAGE), Some((last, 0)));
+        assert_eq!(k.fit_card(PAGE, PAGE), None, "the remaining holes are misaligned");
+    }
+
+    #[test]
+    fn only_an_empty_matching_whole_block_can_be_reused_before_cleanup() {
+        let mut k = kind_of(1);
+        let id = k.take_whole(Backing { memory: 200, base: 0, address: 0, window: 0 }, BLOCK);
+        assert_eq!(k.reuse_whole(BLOCK), None);
+        k.put(id, 0, BLOCK);
+        assert_eq!(k.reuse_whole(BLOCK - PAGE), None);
+
+        assert_eq!(k.reuse_whole(BLOCK), Some(id));
+        assert_eq!((k.capacity, k.used, k.allocations), (2 * BLOCK, BLOCK, 1));
+        assert_eq!(k.surplus(0, true).len(), 1, "only the empty pooled block can go");
+        k.put(id, 0, BLOCK);
+        assert_eq!(k.surplus(0, true)[0].memory, 200);
+        assert_eq!(k.reuse_whole(BLOCK), None);
     }
 
     #[test]
@@ -3112,7 +3494,7 @@ mod tests {
 
     #[test]
     fn room_on_its_way_back_is_spent_once_and_never_past_what_is_left() {
-        let r = Returning::new();
+        let mut r = Returning::default();
         assert_eq!(r.spend(1), None, "nothing is on its way back");
         r.left(100);
         assert_eq!(r.spend(60), Some(100));
@@ -3704,7 +4086,7 @@ mod zero_tests {
 
     #[test]
     fn a_split_allocation_keeps_its_unknown_bytes_and_zeroed_mark_per_part() {
-        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false, used_for: None, returning: AtomicBool::new(false) };
+        let mut a = Allocation { memory: 1, offset: 0, size: 8 * PAGE, memory_type: 0, address: 0, window: 0x1000_0000, block: 0, unknown: vec![(PAGE, 2 * PAGE), (6 * PAGE, PAGE)], zeroed: false, aliasable: false, used_for: None };
         let mut rest = a.split(4 * PAGE).unwrap();
         assert_eq!(a.window, 0x1000_0000);
         assert_eq!(rest.window, 0x1000_0000 + (4 * PAGE) as usize);
@@ -3730,7 +4112,6 @@ mod zero_tests {
             zeroed: false,
             aliasable: false,
             used_for: None,
-            returning: AtomicBool::new(false),
         };
         let b = Allocation {
             memory: 7,
@@ -3744,7 +4125,6 @@ mod zero_tests {
             zeroed: false,
             aliasable: false,
             used_for: None,
-            returning: AtomicBool::new(false),
         };
         assert!(a.can_merge_with(&b));
         a.merge_adjacent(b);

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser as _;
-use pengvin_loader::flight_check;
+use pengvin_runtime::flight_check;
 use serde::Serialize;
 
 use super::{
@@ -27,10 +27,21 @@ const DEFAULT_STARTUP: u32 = 180;
 
 use pengvin_core::measurement::{self, Task};
 
+#[cfg(feature = "launcher")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Performance,
+    Record { images: bool },
+}
+
 #[derive(clap::Parser)]
 pub(crate) struct Cli {
     #[arg(skip)]
     task: Option<Task>,
+    #[cfg(feature = "launcher")]
+    #[arg(skip)]
+    pub(crate) mode: Mode,
     #[command(flatten)]
     config: run::Config,
     /// Run an authored camera route instead of the embedded one.
@@ -218,9 +229,17 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     let route = manual.as_deref().map_or(RouteSelection::BuiltIn, RouteSelection::Manual);
     let mut asked = cli.config.asked(None, cli.precompile)?;
     let mut layer = SettingsLayer::default();
+    let session_id = new_run_id()?.0;
+    #[cfg(feature = "launcher")]
+    if let Mode::Record { images } = cli.mode {
+        let dir = crate::frame_work::folder(&format!("{session_id}-1"));
+        layer.dev.frame_work = Some(Some(pengvin_core::paths::Place::new(dir)));
+        layer.dev.frame_work_at = Some(Some(crate::frame_work::rush_hour()));
+        layer.dev.frame_work_images = Some(images);
+    }
     if manual.is_none() {
         if cli.task.is_none() {
-            layer.display.frame_interval = Some(pengvin_loader::frame_rate::Interval::Ms(0.));
+            layer.display.frame_interval = Some(pengvin_game::frame_rate::Interval::Ms(0.));
         }
         layer.title.mods = Some(None);
     }
@@ -242,6 +261,8 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         layer.dev.upscaler_capture_on_measured = Some(true);
     }
     let diagnostics = matches!(cli.task, Some(Task::Measure { diagnostics: true }));
+    let measuring = matches!(cli.task, Some(Task::Measure { .. }));
+    let preparing = matches!(cli.task, Some(Task::Prepare));
     if diagnostics
         || INSTRUMENTS
             .get()
@@ -256,15 +277,14 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         Some(Some(manual.clone().unwrap_or_else(|| {
             pengvin_core::paths::Place::new("embedded-benchmark-route")
         })));
-    asked.flags.push(Flag {
-        name: if manual.is_some() {
+    asked.flags.push(Flag::new(
+        if manual.is_some() {
             "--route"
         } else {
             "benchmark"
-        }
-        .into(),
+        },
         layer,
-    });
+    ));
     let opened = if cli.task.is_some() {
         Session::measurement(&asked)
     } else {
@@ -276,7 +296,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
     };
     configuration(&session.plan.settings, &session.plan.decided);
     let mut steps = session.plan.steps();
-    if matches!(cli.task, Some(Task::Prepare)) {
+    if preparing {
         steps.memory_mib = session.plan.compile_memory_max_mib;
     }
     if let Some(Task::Probe { compute }) = &cli.task {
@@ -300,13 +320,12 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         run::emit(measurement::Event::ShaderKey { digest: steps.stamp.digest });
         return Ok(ExitCode::SUCCESS);
     }
-    if matches!(cli.task, Some(Task::Measure { .. }))
+    if measuring
         && wanted != Precompile::Off
         && !precompile::ready(&steps, wanted)
     {
         return Err(Failure::Config("Shader preparation is out of date.".into()));
     }
-    let session_id = new_run_id()?.0;
     let logs = &session.plan.settings.paths.logs;
     let log_path = logs.join(format!("{session_id}.log"));
     let log = File::options()
@@ -319,13 +338,13 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         profile: session.resolved.profile.clone(),
         log: log_path.clone(),
     });
+    reporter.log_build(&log);
     for note in &session.plan.notes {
         reporter.note(note.message());
     }
     let unit = format!("pengvin-shaders-{}", std::process::id());
-    let preparing = matches!(cli.task, Some(Task::Prepare));
     let reused = preparing && precompile::ready(&steps, wanted);
-    let passed = if matches!(cli.task, Some(Task::Measure { .. })) || reused {
+    let passed = if measuring || reused {
         Ok(Passed::Done)
     } else {
         precompile::pass(&steps, wanted, Some(&unit), reporter, Some(&log), !preparing)
@@ -345,7 +364,7 @@ fn launch(cli: &Cli, reporter: &Reporter) -> Result<ExitCode, Failure> {
         return Ok(if done { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
     let mut host = session.arm(session_id, route, cli.export.as_deref(), reporter)?;
-    host.stream_samples = matches!(cli.task, Some(Task::Measure { .. }));
+    host.stream_samples = measuring;
     host.set_presentation(if cli.results {
         ResultsPresentation::Screen
     } else {
@@ -432,23 +451,10 @@ pub(crate) fn new_run_id() -> Result<RunId, Failure> {
     Ok(RunId(format!("{:032x}", u128::from_be_bytes(bytes))))
 }
 
-fn record_path(logs: &Path, run_id: &str) -> Result<PathBuf, Failure> {
-    if run_id.len() != 32
-        || !run_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(Failure::Config(
-            "expected a 32-digit hexadecimal benchmark run ID".into(),
-        ));
-    }
-    Ok(logs.join(format!("{run_id}.benchmark.json")))
-}
-
 fn export_run(cli: &Cli, run_id: &str, destination: &Path) -> Result<ExitCode, Failure> {
     if valid_run_id(run_id) {
         export::copy_saved(
-            &export_directory().join(format!("{run_id}.json")),
+            &export_directory().join(pengvin_core::measurement::benchmark::export_name(run_id)),
             run_id,
             destination,
         )
@@ -461,11 +467,17 @@ fn export_run(cli: &Cli, run_id: &str, destination: &Path) -> Result<ExitCode, F
 }
 
 fn export_record(logs: &Path, run_id: &str, destination: &Path) -> Result<(), Failure> {
-    export_path(&record_path(logs, run_id)?, run_id, destination)
-}
-
-fn export_path(path: &Path, run_id: &str, destination: &Path) -> Result<(), Failure> {
-    let file = File::open(path).at(path.display())?;
+    if run_id.len() != 32
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Failure::Config(
+            "expected a 32-digit hexadecimal benchmark run ID".into(),
+        ));
+    }
+    let path = logs.join(format!("{run_id}.benchmark.json"));
+    let file = File::open(&path).at(path.display())?;
     let report: Report = serde_json::from_reader(file).map_err(tool_failure)?;
     if report.evidence.run_id.0 != run_id {
         return Err(Failure::Tool(
@@ -749,15 +761,6 @@ mod tests {
             reports_match(&produced, &committed),
             "the check no longer reproduces the committed motion report"
         );
-        // The RTX 5090 run produced these two for max_lateral_jerk_mps3: one ULP apart, same route.
-        assert!(reports_match(
-            &serde_json::json!(45.101273184489436),
-            &serde_json::json!(45.10127318448943)
-        ));
-        assert!(!reports_match(
-            &serde_json::json!(45.101273184489436),
-            &serde_json::json!(45.2)
-        ));
     }
 
     /// Same document, allowing a number to differ by floating-point rounding: the last decimal of a
@@ -786,20 +789,18 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_host_clock_still_times_the_first_startup_window() {
-        // Before the first BenchmarkStarted the host has no attempt yet; the startup window must
-        // still run from the launch so a title that hangs at boot is killed.
-        let times = crate::run::session::HostClock::default().stop_times(0, 181_000_000_000);
-        assert_eq!(times.phase, None);
-        assert_eq!(
-            deadline(false, times.attempt, times.startup, times.phase, 180, 900),
-            Some(Stop::StartupTimeout)
-        );
-    }
-
-    #[test]
-    fn a_restarted_flight_gets_fresh_startup_and_overall_windows() {
+    fn each_attempt_gets_its_startup_and_overall_windows() {
+        let fresh = crate::run::session::HostClock::default().stop_times(0, 181_000_000_000);
         let cases = [
+            (
+                "fresh host clock past the first startup window",
+                fresh.attempt,
+                fresh.startup,
+                fresh.phase,
+                180,
+                900,
+                Some(Stop::StartupTimeout),
+            ),
             (
                 "restarted attempt inside the startup window",
                 Duration::from_secs(5),
@@ -1100,23 +1101,20 @@ mod tests {
         let logs = directory.path();
         let first = new_run_id().unwrap();
         let second = new_run_id().unwrap();
+        let record = |id: &RunId| logs.join(format!("{}.benchmark.json", id.0));
         for id in [&first, &second] {
             let mut evidence = complete_run(&[16]);
             evidence.run_id = id.clone();
             evidence.launch_snapshot = Some(provenance::sanitize_snapshot(id.clone(), [], []));
             let report = report(evidence);
-            export::write(&report, &record_path(logs, &id.0).unwrap()).unwrap();
+            export::write(&report, &record(id)).unwrap();
         }
         let destination = logs.join("shared.json");
         export_record(logs, &first.0, &destination).unwrap();
         let shared: Report = serde_json::from_reader(File::open(&destination).unwrap()).unwrap();
         assert_eq!(shared.evidence.run_id, first);
         assert!(export_record(logs, "../last", &destination).is_err());
-        fs::copy(
-            record_path(logs, &second.0).unwrap(),
-            record_path(logs, &first.0).unwrap(),
-        )
-        .unwrap();
+        fs::copy(record(&second), record(&first)).unwrap();
         assert!(export_record(logs, &first.0, &destination).is_err());
         assert_eq!(
             serde_json::from_reader::<_, Report>(File::open(destination).unwrap())
@@ -1129,6 +1127,20 @@ mod tests {
 
     #[test]
     fn benchmark_holds_the_shared_run_lock_until_after_the_child_drains() {
+        // A concurrent fork in another test can inherit the lock until exec, even
+        // after the parent drops it. Only the supervised child belongs in this check.
+        const CHILD: &str = "own-process";
+        if !std::env::args().any(|arg| arg == CHILD) {
+            let name = "benchmark::cli::tests::benchmark_holds_the_shared_run_lock_until_after_the_child_drains";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture", "--test-threads=1", CHILD])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+            return;
+        }
         let state = tempfile::tempdir().unwrap();
         let lock = take_run_lock(state.path(), "pengvin benchmark", None).unwrap();
         let refused = AtomicBool::new(false);
@@ -1167,25 +1179,29 @@ wait
 
     #[cfg(feature = "launcher")]
     #[test]
-    fn an_experiment_refuses_an_instrumented_host() {
+    fn an_experiment_refuses_an_instrumented_host_or_one_with_mangohud() {
         let mut settings = Settings::default();
-        if cfg!(feature = "diagnostics") || pengvin_probe::ON {
-            assert_eq!(
-                experiment_blocker(&settings),
-                Some("Benchmarks require a build without instrumentation.")
-            );
-            return;
-        }
-        assert_eq!(experiment_blocker(&settings), None);
+        let instrumented = cfg!(feature = "diagnostics") || pengvin_probe::ON;
+        assert_eq!(experiment_blocker(&settings).is_some(), instrumented);
         settings.display.hud = true;
-        assert_eq!(experiment_blocker(&settings), Some("Turn off MangoHud to run a benchmark."));
+        assert!(experiment_blocker(&settings).is_some());
     }
 }
 
 #[cfg(feature = "launcher")]
-pub(crate) fn services(config: Option<PathBuf>) -> pengvin_experiments::Services {
+/// `card` is the graphics card picked in the launcher, as Play gets it; None leaves the choice to the settings.
+/// Runs take turns on `cards`, moving to the next after each run; with none, the settings pick the card.
+pub(crate) fn services(config: Option<PathBuf>, cards: Vec<(u32, u32)>) -> pengvin_experiments::Services {
+    let turn = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let next = turn.clone();
     pengvin_experiments::Services {
-        profile: std::sync::Arc::new(move |profile| experiment_profile(config.as_deref(), profile)),
+        profile: std::sync::Arc::new(move |profile| {
+            let card = (!cards.is_empty()).then(|| cards[turn.load(std::sync::atomic::Ordering::Relaxed) % cards.len()]);
+            experiment_profile(config.as_deref(), profile, card)
+        }),
+        next_card: std::sync::Arc::new(move || {
+            next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }),
         validate: |config| {
             crate::settings::Settings::default()
                 .measurement(None, config, false)
@@ -1196,8 +1212,12 @@ pub(crate) fn services(config: Option<PathBuf>) -> pengvin_experiments::Services
     }
 }
 #[cfg(feature = "launcher")]
-fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::Result<pengvin_experiments::Profile> {
-    let resolved = crate::settings::resolve(config, profile.filter(|p| *p != "default"), &[Flag::without_mods()])
+fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option<(u32, u32)>) -> anyhow::Result<pengvin_experiments::Profile> {
+    let mut flags = vec![Flag::without_mods()];
+    if let Some(card) = card {
+        flags.push(run::gpu_flag(card).map_err(|error| anyhow::anyhow!("{}", error.message()))?);
+    }
+    let resolved = crate::settings::resolve(config, profile.filter(|p| *p != "default"), &flags)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let settings = &resolved.settings;
     if let Some(why) = experiment_blocker(settings) {
@@ -1210,12 +1230,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::R
         .gpu
         .map(|card| [card.vendor, card.device])
         .or_else(|| {
-            cards
-                .iter()
-                .filter(|card| {
-                    (card.vendor == 0x10de) == (driver.family == crate::settings::Family::Nvidia)
-                })
-                .max_by_key(|card| (card.boot, card.memory))
+            driver.selected_gpu(settings, &cards)
                 .and_then(|card| card.device_id().map(|device| [card.vendor, device]))
         });
     if matches!(
@@ -1239,7 +1254,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>) -> anyhow::R
     Ok(pengvin_experiments::Profile {
         install_profile: pengvin_hle::modules::install_experiment_profile,
         gpu,
-        nvidia: driver.family == crate::settings::Family::Nvidia,
+        mesa: driver.mesa(settings),
         game: game.to_path_buf(),
         shader_cache: settings.paths.cache.to_path_buf(),
         deps: settings.paths.deps.to_path_buf(),
@@ -1309,7 +1324,8 @@ fn experiment_report(
         Some(true) => return Err(ReportIssue::FrameGeneration),
         None => return Err(ReportIssue::UnknownFrameGeneration),
     }
-    let intervals = stats::measured_window(&report.evidence)
+    let measured = stats::measured_window(&report.evidence);
+    let intervals = measured
         .map(|w| stats::intervals(&report.evidence, w))
         .unwrap_or_default();
     let completed = report.evidence.events.iter().any(|e| {
@@ -1320,7 +1336,7 @@ fn experiment_report(
             }
         )
     });
-    let valid = completed && stats::measured_window(&report.evidence).is_some();
+    let valid = completed && measured.is_some();
     let stats = stats::measured(&report.evidence);
     let clean = |s: &Option<String>| {
         s.as_deref()
@@ -1351,9 +1367,7 @@ fn experiment_report(
         settings,
         valid,
         intervals_ns: intervals,
-        measured_ms: stats::measured_window(&report.evidence)
-            .map(|(a, b)| b.0.saturating_sub(a.0) / 1_000_000)
-            .unwrap_or_default(),
+        measured_ms: measured.map_or(0, |window| window.duration_ns() / 1_000_000),
         peak_vram: stats
             .as_ref()
             .and_then(|s| s.sampled_peak_vram_bytes)

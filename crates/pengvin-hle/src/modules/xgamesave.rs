@@ -10,6 +10,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use pengvin_probe::{Condvar, Mutex};
+use pengvin_runtime::mods::api::saves::{SAVE_ABSENT, SAVE_FAILED};
+use pengvin_runtime::mods::saves::{self as mod_saves, SaveWatchers};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -148,6 +150,465 @@ fn container_dir(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{readable}~{hash:016x}"))
 }
 
+const ACTIVE: &str = "active";
+
+/// Beside the save folder, never in it: a folder there that is not a save is taken for one in the old layout.
+fn playthroughs(root: &Path) -> PathBuf {
+    let mut name = root.file_name().unwrap_or_default().to_os_string();
+    name.push(".playthroughs");
+    root.with_file_name(name)
+}
+
+/// Where the active playthrough keeps its story saves: the save folder itself for the first one.
+fn story_root(root: &Path) -> PathBuf {
+    let all = playthroughs(root);
+    match std::fs::read_to_string(all.join(ACTIVE)) {
+        Ok(name) if !name.trim().is_empty() => all.join(file_name(name.trim())),
+        _ => root.to_path_buf(),
+    }
+}
+
+/// The autosave: on a playthrough's first page, whichever page is shown.
+const AUTOSAVE: &str = "SARC0015";
+/// The title's manual story slots on each page, SARC0000 to SARC0014.
+pub const PAGE_SLOTS: u32 = 15;
+
+/// A playthrough's pages past the first: numbered folders in a dotted folder that neither the save listing nor the
+/// playthrough list reads, and that a playthrough's rename moves with it. Main's sits beside the save folder.
+fn pages_dir(root: &Path, story: &Path) -> PathBuf {
+    if story == root { playthroughs(root).join(".main-pages") } else { story.join(".pages") }
+}
+
+/// Where page `page` of the playthrough whose first page is `story` keeps its manual saves.
+fn page_dir(root: &Path, story: &Path, page: u32) -> PathBuf {
+    if page <= 1 { story.to_path_buf() } else { pages_dir(root, story).join(page.to_string()) }
+}
+
+/// The playthrough's last page: its pages are 1 to this.
+fn page_count(root: &Path, story: &Path) -> u32 {
+    std::fs::read_dir(pages_dir(root, story))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// The page the title's Save and Load menus show.
+fn active_page(root: &Path, story: &Path) -> u32 {
+    let page = std::fs::read_to_string(pages_dir(root, story).join(ACTIVE)).ok().and_then(|p| p.trim().parse().ok());
+    page.unwrap_or(1).clamp(1, page_count(root, story))
+}
+
+/// The folder container `name` lives under: the autosave follows the active playthrough, its manual saves the page
+/// shown, and the rest stay shared.
+fn home(root: &Path, name: &str) -> PathBuf {
+    if !story_save(name) {
+        return root.to_path_buf();
+    }
+    let story = story_root(root);
+    if name == AUTOSAVE { story } else { page_dir(root, &story, active_page(root, &story)) }
+}
+
+/// The containers the title sees: the shared ones, the active playthrough's autosave, and its page's manual saves.
+fn listing(root: &Path) -> Vec<(String, PathBuf)> {
+    let story = story_root(root);
+    let page = page_dir(root, &story, active_page(root, &story));
+    let mut out: Vec<_> = containers(root)
+        .into_iter()
+        .filter(|(n, _)| !story_save(n))
+        .chain(containers(&story).into_iter().filter(|(n, _)| n == AUTOSAVE))
+        .chain(containers(&page).into_iter().filter(|(n, _)| story_save(n) && n != AUTOSAVE))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The save folder the title opened last, for the menus.
+static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The names file of the story saves in `dir`.
+fn names_in(root: &Path, story: &Path) -> PathBuf {
+    if story == root {
+        playthroughs(root).join(NAMES)
+    } else {
+        story.join(NAMES)
+    }
+}
+
+/// A story save of the active playthrough, as its Load row shows it.
+pub struct StorySave {
+    pub slot: String,
+    /// The title's label, without the progress it adds.
+    pub label: String,
+    /// Seconds since 1970 (UTC) when it was saved.
+    pub saved: i64,
+    /// The player's name for it.
+    pub name: Option<String>,
+    /// The page of the playthrough it is on, from 1; the autosave is on the first.
+    pub page: u32,
+}
+
+/// The header's label (UTF-16 LE, NUL-padded) and save time.
+fn header_facts(header: &[u8]) -> Option<(String, i64)> {
+    let saved = i64::from_le_bytes(header.get(0x10..0x18)?.try_into().ok()?);
+    let units: Vec<u16> = header
+        .get(0x24..0x128)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&u| u != 0)
+        .collect();
+    Some((String::from_utf16_lossy(&units), saved))
+}
+
+/// The active playthrough's story saves on every page, newest first, once the title has opened its save folder.
+pub fn story_saves() -> Vec<StorySave> {
+    let Some(root) = root() else {
+        return Vec::new();
+    };
+    let story = story_root(&root);
+    every_page(&root, &story)
+}
+
+/// The story saves of the playthrough at `index` of [`playthroughs_list`] on every page, newest first.
+pub fn story_saves_of(index: usize) -> Vec<StorySave> {
+    let Some(root) = root() else {
+        return Vec::new();
+    };
+    story_dir(&root, &playthroughs_in(&root), index).map_or_else(Vec::new, |story| every_page(&root, &story))
+}
+
+/// The first page of the playthrough at `index` of `list`: the save folder itself for the first.
+fn story_dir(root: &Path, list: &[Playthrough], index: usize) -> Option<PathBuf> {
+    match index {
+        0 => Some(root.to_path_buf()),
+        _ => list.get(index).map(|p| playthroughs(root).join(file_name(&p.name))),
+    }
+}
+
+fn every_page(root: &Path, story: &Path) -> Vec<StorySave> {
+    let mut saves: Vec<StorySave> = (1..=page_count(root, story))
+        .flat_map(|page| {
+            let on_page = saves_in(root, &page_dir(root, story, page), page);
+            on_page.into_iter().filter(move |s| page == 1 || s.slot != AUTOSAVE)
+        })
+        .collect();
+    saves.sort_by_key(|s| std::cmp::Reverse(s.saved));
+    saves
+}
+
+/// The active playthrough's page shown in the title's menus, and how many pages it has.
+pub fn pages() -> (u32, u32) {
+    let Some(root) = root() else {
+        return (1, 1);
+    };
+    let story = story_root(&root);
+    (active_page(&root, &story), page_count(&root, &story))
+}
+
+/// Shows page `page` of the active playthrough in the title's Save and Load menus.
+pub fn switch_page(page: u32) -> std::io::Result<()> {
+    let root = root().ok_or(std::io::ErrorKind::NotFound)?;
+    let story = story_root(&root);
+    if !(1..=page_count(&root, &story)).contains(&page) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let _saves = saves_lock();
+    write_whole(&pages_dir(&root, &story).join(ACTIVE), &page.to_string())
+}
+
+/// Adds a page after the last one and shows it.
+pub fn new_page() -> std::io::Result<u32> {
+    let root = root().ok_or(std::io::ErrorKind::NotFound)?;
+    let story = story_root(&root);
+    let page = page_count(&root, &story) + 1;
+    std::fs::create_dir_all(page_dir(&root, &story, page))?;
+    switch_page(page)?;
+    Ok(page)
+}
+
+/// The first manual slot without a save on the page shown.
+pub fn free_slot() -> Option<String> {
+    let root = root()?;
+    let story = story_root(&root);
+    let page = page_dir(&root, &story, active_page(&root, &story));
+    let _saves = saves_lock();
+    let taken: Vec<String> = containers(&page).into_iter().map(|(n, _)| n).collect();
+    (0..PAGE_SLOTS).map(|n| format!("SARC{n:04}")).find(|slot| !taken.contains(slot))
+}
+
+/// The `slot<TAB>name` line of `names` for `slot`.
+fn name_in(names: &str, slot: &str) -> Option<String> {
+    names.lines().find_map(|l| {
+        let (s, n) = l.split_once('\t')?;
+        (s == slot && !n.trim().is_empty()).then(|| n.trim().to_owned())
+    })
+}
+
+fn saves_in(root: &Path, dir: &Path, page: u32) -> Vec<StorySave> {
+    let names = std::fs::read_to_string(names_in(root, dir)).unwrap_or_default();
+    let name_of = |slot: &str| name_in(&names, slot);
+    let _saves = saves_lock();
+    let mut saves: Vec<StorySave> = containers(dir)
+        .into_iter()
+        .filter(|(slot, _)| story_save(slot))
+        .filter_map(|(slot, dir)| {
+            let v = current_named(&dir, &slot).ok().flatten()?;
+            let i = v.blobs.iter().position(|b| b == "Save Game Header")?;
+            let (label, saved) = header_facts(&std::fs::read(v.blob(i)).ok()?)?;
+            let name = name_of(&slot);
+            Some(StorySave { slot, label, saved, name, page })
+        })
+        .collect();
+    saves.sort_by_key(|s| std::cmp::Reverse(s.saved));
+    saves
+}
+
+/// A set of story saves the player keeps apart: the save folder's own first, then each made in the menu.
+pub struct Playthrough {
+    pub name: String,
+    pub active: bool,
+}
+
+const MAIN_NAME: &str = "main-name";
+const NAMES: &str = "names";
+
+fn root() -> Option<PathBuf> {
+    ROOT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn active_name(root: &Path) -> Option<String> {
+    let name = std::fs::read_to_string(playthroughs(root).join(ACTIVE)).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Written whole beside `path` first, so a crash leaves the old file or the new one.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let staged = path.with_extension("new");
+    std::fs::write(&staged, text)?;
+    std::fs::rename(staged, path)
+}
+
+/// Every playthrough, the save folder's own first; none until the title has opened its save folder.
+pub fn playthroughs_list() -> Vec<Playthrough> {
+    root().map_or_else(Vec::new, |root| playthroughs_in(&root))
+}
+
+fn playthroughs_in(root: &Path) -> Vec<Playthrough> {
+    let all = playthroughs(root);
+    let active = active_name(root);
+    let main = std::fs::read_to_string(all.join(MAIN_NAME))
+        .ok()
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Main".to_owned());
+    let mut others: Vec<String> = std::fs::read_dir(&all)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| decode(&e.file_name().to_string_lossy()))
+        .collect();
+    others.sort_by_key(|n| n.to_lowercase());
+    std::iter::once(Playthrough { name: main, active: active.is_none() })
+        .chain(others.into_iter().map(|name| {
+            let active = active.as_deref() == Some(name.as_str());
+            Playthrough { name, active }
+        }))
+        .collect()
+}
+
+/// Makes the playthrough at `index` of [`playthroughs_list`] the one the title saves to and loads from.
+pub fn switch_playthrough(index: usize) -> std::io::Result<()> {
+    switch_in(&root().ok_or(std::io::ErrorKind::NotFound)?, index)
+}
+
+fn switch_in(root: &Path, index: usize) -> std::io::Result<()> {
+    let list = playthroughs_in(root);
+    let chosen = list.get(index).ok_or(std::io::ErrorKind::NotFound)?;
+    let _saves = saves_lock();
+    let active = playthroughs(root).join(ACTIVE);
+    if index == 0 {
+        match std::fs::remove_file(active) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        write_whole(&active, &chosen.name)
+    }
+}
+
+/// The story saves written since launch.
+static STORY_SAVES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many story saves have been written since launch.
+pub fn story_saves_made() -> u64 {
+    STORY_SAVES_MADE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Set once the launch has made the playthrough with the newest save the active one.
+static CONTINUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes the playthrough with the newest story save of all the active one, showing that save's page, so the title's
+/// own pick of its newest save is that one: an empty playthrough left active would start the story over. Gives the
+/// playthrough's index and the save's slot, or none when no playthrough has a story save.
+fn continue_in(root: &Path) -> std::io::Result<Option<(usize, String)>> {
+    let list = playthroughs_in(root);
+    let newest = (0..list.len())
+        .filter_map(|i| {
+            let story = story_dir(root, &list, i)?;
+            let save = every_page(root, &story).into_iter().next()?;
+            Some((i, story, save))
+        })
+        .max_by_key(|(_, _, save)| save.saved);
+    let Some((index, story, save)) = newest else {
+        return Ok(None);
+    };
+    switch_in(root, index)?;
+    // The autosave shows on every page.
+    if save.slot != AUTOSAVE {
+        let _saves = saves_lock();
+        write_whole(&pages_dir(root, &story).join(ACTIVE), &save.page.to_string())?;
+    }
+    Ok(Some((index, save.slot)))
+}
+
+/// A name the player may give a playthrough or a save.
+fn usable(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && name.len() <= 64 && !name.contains(['\n', '\r', '\t'])).then_some(name)
+}
+
+/// The files the playthroughs folder keeps beside the playthroughs' own folders.
+const KEPT_BESIDE: [&str; 3] = [ACTIVE, NAMES, MAIN_NAME];
+
+/// A name the player may give a playthrough: a usable one whose folder is none of the files kept beside it.
+fn playthrough_name(name: &str) -> Option<&str> {
+    usable(name).filter(|name| !KEPT_BESIDE.iter().any(|kept| file_name(name).eq_ignore_ascii_case(kept)))
+}
+
+/// The index of the playthrough named `name` in [`playthroughs_list`].
+fn index_of(root: &Path, name: &str) -> std::io::Result<usize> {
+    playthroughs_in(root).iter().position(|p| p.name == name).ok_or_else(|| std::io::ErrorKind::NotFound.into())
+}
+
+/// Makes an empty playthrough named `name` and gives its index. The title keeps saving to the active one.
+pub fn new_playthrough(name: &str) -> std::io::Result<usize> {
+    new_playthrough_in(&root().ok_or(std::io::ErrorKind::NotFound)?, name)
+}
+
+fn new_playthrough_in(root: &Path, name: &str) -> std::io::Result<usize> {
+    let name = playthrough_name(name).ok_or(std::io::ErrorKind::InvalidInput)?;
+    if playthroughs_in(root).iter().any(|p| p.name.eq_ignore_ascii_case(name)) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    {
+        let _saves = saves_lock();
+        std::fs::create_dir_all(playthroughs(root).join(file_name(name)))?;
+    }
+    index_of(root, name)
+}
+
+/// Renames the playthrough at `index` of [`playthroughs_list`] and gives its index under the new name.
+pub fn rename_playthrough(index: usize, name: &str) -> std::io::Result<usize> {
+    rename_playthrough_in(&root().ok_or(std::io::ErrorKind::NotFound)?, index, name)
+}
+
+fn rename_playthrough_in(root: &Path, index: usize, name: &str) -> std::io::Result<usize> {
+    let name = playthrough_name(name).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let list = playthroughs_in(root);
+    let renamed = list.get(index).ok_or(std::io::ErrorKind::NotFound)?;
+    if list.iter().enumerate().any(|(i, p)| i != index && p.name.eq_ignore_ascii_case(name)) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    {
+        let _saves = saves_lock();
+        let all = playthroughs(root);
+        if index == 0 {
+            write_whole(&all.join(MAIN_NAME), name)?;
+        } else {
+            std::fs::rename(all.join(file_name(&renamed.name)), all.join(file_name(name)))?;
+            if renamed.active {
+                write_whole(&all.join(ACTIVE), name)?;
+            }
+        }
+    }
+    index_of(root, name)
+}
+
+/// Gives story save `slot` on page `page` of the playthrough at `index` the player's `name`; an empty one gives it
+/// back the title's.
+pub fn name_save(index: usize, page: u32, slot: &str, name: &str) -> std::io::Result<()> {
+    let root = root().ok_or(std::io::ErrorKind::NotFound)?;
+    if !story_save(slot) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let name = name.trim();
+    if !name.is_empty() && usable(name).is_none() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let story = story_dir(&root, &playthroughs_in(&root), index).ok_or(std::io::ErrorKind::NotFound)?;
+    let _saves = saves_lock();
+    let dir = if slot == AUTOSAVE { story } else { page_dir(&root, &story, page) };
+    let file = names_in(&root, &dir);
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    write_whole(&file, &renamed(&old, slot, name))
+}
+
+/// Where the playthrough whose first page is `story` keeps the saves the player deleted: a dotted folder no listing
+/// reads, so a deleted save can still be put back by hand. Main's sits beside the save folder.
+fn deleted_dir(root: &Path, story: &Path) -> PathBuf {
+    if story == root { playthroughs(root).join(".main-deleted") } else { story.join(".deleted") }
+}
+
+/// Takes story save `slot` on page `page` of the playthrough at `index` off every list: its folder moves to the
+/// playthrough's deleted saves, and its name goes.
+pub fn delete_save(index: usize, page: u32, slot: &str) -> std::io::Result<()> {
+    delete_in(&root().ok_or(std::io::ErrorKind::NotFound)?, index, page, slot)
+}
+
+fn delete_in(root: &Path, index: usize, page: u32, slot: &str) -> std::io::Result<()> {
+    if !story_save(slot) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let story = story_dir(root, &playthroughs_in(root), index).ok_or(std::io::ErrorKind::NotFound)?;
+    let _saves = saves_lock();
+    let dir = if slot == AUTOSAVE { story.clone() } else { page_dir(root, &story, page) };
+    let (_, folder) = containers(&dir).into_iter().find(|(n, _)| n == slot).ok_or(std::io::ErrorKind::NotFound)?;
+    let bin = deleted_dir(root, &story);
+    std::fs::create_dir_all(&bin)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let file = folder.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_string_lossy().into_owned();
+    std::fs::rename(&folder, bin.join(format!("{stamp}-page{page}-{file}")))?;
+    let names = names_in(root, &dir);
+    if let Ok(old) = std::fs::read_to_string(&names) {
+        write_whole(&names, &renamed(&old, slot, ""))?;
+    }
+    Ok(())
+}
+
+/// `names` with `slot`'s line replaced by `name`, or dropped for an empty one.
+fn renamed(names: &str, slot: &str, name: &str) -> String {
+    let mut out: String = names
+        .lines()
+        .filter(|l| l.split_once('\t').is_none_or(|(s, _)| s != slot))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    if !name.is_empty() {
+        out.push_str(&format!("{slot}\t{name}\n"));
+    }
+    out
+}
+
 fn story_save(name: &str) -> bool {
     name.strip_prefix("SARC")
         .is_some_and(|id| id.len() == 4 && id.bytes().all(|b| b.is_ascii_digit()))
@@ -215,14 +676,10 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
-/// Metadata alone does not show a blob held without sharing on Windows; the open is the check, and the test seam fails it as a sharing denial would.
+/// Metadata alone does not show a blob held without sharing on Windows; the open is the check.
 fn blob_readable(path: &Path) -> std::io::Result<bool> {
     if !std::fs::metadata(path)?.is_file() {
         return Ok(false);
-    }
-    #[cfg(test)]
-    if tests::OPEN_FAILS.with(std::cell::Cell::get) {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     std::fs::File::open(path)?;
     Ok(true)
@@ -421,7 +878,7 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
 }
 
 fn used_bytes(root: &Path) -> u64 {
-    containers(root)
+    listing(root)
         .iter()
         .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
         .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
@@ -433,11 +890,14 @@ struct Provider {
 }
 struct Container {
     name: String,
+    /// The provider's save folder: a playthrough's or a page's container sits deeper in it.
+    root: PathBuf,
     dir: PathBuf,
 }
 #[derive(Clone)]
 struct Update {
     name: String,
+    root: PathBuf,
     dir: PathBuf,
     display: Option<String>,
     changes: Vec<(String, Option<Arc<[u8]>>)>,
@@ -468,8 +928,18 @@ impl Provider {
             tracing::warn!(dir = %root.display(), %e, "the save folder could not be made");
             NO_ACCESS
         })?;
-        let _saves = saves_lock();
+        let saves = saves_lock();
         containers(&root);
+        *ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(root.clone());
+        drop(saves);
+        mod_saves::serve_read_now(read_now);
+        // Once a launch, before the title lists a save: Start on the boot screen loads the newest save it sees.
+        if !CONTINUED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            match continue_in(&root) {
+                Ok(newest) => tracing::info!(?newest, "the launch continues from the newest story save"),
+                Err(e) => tracing::warn!(%e, "the launch's playthrough could not be set"),
+            }
+        }
         Ok(Provider { root })
     }
 
@@ -481,7 +951,8 @@ impl Provider {
     fn container(&self, name: &str) -> Container {
         Container {
             name: name.to_owned(),
-            dir: container_dir(&self.root, name),
+            root: self.root.clone(),
+            dir: container_dir(&home(&self.root, name), name),
         }
     }
 }
@@ -554,9 +1025,9 @@ impl Update {
                 .filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
             changed.map(|(_, size)| size).sum()
         });
-        let root = self.dir.parent().unwrap_or(&self.dir);
-        let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+        // What the title sees counts toward its quota, as `remaining` tells it.
+        let free = storage::disk_free(&self.root);
+        if let Some(hr) = no_room(written as u64, replaced, used_bytes(&self.root), free) {
             return hr;
         }
         let display = self.display.as_deref();
@@ -566,7 +1037,9 @@ impl Update {
             return io_error(&self.dir, &e);
         }
         if story_save(&self.name) {
-            pengvin_loader::mods::emit_host_event("pengvin:story_save_committed", b"");
+            STORY_SAVES_MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            pengvin_runtime::mods::emit_host_event("pengvin:story_save_committed", b"");
+            super::bink::story_saved();
         }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
@@ -579,7 +1052,7 @@ impl Update {
 
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
-    let dir = container_dir(root, name);
+    let dir = container_dir(&home(root, name), name);
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
@@ -597,16 +1070,45 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 }
 
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    read_version(c, names, false).map(|(blobs, _)| blobs)
+}
+
+/// Every blob of a version, open: files are never changed in place, so they read as the version
+/// was even once a later save removes it. `None` for one that did not open.
+struct Kept(Vec<(String, Option<std::fs::File>)>);
+
+impl Kept {
+    fn read(&self, name: &str, out: &mut [u8]) -> i64 {
+        use std::os::unix::fs::FileExt as _;
+        let Some((_, file)) = self.0.iter().find(|(n, _)| n == name) else {
+            return SAVE_ABSENT;
+        };
+        let mut data = Vec::new();
+        let whole = file.as_ref().and_then(|f| {
+            data.resize(usize::try_from(f.metadata().ok()?.len()).ok()?, 0);
+            f.read_exact_at(&mut data, 0).ok()
+        });
+        match whole {
+            Some(()) => mod_saves::copy_out(&data, out),
+            None => SAVE_FAILED,
+        }
+    }
+}
+
+/// The title's read, and with `keep` the version it read, kept open.
+type Blobs = Vec<(String, Vec<u8>)>;
+
+fn read_version(c: &Container, names: Option<Vec<String>>, keep: bool) -> Result<(Blobs, Kept), HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))
         .and_then(|v| v.ok_or(BLOB_NOT_FOUND))?;
-    let names = names.unwrap_or_else(|| version.blobs.clone());
+    let names = names.unwrap_or_else(|| version.blobs.iter().filter(|n| !mod_saves::is_mods(n)).cloned().collect());
     if story_save(&c.name) && names.iter().any(|name| name == "Save Game Data") {
         tracing::info!(slot = %c.name, "game save: reading story data");
-        pengvin_loader::script_hook::story_save_loaded();
+        pengvin_runtime::script_hook::story_save_loaded();
     }
-    names
+    let blobs = names
         .into_iter()
         .map(|name| {
             version
@@ -617,7 +1119,88 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
                 .and_then(|i| std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e)))
                 .map(|data| (name, data))
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    let kept = keep.then(|| {
+        let all = version.blobs.iter().enumerate();
+        all.map(|(i, n)| (n.clone(), std::fs::File::open(version.blob(i)).ok())).collect()
+    });
+    Ok((blobs, Kept(kept.unwrap_or_default())))
+}
+
+/// The title's read of `c`: watching mods hear of it before, and after it can read their blobs
+/// as it found them.
+fn read_watched(
+    c: &Container,
+    names: Option<Vec<String>>,
+    watchers: &SaveWatchers,
+) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    if !watchers.any() {
+        return read(c, names);
+    }
+    watchers.read_begins(&c.name);
+    let asked = names.clone();
+    let (blobs, kept) = read_version(c, names, true)?;
+    // A read asking for no names asks for every blob of the version.
+    let asked = |name: &str| match &asked {
+        Some(asked) => asked.iter().any(|n| n == name),
+        None => !mod_saves::is_mods(name) && kept.0.iter().any(|(n, _)| n == name),
+    };
+    watchers.read_done(&c.name, &asked, &|name, out| kept.read(name, out));
+    Ok(blobs)
+}
+
+/// One blob of the stored container `name` in `dir`, read now, as a mod reads it.
+fn read_stored(dir: &Path, name: &str, blob: &str, out: &mut [u8]) -> i64 {
+    let data = {
+        let _saves = saves_lock();
+        let version = match current_named(dir, name) {
+            Ok(Some(version)) => version,
+            Ok(None) => return SAVE_ABSENT,
+            Err(_) => return SAVE_FAILED,
+        };
+        let Some(i) = version.blobs.iter().position(|b| b == blob) else {
+            return SAVE_ABSENT;
+        };
+        std::fs::read(version.blob(i))
+    };
+    data.map_or(SAVE_FAILED, |data| mod_saves::copy_out(&data, out))
+}
+
+/// A mod's read of the stored container `container` in the save folder `root`, outside the title's reads.
+fn read_now_in(root: &Path, container: &str, blob: &str, out: &mut [u8]) -> i64 {
+    if !valid_container(container) {
+        return SAVE_FAILED;
+    }
+    read_stored(&container_dir(&home(root, container), container), container, blob, out)
+}
+
+fn read_now(container: &str, blob: &str, out: &mut [u8]) -> i64 {
+    let root = ROOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    root.map_or(SAVE_FAILED, |root| read_now_in(&root, container, blob, out))
+}
+
+/// Watching mods' writes and erases join the title's update as it is submitted. Whether any mod
+/// watched.
+fn join_watchers(update: &mut Update, watchers: &SaveWatchers) -> bool {
+    if !watchers.any() {
+        return false;
+    }
+    let title_writes = |name: &str| update.changes.iter().any(|(n, _)| n == name);
+    let stored = |blob: &str, out: &mut [u8]| read_stored(&update.dir, &update.name, blob, out);
+    let joined = watchers.write(&update.name, &title_writes, &stored);
+    update.changes.extend(joined.into_iter().map(|(name, data)| (name, data.map(Arc::from))));
+    true
+}
+
+/// The title submits `update`: watching mods join it, `submit` hands it on, and they hear whether
+/// it was accepted.
+fn submit_watched(mut update: Update, watchers: &SaveWatchers, submit: impl FnOnce(Update) -> HRESULT) -> HRESULT {
+    let watched = join_watchers(&mut update, watchers).then(|| update.name.clone());
+    let hr = submit(update);
+    if let Some(name) = watched {
+        watchers.write_done(&name, hr >= 0);
+    }
+    hr
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -678,7 +1261,7 @@ fn report(
 ) {
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
         let _saves = saves_lock();
-        containers(root)
+        listing(root)
             .into_iter()
             .filter(|(name, _)| keep(name))
             .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
@@ -688,8 +1271,8 @@ fn report(
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
-                let count = v.blobs.len() as u32;
+                let titles = v.sizes().into_iter().filter(|(n, _)| !mod_saves::is_mods(n));
+                let (count, size) = titles.fold((0, 0), |(c, t), (_, s)| (c + 1, t + s));
                 (cstring(&v.name), cstring(&v.display), count, size, modified)
             })
             .collect()
@@ -842,7 +1425,8 @@ extern "win64" fn enumerate_blobs(
         let version = current_named(&c.dir, &c.name).ok().flatten();
         version.map(|v| v.sizes()).unwrap_or_default()
     };
-    for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+    let titles = blobs.into_iter().filter(|(n, _)| !mod_saves::is_mods(n));
+    for (name, size) in titles.filter(|(n, _)| n.starts_with(&prefix)) {
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
@@ -868,7 +1452,7 @@ extern "win64" fn read_blobs(
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
-    let blobs = match read(c, names(blob_names, wanted)) {
+    let blobs = match read_watched(c, names(blob_names, wanted), mod_saves::watchers()) {
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
@@ -890,7 +1474,7 @@ extern "win64" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => read_watched(c, names(blob_names, count), mod_saves::watchers()).map(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
@@ -944,6 +1528,7 @@ extern "win64" fn create_update(
         out,
         give(Update {
             name: c.name.clone(),
+            root: c.root.clone(),
             dir: c.dir.clone(),
             display: text(display),
             changes: Vec::new(),
@@ -997,27 +1582,29 @@ extern "win64" fn submit_async(_: This, update: *const Update, block: *mut Async
     let Some(update) = get(update).cloned() else {
         return xasync::finished(block, identity, E_INVALIDARG);
     };
-    if story_save(&update.name) && pengvin_loader::script_hook::story_saves_held() {
+    if story_save(&update.name) && pengvin_runtime::script_hook::story_saves_held() {
         tracing::info!(
             container = %update.name,
             "game save: a story save made before the benchmark put the player back is not written"
         );
         return xasync::finished(block, identity, S_OK);
     }
-    let Some(deferral) = pengvin_win32::psm::defer_exit() else {
-        return xasync::E_ABORT;
-    };
-    let call = match xasync::PendingCommit::begin(block, identity) {
-        Ok(call) => call,
-        Err(hr) => return hr,
-    };
-    PendingSave {
-        call,
-        update,
-        deferral,
-    }
-    .enqueue();
-    S_OK
+    submit_watched(update, mod_saves::watchers(), |update| {
+        let Some(deferral) = pengvin_win32::psm::defer_exit() else {
+            return xasync::E_ABORT;
+        };
+        let call = match xasync::PendingCommit::begin(block, identity) {
+            Ok(call) => call,
+            Err(hr) => return hr,
+        };
+        PendingSave {
+            call,
+            update,
+            deferral,
+        }
+        .enqueue();
+        S_OK
+    })
 }
 extern "win64" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1090,7 +1677,6 @@ mod tests {
     thread_local! {
         pub(super) static LINK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static LINKS_FAILED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-        pub(super) static OPEN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn child_arg(marker: &str) -> Option<String> {
@@ -1113,6 +1699,7 @@ mod tests {
     fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
         Update {
             name: "Slot".into(),
+            root: root.into(),
             dir: container_dir(root, "Slot"),
             display: Some(display.into()),
             changes: changes
@@ -1263,6 +1850,7 @@ mod tests {
             let c = p.container(container);
             let u = Update {
                 name: c.name.clone(),
+                root: c.root.clone(),
                 dir: c.dir.clone(),
                 display: None,
                 changes: blobs
@@ -1638,44 +2226,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_check_of_a_newer_version_removes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(
-            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
-            S_OK
-        );
-        let slot = container_dir(root, "Slot");
-        let v2 = slot.join("v2");
-        std::fs::create_dir(&v2).unwrap();
-        std::fs::write(v2.join(MANIFEST), manifest("Slot", "two", &["a", "b"])).unwrap();
-        std::fs::write(v2.join("0"), b"new a").unwrap();
-        std::fs::copy(slot.join("v1/1"), v2.join("1")).unwrap();
-        let c = Provider { root: root.into() }.container("Slot");
-        OPEN_FAILS.with(|f| f.set(true));
-        let listed = containers(root);
-        let read_failed = read(&c, None).err();
-        let update_failed = update(root, "three", &[("a", Some("newer a"))]);
-        OPEN_FAILS.with(|f| f.set(false));
-        assert!(
-            listed.is_empty(),
-            "a failed check still listed the container"
-        );
-        assert_eq!(read_failed, Some(NO_ACCESS));
-        assert_ne!(update_failed, S_OK);
-        assert!(slot.join("v1").is_dir(), "v1 was removed");
-        assert!(slot.join("v2").is_dir(), "v2 was removed");
-        assert!(!slot.join("v3").exists(), "an update was committed");
-        assert_eq!(
-            state(root),
-            Some((
-                "two".into(),
-                vec![("a".into(), "new a".into()), ("b".into(), "old b".into())]
-            ))
-        );
-    }
-
-    #[test]
     fn all_versions_incomplete_are_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1807,8 +2357,11 @@ mod tests {
         let listed = containers(root);
         let c = Provider { root: root.into() }.container("Slot");
         let read_failed = read(&c, None).err();
+        let update_failed = update(root, "three", &[("a", Some("newer a"))]);
         assert!(slot.join("v1").is_dir(), "v1 was removed while v2 was held");
         set_mode(&slot.join("v2/1"), 0o644);
+        assert_ne!(update_failed, S_OK);
+        assert!(!slot.join("v3").exists(), "an update was committed");
         assert!(listed.is_empty(), "a held blob still listed the container");
         assert_eq!(read_failed, Some(NO_ACCESS));
         assert_eq!(
@@ -1841,6 +2394,354 @@ mod tests {
         for (name, at) in &found {
             let kept = [1, 2, 3].map(|n| at.join(format!("v{n}")).exists());
             assert_eq!(kept, [false, false, true], "{name}");
+        }
+    }
+
+    fn save(root: &Path, name: &str, data: &str) {
+        let dir = Provider { root: root.into() }.container(name).dir;
+        let changes = vec![("Save Game Data".to_owned(), Some(Arc::from(data.as_bytes())))];
+        let update = Update { name: name.into(), root: root.into(), dir, display: None, changes };
+        assert_eq!(update.commit(saves_lock()), S_OK, "{name}");
+    }
+
+    #[test]
+    fn a_playthrough_keeps_its_story_saves_apart_and_shares_the_rest() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = Provider::open(saves.path(), Some("scid")).unwrap().root;
+        let seen = |root: &Path| listing(root).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        let pick = |name: Option<&str>| match name {
+            Some(name) => write_whole(&playthroughs(&root).join(ACTIVE), name).unwrap(),
+            None => std::fs::remove_file(playthroughs(&root).join(ACTIVE)).unwrap(),
+        };
+        save(&root, "SARC0000", "first");
+        save(&root, "Player", "shared");
+        pick(Some("Second Run"));
+        save(&root, "SARC0001", "second");
+        assert_eq!(seen(&root), ["Player", "SARC0001"]);
+
+        // Opening the save folder again must not take the playthrough for an old-layout save and remove it.
+        Provider::open(saves.path(), Some("scid")).unwrap();
+        pick(None);
+        assert_eq!(seen(&root), ["Player", "SARC0000"]);
+        pick(Some("Second Run"));
+        assert_eq!(seen(&root), ["Player", "SARC0001"]);
+    }
+
+    #[test]
+    fn a_page_shows_its_own_manual_saves_beside_the_one_autosave() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = Provider::open(saves.path(), Some("scid")).unwrap().root;
+        let seen = || listing(&root).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        let show = |page: u32| write_whole(&pages_dir(&root, &root).join(ACTIVE), &page.to_string()).unwrap();
+        save(&root, "SARC0000", "page one");
+        save(&root, AUTOSAVE, "auto");
+        std::fs::create_dir_all(page_dir(&root, &root, 2)).unwrap();
+        assert_eq!(page_count(&root, &root), 2);
+        show(2);
+        assert_eq!(seen(), [AUTOSAVE], "a new page has only the autosave");
+        save(&root, "SARC0000", "page two");
+        save(&root, AUTOSAVE, "auto again");
+        assert_eq!(seen(), ["SARC0000", AUTOSAVE]);
+        show(1);
+        let data = |name: &str| {
+            let dir = listing(&root).into_iter().find(|(n, _)| n == name).unwrap().1;
+            let v = current_named(&dir, name).unwrap().unwrap();
+            std::fs::read_to_string(v.blob(0)).unwrap()
+        };
+        assert_eq!(data("SARC0000"), "page one", "each page keeps its own slot 0");
+        assert_eq!(data(AUTOSAVE), "auto again", "the autosave is one for every page");
+        show(9);
+        assert_eq!(active_page(&root, &root), 2, "a page past the last shows the last");
+    }
+
+    #[test]
+    fn a_deleted_save_leaves_every_list_but_is_kept_aside() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = Provider::open(saves.path(), Some("scid")).unwrap().root;
+        save(&root, "SARC0000", "keep");
+        save(&root, "SARC0001", "drop");
+        write_whole(&names_in(&root, &root), "SARC0001\tGone\nSARC0000\tStays\n").unwrap();
+        delete_in(&root, 0, 1, "SARC0001").unwrap();
+        let seen: Vec<_> = listing(&root).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(seen, ["SARC0000"]);
+        assert_eq!(std::fs::read_to_string(names_in(&root, &root)).unwrap(), "SARC0000\tStays\n");
+        assert_eq!(std::fs::read_dir(deleted_dir(&root, &root)).unwrap().count(), 1, "the save is kept aside");
+        assert!(delete_in(&root, 0, 1, "SARC0001").is_err(), "nothing left to delete");
+    }
+
+    /// A story save in the active playthrough, saved at `saved`.
+    fn story(root: &Path, slot: &str, saved: i64) {
+        let mut header = vec![0u8; 296];
+        header[0x10..0x18].copy_from_slice(&saved.to_le_bytes());
+        header[0x24] = b'A';
+        let dir = Provider { root: root.into() }.container(slot).dir;
+        let changes = vec![
+            ("Save Game Header".to_owned(), Some(Arc::from(header.as_slice()))),
+            ("Save Game Data".to_owned(), Some(Arc::from(&b"data"[..]))),
+        ];
+        let update = Update { name: slot.into(), root: root.into(), dir, display: None, changes };
+        assert_eq!(update.commit(saves_lock()), S_OK, "{slot}");
+    }
+
+    #[test]
+    fn a_playthrough_is_never_named_for_a_file_kept_beside_the_playthroughs() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = Provider::open(saves.path(), Some("scid")).unwrap().root;
+        assert_eq!(new_playthrough_in(&root, "Second Run").unwrap(), 1);
+        for name in ["active", "names", "main-name", "Names", " active "] {
+            let made = new_playthrough_in(&root, name).map_err(|e| e.kind());
+            assert_eq!(made, Err(std::io::ErrorKind::InvalidInput), "new {name:?}");
+            let renamed = rename_playthrough_in(&root, 1, name).map_err(|e| e.kind());
+            assert_eq!(renamed, Err(std::io::ErrorKind::InvalidInput), "rename to {name:?}");
+        }
+        let names: Vec<_> = playthroughs_in(&root).into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["Main", "Second Run"]);
+        new_playthrough_in(&root, "actives").unwrap();
+    }
+
+    #[test]
+    fn a_playthrough_made_or_renamed_leaves_the_saves_going_where_they_went() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = Provider::open(saves.path(), Some("scid")).unwrap().root;
+        story(&root, AUTOSAVE, 100);
+        assert_eq!(new_playthrough_in(&root, "Second Run").unwrap(), 1);
+        assert_eq!(active_name(&root), None, "a new playthrough is not saved to until it is started or loaded");
+        story(&root, AUTOSAVE, 200);
+        let story_of = |i| every_page(&root, &story_dir(&root, &playthroughs_in(&root), i).unwrap());
+        assert_eq!(story_of(0).len(), 1, "the autosave stays with the story that made it");
+        assert!(story_of(1).is_empty());
+
+        assert_eq!(rename_playthrough_in(&root, 1, "A Run").unwrap(), 1);
+        assert_eq!(active_name(&root), None, "renaming another playthrough does not switch to it");
+        assert_eq!(rename_playthrough_in(&root, 0, "Zed").unwrap(), 0, "the first is always the save folder's own");
+        switch_in(&root, 1).unwrap();
+        assert_eq!(rename_playthrough_in(&root, 1, "B Run").unwrap(), 1);
+        assert_eq!(active_name(&root).as_deref(), Some("B Run"), "the active one keeps being saved to");
+        assert_eq!(
+            rename_playthrough_in(&root, 1, "zed").map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::AlreadyExists)
+        );
+    }
+
+    #[test]
+    fn a_save_is_named_and_deleted_in_the_playthrough_it_is_listed_in() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = Provider::open(saves.path(), Some("scid")).unwrap().root;
+        story(&root, "SARC0000", 100);
+        new_playthrough_in(&root, "Second Run").unwrap();
+        switch_in(&root, 1).unwrap();
+        story(&root, "SARC0000", 200);
+        let main = |root: &Path| every_page(root, root);
+        // Main's save, while Second Run is the one saved to.
+        delete_in(&root, 0, 1, "SARC0000").unwrap();
+        assert!(main(&root).is_empty());
+        let second = every_page(&root, &story_dir(&root, &playthroughs_in(&root), 1).unwrap());
+        assert_eq!(second.len(), 1, "the active playthrough's save of the same slot stays");
+    }
+
+    #[test]
+    fn a_launch_continues_from_the_playthrough_with_the_newest_save() {
+        let saves = tempfile::tempdir().unwrap();
+        let root = Provider::open(saves.path(), Some("scid")).unwrap().root;
+        let pick = |name: Option<&str>| match name {
+            Some(name) => write_whole(&playthroughs(&root).join(ACTIVE), name).unwrap(),
+            None => std::fs::remove_file(playthroughs(&root).join(ACTIVE)).unwrap(),
+        };
+        assert_eq!(continue_in(&root).unwrap(), None, "no saves anywhere");
+        story(&root, "SARC0000", 100);
+        pick(Some("Second Run"));
+        story(&root, "SARC0001", 300);
+        std::fs::create_dir_all(playthroughs(&root).join(file_name("Empty"))).unwrap();
+        pick(Some("Empty"));
+        // Main, Empty, Second Run.
+        assert_eq!(continue_in(&root).unwrap(), Some((2, "SARC0001".to_owned())), "an empty playthrough is left");
+        assert_eq!(active_name(&root).as_deref(), Some("Second Run"));
+        pick(None);
+        story(&root, "SARC0002", 500);
+        pick(Some("Empty"));
+        assert_eq!(continue_in(&root).unwrap(), Some((0, "SARC0002".to_owned())), "main has the newest");
+        assert_eq!(active_name(&root), None);
+    }
+
+    #[test]
+    fn naming_a_save_replaces_only_its_own_line() {
+        let both = "SARC0002\tA\nSARC0003\tB\n";
+        let cases = [
+            ("first name", "", "SARC0002", "A", "SARC0002\tA\n"),
+            ("renamed", both, "SARC0002", "C", "SARC0003\tB\nSARC0002\tC\n"),
+            ("cleared", both, "SARC0002", "", "SARC0003\tB\n"),
+        ];
+        for (case, names, slot, name, want) in cases {
+            assert_eq!(renamed(names, slot, name), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_story_header_gives_its_label_and_save_time() {
+        let mut header = vec![0u8; 296];
+        header[0x10..0x18].copy_from_slice(&1_800_000_000i64.to_le_bytes());
+        for (i, unit) in "Gone Fishing".encode_utf16().enumerate() {
+            header[0x24 + 2 * i..0x26 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(header_facts(&header), Some(("Gone Fishing".to_owned(), 1_800_000_000)));
+        assert_eq!(header_facts(&header[..0x100]), None, "a short header");
+    }
+
+    mod watched {
+        use std::cell::RefCell;
+
+        use pengvin_runtime::mods::api::saves::{SaveBlobs, SaveWatcher};
+        use pengvin_runtime::mods::api::Utf8;
+
+        use super::*;
+
+        thread_local! {
+            static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn seen() -> Vec<String> {
+            SEEN.with_borrow_mut(std::mem::take)
+        }
+
+        fn read_text(blobs: &SaveBlobs, name: &str) -> String {
+            let mut out = [0u8; 16];
+            // SAFETY: the blobs lent for the callback under way; `out` is ours.
+            let len = unsafe { (blobs.read)(blobs.ctx, Utf8::new(name), out.as_mut_ptr(), out.len()) };
+            match usize::try_from(len) {
+                Ok(len) => String::from_utf8_lossy(&out[..len]).into_owned(),
+                Err(_) => len.to_string(),
+            }
+        }
+
+        unsafe extern "C" fn begins(_: usize, c: Utf8) {
+            // SAFETY: the host lends the name for the call.
+            let c = unsafe { c.text(256) }.unwrap().to_owned();
+            SEEN.with_borrow_mut(|s| s.push(format!("begins {c}")));
+        }
+
+        unsafe extern "C" fn on_read(_: usize, _: Utf8, blobs: *const SaveBlobs) {
+            // SAFETY: lent for the call.
+            let blobs = unsafe { &*blobs };
+            // SAFETY: lent for the call.
+            let asked = unsafe { (blobs.title_touches)(blobs.ctx, Utf8::new("Save Game Data")) };
+            let line = format!(
+                "read note={} title={} asked={asked}",
+                read_text(blobs, "mod.note"),
+                read_text(blobs, "Save Game Data")
+            );
+            SEEN.with_borrow_mut(|s| s.push(line));
+        }
+
+        unsafe extern "C" fn on_write(_: usize, _: Utf8, blobs: *const SaveBlobs) {
+            // SAFETY: lent for the call.
+            let blobs = unsafe { &*blobs };
+            let write = |name: &str, data: &[u8]| unsafe { (blobs.write)(blobs.ctx, Utf8::new(name), data.as_ptr(), data.len()) };
+            // SAFETY: lent for the call.
+            let data = unsafe { (blobs.title_touches)(blobs.ctx, Utf8::new("Save Game Data")) };
+            let line = format!(
+                "write note={} title={} data={data}",
+                write("mod.note", b"kept"),
+                write("Save Game Data", b"mine")
+            );
+            SEEN.with_borrow_mut(|s| s.push(line));
+        }
+
+        unsafe extern "C" fn write_done(_: usize, _: Utf8, accepted: bool) {
+            SEEN.with_borrow_mut(|s| s.push(format!("done {accepted}")));
+        }
+
+        fn title_update(root: &Path, data: &str) -> Update {
+            Update {
+                name: "Slot".into(),
+                root: root.into(),
+                dir: container_dir(root, "Slot"),
+                display: Some("d".into()),
+                changes: vec![("Save Game Data".into(), Some(Arc::from(data.as_bytes())))],
+            }
+        }
+
+        #[test]
+        fn a_mods_blob_joins_the_titles_update_and_reads_back_as_it_was_saved() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let watchers = SaveWatchers::default();
+            let watcher = SaveWatcher {
+                size: SaveWatcher::SIZE_V1_6,
+                on_read_begins: Some(begins),
+                on_read: Some(on_read),
+                on_write: Some(on_write),
+                on_write_done: Some(write_done),
+            };
+            let handle = watchers.watch(1, "m", &watcher, 0);
+
+            let refused = submit_watched(title_update(root, "refused"), &watchers, |_| xasync::E_ABORT);
+            assert_eq!(refused, xasync::E_ABORT);
+            assert_eq!(seen(), ["write note=true title=true data=true", "done false"]);
+            let hr = submit_watched(title_update(root, "first"), &watchers, |update| {
+                assert_eq!(update.changes.len(), 3, "the mod's blobs joined");
+                update.commit(saves_lock())
+            });
+            assert_eq!(hr, S_OK);
+            assert_eq!(seen(), ["write note=true title=true data=true", "done true"], "a name the title uses is the mod's own too");
+
+            let c = Provider { root: root.into() }.container("Slot");
+            let title_read = read_watched(&c, Some(vec!["Save Game Data".into()]), &watchers).unwrap();
+            assert_eq!(title_read, [("Save Game Data".to_owned(), b"first".to_vec())]);
+            assert_eq!(seen(), ["begins Slot", "read note=kept title=mine asked=true"]);
+            read_watched(&c, Some(vec!["Other".into()]), &watchers).unwrap_err();
+            assert_eq!(seen(), ["begins Slot"], "a read that fails tells no mod it was done");
+            read_watched(&c, None, &watchers).unwrap();
+            assert_eq!(seen(), ["begins Slot", "read note=kept title=mine asked=true"], "no names asks for all");
+            let titles = read(&c, None).unwrap();
+            let names: Vec<&str> = titles.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["Save Game Data"], "the title never sees a mod's blob");
+            let note = "~pengvin/mods/m/mod.note";
+            assert_eq!(read(&c, Some(vec![note.into()])).unwrap(), [(note.to_owned(), b"kept".to_vec())]);
+            extern "win64" fn counted(info: *const ContainerInfo, context: *mut c_void) -> bool {
+                // SAFETY: valid during the callback; the context is the test's vector.
+                let (info, out) = unsafe { (&*info, &mut *context.cast::<Vec<(u32, u64)>>()) };
+                out.push((info.blob_count, info.total_size));
+                true
+            }
+            let mut found: Vec<(u32, u64)> = Vec::new();
+            report(root, |_| true, (&raw mut found).cast(), counted);
+            assert_eq!(found, [(1, 5)], "the title's listing counts only its own blobs");
+
+            let cases = [("Slot", note, 4, b"ke"), ("Slot", "mod.note", SAVE_ABSENT, b"\0\0"), ("Other", note, SAVE_ABSENT, b"\0\0")];
+            for (container, blob, want, bytes) in cases {
+                let mut out = [0u8; 2];
+                assert_eq!(read_now_in(root, container, blob, &mut out), want, "{container} {blob}");
+                assert_eq!(&out, bytes, "{container} {blob}");
+            }
+
+            // Unwatched: the title's next save is its own and still carries the mod's blob.
+            assert!(watchers.unwatch(1, handle));
+            let hr = submit_watched(title_update(root, "second"), &watchers, |update| {
+                assert_eq!(update.changes.len(), 1);
+                update.commit(saves_lock())
+            });
+            assert_eq!(hr, S_OK);
+            assert_eq!(read_watched(&c, None, &watchers).unwrap(), [("Save Game Data".to_owned(), b"second".to_vec())]);
+            assert_eq!(read(&c, Some(vec![note.into()])).unwrap(), [(note.to_owned(), b"kept".to_vec())]);
+            assert!(seen().is_empty(), "no callback without a watcher");
+        }
+
+        #[test]
+        fn a_mod_reads_the_version_the_title_read_even_once_a_later_save_replaced_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut update = title_update(root, "old");
+            update.changes.push(("mod.note".into(), Some(Arc::from(&b"old"[..]))));
+            assert_eq!(update.commit(saves_lock()), S_OK);
+            let c = Provider { root: root.into() }.container("Slot");
+            let (_, kept) = read_version(&c, None, true).unwrap();
+            let mut newer = title_update(root, "new");
+            newer.changes.push(("mod.note".into(), Some(Arc::from(&b"new"[..]))));
+            assert_eq!(newer.commit(saves_lock()), S_OK);
+            let mut out = [0u8; 3];
+            assert_eq!(kept.read("mod.note", &mut out), 3);
+            assert_eq!(&out, b"old");
+            assert_eq!(kept.read("absent", &mut out), SAVE_ABSENT);
         }
     }
 }

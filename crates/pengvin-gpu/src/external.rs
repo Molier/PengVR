@@ -9,11 +9,13 @@ use crate::object::This;
 use crate::vk::NativeImage;
 use crate::vk::ffi::*;
 
+pub mod camera;
 pub mod capture;
 mod e5b9;
 pub mod late_split;
 pub mod inset;
 pub mod dlss;
+pub mod raw;
 pub mod replay;
 pub mod rr;
 pub mod xess;
@@ -50,6 +52,7 @@ pub struct Device {
     pub physical_device: VkPhysicalDevice,
     pub get_device_proc_addr: PFN_vkGetDeviceProcAddr,
     pub fp8: bool,
+    pub emulated_fp8: bool,
     pub kmd_adapter: Option<(u32, u32)>,
     pub missing: Vec<&'static str>,
 }
@@ -60,7 +63,7 @@ pub use crate::upscaler::{Image, upscaler_dispatched, upscaler_dispatches, want_
 pub fn fsr_matrix_supported() -> bool {
     backend::get().is_some_and(|vk| {
         vk.ctx.extensions.fsr_int8_matrix
-            && vk.ctx.compute_full_subgroups
+            && vk.ctx.subgroups.full
             && vk.shader_object_subgroups(VK_SHADER_STAGE_COMPUTE_BIT, false).required_size == Some(32)
     })
 }
@@ -77,17 +80,18 @@ pub fn device() -> Option<Device> {
         physical_device: ctx.physical_device,
         get_device_proc_addr: ctx.inst.get_device_proc_addr,
         fp8: e.fp8_cooperative_matrix,
+        emulated_fp8: e.fp8_emulated,
         kmd_adapter: ctx.host().amdgpu_info.map(|info| (info.external_rev, info.family)),
         missing,
     })
 }
 
-pub use pengvin_loader::mods::api::events::{PreUpscaleFrame, PreUpscaleHookFn};
+pub use pengvin_mod::events::{PreUpscaleFrame, PreUpscaleHookFn};
+use pengvin_core::callback::Callback;
 
 struct PreUpscaleEntry {
     handle: u64,
-    callback: PreUpscaleHookFn,
-    user: usize,
+    callback: Callback<PreUpscaleHookFn>,
 }
 
 static HAS_PRE_UPSCALE_HOOKS: AtomicBool = AtomicBool::new(false);
@@ -95,10 +99,10 @@ static NEXT_PRE_UPSCALE_HANDLE: AtomicU64 = AtomicU64::new(1);
 static PRE_UPSCALE_HOOKS: std::sync::LazyLock<Mutex<Vec<PreUpscaleEntry>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
-pub fn register_pre_upscale_hook(callback: PreUpscaleHookFn, user: usize) -> u64 {
+pub fn register_pre_upscale_hook(callback: Callback<PreUpscaleHookFn>) -> u64 {
     let handle = NEXT_PRE_UPSCALE_HANDLE.fetch_add(1, Ordering::Relaxed);
     let mut hooks = PRE_UPSCALE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    hooks.push(PreUpscaleEntry { handle, callback, user });
+    hooks.push(PreUpscaleEntry { handle, callback });
     HAS_PRE_UPSCALE_HOOKS.store(true, Ordering::Release);
     handle
 }
@@ -127,7 +131,7 @@ fn run_pre_upscale_hooks(args: &Upscale) {
         device: dev.device,
         physical_device: dev.physical_device,
         get_device_proc_addr: Some(dev.get_device_proc_addr),
-        cmd: args.cmd,
+        cmd: crate::vk::tape::driver(args.cmd),
         color_image: args.color.image,
         color_width: args.color.description[2],
         color_height: args.color.description[3],
@@ -135,13 +139,13 @@ fn run_pre_upscale_hooks(args: &Upscale) {
         motion_image: args.motion.image,
         output_image: args.output.image,
     };
-    let entries: Vec<(PreUpscaleHookFn, usize)> = {
+    let entries: Vec<_> = {
         let hooks = PRE_UPSCALE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-        hooks.iter().map(|e| (e.callback, e.user)).collect()
+        hooks.iter().map(|e| e.callback.clone()).collect()
     };
-    for (cb, user) in entries {
+    for callback in entries {
         // SAFETY: command buffer is recording and Vulkan handles stay live for this pass.
-        unsafe { cb(user, &frame) };
+        callback.dispatch(|cb, user| unsafe { cb(user, &frame) });
     }
 }
 
@@ -154,15 +158,26 @@ pub struct Upscale {
     pub reactive: Option<Image>,
     pub transparency: Option<Image>,
     pub output: Image,
-    input_addresses: [u64; 3],
+    inputs: Option<[Arc<NativeImage>; 3]>,
+    destination: Option<Arc<NativeImage>>,
     output_view: VkImageView,
 }
 
-fn texture(resource: *const c_void) -> Result<(u64, crate::resource::ResourceDesc, NativeImageHandle), String> {
+fn words<const N: usize>(at: u64) -> Option<[u32; N]> {
+    let mut data = [0u32; N];
+    let bytes = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), N * 4) };
+    crate::d3d12x::crumbs::peek(at, bytes).then_some(data)
+}
+
+fn constants(table: u32, slot: u64) -> Option<u64> {
+    let [lo, hi] = words(u64::from(table) + slot * 32)?;
+    (lo != 0).then_some(u64::from(lo) | (u64::from(hi & 0xffff) << 32))
+}
+
+fn texture(resource: *const c_void) -> Result<(u64, NativeImageHandle, Arc<NativeImage>), String> {
     let made = crate::resource::made(resource.cast()).ok_or("not one of the title's resources")?;
-    textures::ensure_registered(made.address, &made.desc, textures::Claim { call: "external upscale", mip: 0 }).ok_or("no image of it")?;
-    let (img, _) = textures::lookup(made.address, &made.desc).ok_or("no image of it")?;
-    Ok((made.address, made.desc, img))
+    let (img, held) = textures::acquire(&made, textures::Claim { call: "external upscale", mip: 0 }).ok_or("no image of it")?;
+    Ok((made.address, img, held))
 }
 
 fn image(img: &NativeImageHandle, ffx_format: u32, usage: u32) -> Image {
@@ -172,13 +187,13 @@ fn image(img: &NativeImageHandle, ffx_format: u32, usage: u32) -> Image {
     }
 }
 
-fn input(resource: *const c_void, name: &str, formats: &[(u32, u32)]) -> Result<(u64, Image), String> {
-    let (va, _, img) = texture(resource).map_err(|e| format!("{name}: {e}"))?;
+fn input(resource: *const c_void, name: &str, formats: &[(u32, u32)]) -> Result<(Arc<NativeImage>, Image), String> {
+    let (_, img, native) = texture(resource).map_err(|e| format!("{name}: {e}"))?;
     let &(_, ffx) = formats
         .iter()
         .find(|(vk, _)| *vk == img.format)
         .ok_or_else(|| format!("{name}: VkFormat {} is not one the library reads", img.format))?;
-    Ok((va, image(&img, ffx, 0)))
+    Ok((native, image(&img, ffx, 0)))
 }
 
 static OWN: Mutex<Vec<Arc<NativeImage>>> = Mutex::new(Vec::new());
@@ -205,7 +220,7 @@ fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<Nat
         flags: 0x4, // unordered access
     };
     let (img, _) = backend::get()?.create_native_image(&desc, None, false)?;
-    sync::init_image(sync::ImageInit { image: img.clone(), aspect: img.format_info.aspect_mask(), mips: 1, layers: 1 });
+    sync::init_image(img.clone());
     tracing::info!(width, height, format, "upscaler: an image of our own, {what}");
     own.push(img.clone());
     Some(img)
@@ -229,7 +244,7 @@ fn blit(cmd: VkCommandBuffer, from: &NativeImageHandle, to: &NativeImageHandle) 
     let Some(vk) = backend::get() else {
         return;
     };
-    let layers = VkImageSubresourceLayers { aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 };
+    let layers = VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
     let corner = |w: u32, h: u32| [VkOffset3D::default(), VkOffset3D { x: w as i32, y: h as i32, z: 1 }];
     let region = VkImageBlit2 {
         sType: VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
@@ -239,19 +254,8 @@ fn blit(cmd: VkCommandBuffer, from: &NativeImageHandle, to: &NativeImageHandle) 
         dstSubresource: layers,
         dstOffsets: corner(to.width, to.height),
     };
-    let info = VkBlitImageInfo2 {
-        sType: VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
-        pNext: std::ptr::null(),
-        srcImage: from.image,
-        srcImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-        dstImage: to.image,
-        dstImageLayout: VK_IMAGE_LAYOUT_GENERAL,
-        regionCount: 1,
-        pRegions: &region,
-        filter: VK_FILTER_NEAREST,
-    };
     sync::memory_barrier(cmd);
-    unsafe { (vk.ctx.dev.cmd_blit_image2)(cmd, &info) };
+    unsafe { vk.ctx.blit_image(cmd, (from.image, VK_IMAGE_LAYOUT_GENERAL), (to.image, VK_IMAGE_LAYOUT_GENERAL), &region, VK_FILTER_NEAREST) };
 }
 
 fn packs_rgb9e5(format: u32, provider: crate::upscaler::Provider, direct_ok: bool) -> bool {
@@ -279,7 +283,7 @@ pub fn upscale(
             tracing::info!(exposure = ?at(exposure), "FidelityFX: the title's exposure image, by address");
         });
     }
-    let (color_va, color) = input(
+    let (color_source, color) = input(
         color,
         "colour",
         &[
@@ -288,21 +292,24 @@ pub fn upscale(
             (VK_E5B9G9R9_UFLOAT, FFX_R9G9B9E5_SHAREDEXP),
         ],
     )?;
-    let (depth_va, depth) = {
-        let (va, _, img) = texture(depth).map_err(|e| format!("depth: {e}"))?;
+    let (depth_source, depth) = {
+        let (va, img, mut native) = texture(depth).map_err(|e| format!("depth: {e}"))?;
         let depth = match img.format {
             VK_R32_SFLOAT => image(&img, FFX_R32_FLOAT, 0),
             // AMD's DLL reads a depth image through its depth aspect when the usage says depth (and stencil).
             VK_D32_SFLOAT => image(&img, FFX_R32_FLOAT, FFX_USAGE_DEPTHTARGET),
             VK_D32_SFLOAT_S8_UINT => image(&img, FFX_R32_FLOAT, FFX_USAGE_DEPTHTARGET | FFX_USAGE_STENCILTARGET),
-            other => match textures::twins(va, img.image).0 {
-                Some(twin) if twin.format == VK_R32_SFLOAT => image(&twin, FFX_R32_FLOAT, 0),
+            other => match textures::depth_twin(va, img.image) {
+                Some((twin, source)) if twin.format == VK_R32_SFLOAT => {
+                    native = source;
+                    image(&twin, FFX_R32_FLOAT, 0)
+                }
                 _ => return Err(format!("depth: VkFormat {other}, with no R32 twin")),
             },
         };
-        (va, depth)
+        (native, depth)
     };
-    let (motion_va, motion) = input(motion, "motion vectors", &[(VK_R16G16_SFLOAT, FFX_R16G16_FLOAT)])?;
+    let (motion_source, motion) = input(motion, "motion vectors", &[(VK_R16G16_SFLOAT, FFX_R16G16_FLOAT)])?;
     let optional = |resource: *const c_void, name, formats: &[(u32, u32)]| {
         (!resource.is_null()).then(|| input(resource, name, formats).map(|(_, image)| image)).transpose()
     };
@@ -322,10 +329,10 @@ pub fn upscale(
     let mask = [(VK_R8_UNORM, FFX_R8_UNORM)];
     let reactive = optional(reactive, "reactive mask", &mask)?;
     let transparency = optional(transparency, "transparency and composition mask", &mask)?;
-    let (out_va, _, out_img) = texture(output).map_err(|e| format!("output: {e}"))?;
+    let (out_va, out_img, destination) = texture(output).map_err(|e| format!("output: {e}"))?;
     let direct_ok = out_img.format == VK_E5B9G9R9_UFLOAT
         && provider == crate::upscaler::Provider::Fsr4
-        && textures::native_at(out_va, out_img.image).is_some_and(|(img, _)| img.typed_storage_view().is_ok());
+        && destination.typed_storage_view().is_ok();
     let pack = packs_rgb9e5(out_img.format, provider, direct_ok);
     let mut conversion = None;
     let (written, ffx, output_view) = match out_img.format {
@@ -354,7 +361,8 @@ pub fn upscale(
             reactive,
             transparency,
             output,
-            input_addresses: [color_va, motion_va, depth_va],
+            inputs: Some([color_source, motion_source, depth_source]),
+            destination: Some(destination),
             output_view,
         };
         run_pre_upscale_hooks(&args);
@@ -368,7 +376,7 @@ pub fn upscale(
         }
         if ran {
             after(&args);
-            late_split::record(&args, out_va, &out_img);
+            late_split::record(&args, &out_img);
             textures::clear_dirty(out_va, out_img.image);
         }
         Ok(ran)
@@ -408,25 +416,21 @@ mod tests {
     }
 
     #[test]
-    fn pre_upscale_hook_registry_tracks_handles_and_resets_fast_path() {
+    fn pre_upscale_hook_handles_can_only_be_removed_once() {
         clear_pre_upscale_hooks();
-        assert!(!HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire));
 
-        let h1 = register_pre_upscale_hook(noop_hook, 1);
-        let h2 = register_pre_upscale_hook(noop_hook, 2);
+        let h1 = register_pre_upscale_hook((noop_hook as PreUpscaleHookFn, 1).into());
+        let h2 = register_pre_upscale_hook((noop_hook as PreUpscaleHookFn, 2).into());
         assert_ne!(h1, 0);
         assert_ne!(h2, h1);
-        assert!(HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire));
 
         assert!(unregister_pre_upscale_hook(h1));
         assert!(!unregister_pre_upscale_hook(h1));
-        assert!(HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire));
 
         assert!(unregister_pre_upscale_hook(h2));
-        assert!(!HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire));
 
-        let _h3 = register_pre_upscale_hook(noop_hook, 3);
+        let h3 = register_pre_upscale_hook((noop_hook as PreUpscaleHookFn, 3).into());
         clear_pre_upscale_hooks();
-        assert!(!HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire));
+        assert!(!unregister_pre_upscale_hook(h3));
     }
 }

@@ -7,7 +7,7 @@ use crate::run::driver::{AMD, Driver, Gpu};
 
 pengvin_core::section! {
     pub struct Experiments / ExperimentsLayer for diagnostics {
-        #[help = "Groups compatible shadows on discrete RDNA 2, 3 and 4 cards and opaque materials on RX 7000 with patched RADV."]
+        #[help = "Groups compatible shadows on NVIDIA (On only) or discrete RDNA 2–4 cards (patched RADV), plus opaque materials on RX 7000."]
         pub shadow_batch: Switch = Switch::Auto,
         #[help = "Uses more CPU threads to prepare each frame on the retail build."]
         pub recording_threads: RecordingThreads = RecordingThreads(5),
@@ -16,8 +16,8 @@ pengvin_core::section! {
         pub recording_async_compute: bool = true,
         #[help = "Starts lighting earlier with the retail build's five recording threads."]
         pub lighting_first: Switch = Switch::Off,
-        #[title = "Linear R32 readback"]
-        #[help = "Keeps linear R32 targets in system memory for faster CPU reads."]
+        #[title = "Linear readback"]
+        #[help = "Speeds up CPU reads but can lower frame rates after graphics changes."]
         pub linear_readback: Switch = Switch::Off,
         #[help = "Backs the title's second GPU pool only where it is used, saving about 600 MiB. Auto: on with 17 GiB of video memory or less."]
         pub slot2_demand: Switch = Switch::Auto,
@@ -85,12 +85,23 @@ pub struct Decided {
     pub pager_card: Decision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discard_zero: Option<DiscardZero>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recording_stock_fallback: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recording_wide: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub struct Launch<'a> {
     pub settings: &'a Settings,
     pub driver: &'a Driver,
     pub gpus: &'a [Gpu],
+    pub recording_defaulted: bool,
+    pub retail_build: bool,
+    pub recording_cores: usize,
 }
 
 impl Decided {
@@ -116,6 +127,18 @@ impl Decided {
             slot2_demand: decide(asked.slot2_demand, |_| Decision::later("decided as the title starts, from the card's video memory")),
             pager_card: decide(asked.pager_card, |_| Decision::on("uses spare VRAM on demand with at least 512 MiB of GTT free")),
             discard_zero: launch.and_then(effective_discard_zero),
+            recording_stock_fallback: launch.is_some_and(|launch| {
+                launch.recording_defaulted
+                    && !launch.retail_build
+                    && (asked.recording_threads.0 != 5 || !asked.recording_async_compute)
+            }),
+            recording_wide: launch.is_some_and(|launch| {
+                launch.recording_defaulted
+                    && asked.recording_threads.0 == 5
+                    && asked.recording_async_compute
+                    && asked.lighting_first != Switch::On
+                    && launch.recording_cores >= pengvin_game::recording_threads::WIDEST
+            }),
         }
     }
 
@@ -142,6 +165,14 @@ impl Decided {
                 && let Some(mode) = self.discard_zero
             {
                 entry.value = Some(pengvin_core::config::name(&mode).into());
+            } else if self.recording_stock_fallback {
+                match entry.key.as_str() {
+                    "experiments.recording_threads" => entry.value = Some(5i64.into()),
+                    "experiments.recording_async_compute" => entry.value = Some(true.into()),
+                    _ => {}
+                }
+            } else if self.recording_wide && entry.key == "experiments.recording_threads" {
+                entry.value = Some((pengvin_game::recording_threads::WIDEST as i64).into());
             }
         }
         entries
@@ -149,8 +180,8 @@ impl Decided {
 }
 
 fn shadow_batch(launch: &Launch<'_>) -> Decision {
-    if launch.driver.family != Family::Radv {
-        Decision::off("needs patched RADV")
+    if launch.driver.family == Family::Nvidia {
+        Decision::off("NVIDIA shadow batching is opt-in until tested on more cards")
     } else if launch.settings.driver.overrides_icd() {
         Decision::off("driver.env names another Vulkan driver")
     } else if !batches_shadows(launch.gpus) {
@@ -240,20 +271,44 @@ mod tests {
     }
 
     #[test]
-    fn shadow_batching_starts_on_with_a_supported_card_whatever_sits_beside_it() {
+    fn shadow_batching_starts_on_for_supported_radeons_and_requires_opt_in_on_nvidia() {
+        let mut settings = Settings::default();
+        let radv = Driver { family: Family::Radv, icd: None, reason: String::new() };
+        let nvidia = Driver { family: Family::Nvidia, icd: None, reason: String::new() };
         let rx_9070_xt = || card(AMD, "0x7550");
         let radeon_610m = || card(AMD, "0x13c0");
         let rx_7900_xtx = || card(AMD, "0x744c");
+        let rtx_4090 = || card(0x10de, "0x2684");
         let cases = [
-            ("RDNA 4 alone", vec![rx_9070_xt()], true),
-            ("RDNA 4 beside a Ryzen's integrated graphics", vec![radeon_610m(), rx_9070_xt()], true),
-            ("integrated graphics alone", vec![radeon_610m()], false),
-            ("RDNA 3 alone", vec![rx_7900_xtx()], true),
-            ("no GPU found", vec![], false),
+            ("RDNA 4 alone", &radv, vec![rx_9070_xt()], true),
+            ("RDNA 4 beside a Ryzen's integrated graphics", &radv, vec![radeon_610m(), rx_9070_xt()], true),
+            ("integrated graphics alone", &radv, vec![radeon_610m()], false),
+            ("RDNA 3 alone", &radv, vec![rx_7900_xtx()], true),
+            ("no GPU found", &radv, vec![], false),
+            ("NVIDIA beside RDNA 4", &nvidia, vec![rtx_4090(), rx_9070_xt()], false),
         ];
-        for (case, gpus, want) in cases {
-            assert_eq!(batches_shadows(&gpus), want, "{case}");
+        for (case, driver, gpus, want) in cases {
+            let decided = Decided::at_launch(&Launch {
+                settings: &settings,
+                driver,
+                gpus: &gpus,
+                recording_defaulted: true,
+                retail_build: true,
+                recording_cores: 5,
+            });
+            assert_eq!(decided.shadow_batch.on, Some(want), "{case}");
         }
+
+        settings.experiments.shadow_batch = Switch::On;
+        let decided = Decided::at_launch(&Launch {
+            settings: &settings,
+            driver: &nvidia,
+            gpus: &[rtx_4090()],
+            recording_defaulted: true,
+            retail_build: true,
+            recording_cores: 5,
+        });
+        assert!(decided.shadow_batch.is_on());
     }
 
     #[test]
@@ -306,7 +361,14 @@ mod tests {
             let mut settings = base.clone();
             settings.dev.discard_zero = zero;
             settings.dev.discard_poison = poison;
-            let decided = Decided::at_launch(&Launch { settings: &settings, driver, gpus: &gpus });
+            let decided = Decided::at_launch(&Launch {
+                settings: &settings,
+                driver,
+                gpus: &gpus,
+                recording_defaulted: true,
+                retail_build: true,
+                recording_cores: 5,
+            });
             assert_eq!(decided.discard_zero, want, "{case}");
 
             let mut entries = Vec::new();
@@ -315,6 +377,44 @@ mod tests {
             let reported = ran.into_iter().find(|e| e.key == "dev.discard_zero").and_then(|e| e.value);
             let expected = pengvin_core::config::name(&want.unwrap_or(zero));
             assert_eq!(reported, Some(expected.into()), "{case}: ran value");
+        }
+    }
+
+    #[test]
+    fn unknown_build_recording_fallback_applies_only_to_automatic_rdna2_default_and_rewrites_ran_entries() {
+        let radv = Driver { family: Family::Radv, icd: None, reason: String::new() };
+        let rx_6750_xt = [card(AMD, "0x73df")];
+        let cases = [
+            ("RDNA 2 automatic default on retail build", 8, false, Switch::Off, true, true, false, 8i64, false, "off"),
+            ("RDNA 2 automatic default on unknown build", 8, false, Switch::Off, true, false, true, 5, true, "off"),
+            ("explicit 6 threads on unknown build", 6, false, Switch::Off, false, false, false, 6, false, "off"),
+            ("explicit async off on unknown build", 8, false, Switch::Off, false, false, false, 8, false, "off"),
+            ("explicit lighting_first on unknown build", 5, true, Switch::On, true, false, false, 5, true, "on"),
+        ];
+
+        for (case, threads, keep_async, lighting_first, recording_defaulted, retail_build, want_fallback, want_threads, want_async, want_lighting) in cases {
+            let mut settings = Settings::default();
+            settings.experiments.recording_threads = RecordingThreads(threads);
+            settings.experiments.recording_async_compute = keep_async;
+            settings.experiments.lighting_first = lighting_first;
+
+            let decided = Decided::at_launch(&Launch {
+                settings: &settings,
+                driver: &radv,
+                gpus: &rx_6750_xt,
+                recording_defaulted,
+                retail_build,
+                recording_cores: 5,
+            });
+            assert_eq!(decided.recording_stock_fallback, want_fallback, "{case}: fallback");
+
+            let mut entries = Vec::new();
+            pengvin_core::config::Section::entries(&settings, "", &pengvin_core::config::Origins::default(), &mut entries);
+            let ran = decided.ran(entries);
+            let value = |key: &str| ran.iter().find(|e| e.key == key).and_then(|e| e.value.clone());
+            assert_eq!(value("experiments.recording_threads"), Some(want_threads.into()), "{case}: reported threads");
+            assert_eq!(value("experiments.recording_async_compute"), Some(want_async.into()), "{case}: reported async");
+            assert_eq!(value("experiments.lighting_first"), Some(want_lighting.into()), "{case}: reported lighting_first");
         }
     }
 }

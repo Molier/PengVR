@@ -2,6 +2,7 @@ mod host;
 mod fly;
 pub use pengvin_gpu::frames_begun;
 
+pub mod exit_sign;
 pub mod modules;
 mod registry;
 pub mod runtime;
@@ -14,12 +15,13 @@ pub use modules::dstorage::destinations::register_pager_allocations;
 pub use modules::dstorage::pager_allocations::{
     PagerAllocation, PagerAllocationHold, PagerAllocations,
 };
-pub use modules::gameinput::{benchmark_landing_attached, benchmark_landing_detached, dismiss_benchmark_pause};
+pub use modules::gameinput::{dismiss_benchmark_pause, landing_attached, landing_detached};
 pub use modules::gameinput::{
     SettingsAcceptInput, SettingsAcceptPress, SettingsAcceptTarget,
-    capture_settings_accept, capture_settings_back, pop_settings_accept_press, release_settings_back,
+    capture_settings_accept, capture_settings_back, capture_settings_delete, capture_settings_rename, pop_settings_accept_press, pop_settings_delete_press, pop_settings_rename_press, press_landing_accept, release_settings_back,
     request_input_poll, take_settings_back_press,
 };
+pub use modules::bink::play_opening_movies;
 pub use registry::{HleExport, HleModule, registry};
 pub use pengvin_gpu::console;
 

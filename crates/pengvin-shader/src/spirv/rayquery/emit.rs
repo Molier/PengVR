@@ -1,5 +1,5 @@
 
-use super::super::cfg::{CfgPlan, Region, Terminator};
+use super::super::cfg::{CfgPlan, Cond, Region, Terminator};
 use super::super::lower::LoweringCtx;
 use super::super::ops::*;
 use super::super::SpirvError;
@@ -7,10 +7,403 @@ use super::*;
 
 const SEQUENTIAL_WALK: &str = "pengvin.sequential_walk";
 
+fn slot(slots: &mut Vec<Option<u32>>, at: usize) -> &mut Option<u32> {
+    if slots.len() <= at {
+        slots.resize(at + 1, None);
+    }
+    &mut slots[at]
+}
+
+fn cb_exec_within_entry(cb: &Callback, wave64: bool) -> bool {
+    use crate::gfx10::effects::{self, Sgprs};
+    let is_exec = |op: &Operand| match *op {
+        Operand::Scalar { code: 126, dwords } => dwords == if wave64 { 2 } else { 1 },
+        Operand::Scalar { code: 127, dwords: 1 } => wave64,
+        _ => false,
+    };
+    let is_zero = |op: &Operand| matches!(*op, Operand::Const(128) | Operand::Literal(0));
+    let is_sub = |op: &Operand, sub: Sgprs| -> bool {
+        if is_exec(op) || is_zero(op) {
+            return true;
+        }
+        if let Operand::Scalar { code, dwords } = *op {
+            let need = if wave64 { 2 } else { 1 };
+            if dwords == need && usize::from(code) + usize::from(dwords) <= 108 {
+                let m = Sgprs::pair(code, wave64);
+                return sub.and(m) == m;
+            }
+        }
+        false
+    };
+    let step_inst = |inst: &Instruction, sub: &mut Sgprs| -> bool {
+        let name = inst.name().unwrap_or("");
+        if name.starts_with("s_movrel") || name.starts_with("s_set_gpr_idx") {
+            return false;
+        }
+        let fields = inst.fields(wave64);
+        let e = effects::Effects::of(inst, &fields, wave64);
+        let base = name
+            .strip_suffix(if wave64 { "_b64" } else { "_b32" })
+            .unwrap_or("");
+        if e.exec.write || e.sgpr.write.has(126) || (wave64 && e.sgpr.write.has(127)) {
+            let safe_exec = if e.exec.narrows {
+                true
+            } else if let Fields::Sop { src, .. } = &fields {
+                match base {
+                    "s_mov" | "s_andn2_wrexec" => src.first().is_some_and(|s| is_sub(s, *sub)),
+                    "s_and" => src.len() >= 2 && (is_sub(&src[0], *sub) || is_sub(&src[1], *sub)),
+                    "s_andn2" => src.len() >= 2 && is_sub(&src[0], *sub),
+                    "s_or" | "s_xor" => {
+                        src.len() >= 2 && is_sub(&src[0], *sub) && is_sub(&src[1], *sub)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !safe_exec {
+                return false;
+            }
+        }
+        let written = e.sgpr.write.minus(Sgprs::EXEC);
+        let produces_sub = match &fields {
+            Fields::Valu(v)
+                if name.starts_with("v_cmp_") || name.starts_with("v_cmpx_") =>
+            {
+                match v.dst {
+                    Some(Operand::Scalar { code, dwords })
+                        if dwords == if wave64 { 2 } else { 1 }
+                            && usize::from(code) + usize::from(dwords) <= 108 =>
+                    {
+                        Sgprs::pair(code, wave64)
+                    }
+                    _ => Sgprs::NONE,
+                }
+            }
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code, dwords }),
+                src,
+                ..
+            } if *dwords == if wave64 { 2 } else { 1 }
+                && usize::from(*code) + usize::from(*dwords) <= 108 =>
+            {
+                let ok = match base {
+                    "s_and_saveexec" | "s_andn1_saveexec" | "s_andn2_saveexec" => true,
+                    "s_mov" | "s_andn2_wrexec" => src.first().is_some_and(|s| is_sub(s, *sub)),
+                    "s_and" => src.len() >= 2 && (is_sub(&src[0], *sub) || is_sub(&src[1], *sub)),
+                    "s_andn2" => src.len() >= 2 && is_sub(&src[0], *sub),
+                    "s_or" | "s_xor" | "s_cselect" => {
+                        src.len() >= 2 && is_sub(&src[0], *sub) && is_sub(&src[1], *sub)
+                    }
+                    _ => false,
+                };
+                if ok {
+                    Sgprs::pair(*code, wave64)
+                } else {
+                    Sgprs::NONE
+                }
+            }
+            _ => Sgprs::NONE,
+        };
+        *sub = sub.minus(written).or(produces_sub);
+        true
+    };
+
+    let mut entry = Sgprs::NONE;
+    for &(sr, _) in &cb.prebound_sgpr_masks {
+        entry = entry.or(Sgprs::pair(sr, wave64));
+    }
+    match &cb.body {
+        CallbackBody::Inline { insts, .. } => {
+            let mut sub = entry;
+            insts.iter().all(|inst| step_inst(inst, &mut sub))
+        }
+        CallbackBody::Blocks { sub_cfg } => {
+            let n = sub_cfg.cfg.blocks.len();
+            if n == 0 {
+                return true;
+            }
+            let all_mask = Sgprs((1u128 << 108) - 1);
+            let mut in_sub = vec![all_mask; n];
+            let mut seen = vec![false; n];
+            in_sub[0] = entry;
+            seen[0] = true;
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for b in 0..n {
+                    if !seen[b] {
+                        continue;
+                    }
+                    let mut sub = in_sub[b];
+                    for inst in &sub_cfg.cfg.blocks[b].insts {
+                        if !step_inst(inst, &mut sub) {
+                            return false;
+                        }
+                    }
+                    for s in sub_cfg.cfg.successors(b) {
+                        if s >= n {
+                            continue;
+                        }
+                        if !seen[s] {
+                            seen[s] = true;
+                            in_sub[s] = sub;
+                            changed = true;
+                        } else {
+                            let next = in_sub[s].and(sub);
+                            if next != in_sub[s] {
+                                in_sub[s] = next;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+/// VGPRs that may be read inside `cb.body` (or as an accumulator's `next_reg`
+/// right after `cb.body`) before being unconditionally written on all currently
+/// active callback lanes, starting from `setup_written`.
+fn cb_uninit_read_vgprs(
+    cb: &Callback,
+    accs: &[Accumulator],
+    setup_written: crate::gfx10::effects::Vgprs,
+    wave64: bool,
+) -> crate::gfx10::effects::Vgprs {
+    use crate::gfx10::effects::{self, Sgprs, Vgprs};
+
+    let need = if wave64 { 2 } else { 1 };
+    let is_entry_sgpr = |op: &Operand, entry_sgprs: Sgprs| -> bool {
+        if let Operand::Scalar { code, dwords } = *op
+            && dwords == need
+            && usize::from(code) + usize::from(dwords) <= 108
+        {
+            let m = Sgprs::pair(code, wave64);
+            return entry_sgprs.and(m) == m;
+        }
+        false
+    };
+    let is_exec = |op: &Operand| match *op {
+        Operand::Scalar { code: 126, dwords } => dwords == need,
+        Operand::Scalar { code: 127, dwords: 1 } => wave64,
+        _ => false,
+    };
+
+    let step_inst = |inst: &Instruction,
+                     full_def: &mut Vgprs,
+                     cur_def: &mut Vgprs,
+                     exec_is_entry: &mut bool,
+                     entry_sgprs: &mut Sgprs,
+                     uninit: &mut Vgprs|
+     -> bool {
+        let name = inst.name().unwrap_or("");
+        let fields = inst.fields(wave64);
+        let e = effects::Effects::of(inst, &fields, wave64);
+        if e.vgpr.relative {
+            return false;
+        }
+        let reads = e.vgpr.read.or(e.vgpr.write.minus(e.vgpr.def));
+        *uninit = uninit.or(reads.minus(*cur_def));
+
+        let base = name
+            .strip_suffix(if wave64 { "_b64" } else { "_b32" })
+            .unwrap_or("");
+        let written_s = e.sgpr.write.minus(Sgprs::EXEC);
+        let new_entry_s = match &fields {
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code, dwords }),
+                src,
+                ..
+            } if *dwords == need && usize::from(*code) + usize::from(*dwords) <= 108 => {
+                let saves_entry = match base {
+                    "s_and_saveexec" | "s_andn1_saveexec" | "s_andn2_saveexec" => *exec_is_entry,
+                    "s_mov" => src.first().is_some_and(|s| {
+                        (*exec_is_entry && is_exec(s)) || is_entry_sgpr(s, *entry_sgprs)
+                    }),
+                    _ => false,
+                };
+                if saves_entry {
+                    Sgprs::pair(*code, wave64)
+                } else {
+                    Sgprs::NONE
+                }
+            }
+            _ => Sgprs::NONE,
+        };
+        let restores_entry_exec = match &fields {
+            Fields::Sop { src, .. } => match base {
+                "s_mov" => src.first().is_some_and(|s| is_entry_sgpr(s, *entry_sgprs)),
+                "s_or" => {
+                    src.len() >= 2
+                        && (is_entry_sgpr(&src[0], *entry_sgprs)
+                            || is_entry_sgpr(&src[1], *entry_sgprs))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+
+        if e.exec.write || e.sgpr.write.has(126) || (wave64 && e.sgpr.write.has(127)) {
+            if !e.exec.narrows {
+                *cur_def = *full_def;
+            }
+            *exec_is_entry = restores_entry_exec;
+        }
+        *entry_sgprs = entry_sgprs.minus(written_s).or(new_entry_s);
+
+        *cur_def = cur_def.or(e.vgpr.def);
+        if *exec_is_entry {
+            *full_def = full_def.or(e.vgpr.def);
+        }
+        true
+    };
+
+    let check_accs = |full_def: Vgprs, uninit: &mut Vgprs| {
+        for acc in accs {
+            if let Reg::V(v) = acc.next_reg
+                && !full_def.contains(v)
+            {
+                uninit.insert(v);
+            }
+        }
+    };
+
+    let mut uninit = Vgprs::NONE;
+    match &cb.body {
+        CallbackBody::Inline { insts, .. } => {
+            let mut full_def = setup_written;
+            let mut cur_def = setup_written;
+            let mut exec_is_entry = true;
+            let mut entry_sgprs = Sgprs::NONE;
+            for inst in insts {
+                if !step_inst(
+                    inst,
+                    &mut full_def,
+                    &mut cur_def,
+                    &mut exec_is_entry,
+                    &mut entry_sgprs,
+                    &mut uninit,
+                ) {
+                    return Vgprs::ALL;
+                }
+            }
+            check_accs(full_def, &mut uninit);
+            uninit
+        }
+        CallbackBody::Blocks { sub_cfg } => {
+            let n = sub_cfg.cfg.blocks.len();
+            if n == 0 {
+                check_accs(setup_written, &mut uninit);
+                return uninit;
+            }
+            let all_s = Sgprs((1u128 << 108) - 1);
+            let mut in_full = vec![Vgprs::ALL; n];
+            let mut in_cur = vec![Vgprs::ALL; n];
+            let mut in_entry = vec![true; n];
+            let mut in_es = vec![all_s; n];
+            let mut seen = vec![false; n];
+            in_full[0] = setup_written;
+            in_cur[0] = setup_written;
+            in_entry[0] = true;
+            in_es[0] = Sgprs::NONE;
+            seen[0] = true;
+
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for b in 0..n {
+                    if !seen[b] {
+                        continue;
+                    }
+                    let mut full_def = in_full[b];
+                    let mut cur_def = in_cur[b];
+                    let mut exec_is_entry = in_entry[b];
+                    let mut entry_sgprs = in_es[b];
+                    let mut dummy = Vgprs::NONE;
+                    for inst in &sub_cfg.cfg.blocks[b].insts {
+                        if !step_inst(
+                            inst,
+                            &mut full_def,
+                            &mut cur_def,
+                            &mut exec_is_entry,
+                            &mut entry_sgprs,
+                            &mut dummy,
+                        ) {
+                            return Vgprs::ALL;
+                        }
+                    }
+                    for s in sub_cfg.cfg.successors(b) {
+                        if s >= n {
+                            continue;
+                        }
+                        if !seen[s] {
+                            seen[s] = true;
+                            in_full[s] = full_def;
+                            in_cur[s] = cur_def;
+                            in_entry[s] = exec_is_entry;
+                            in_es[s] = entry_sgprs;
+                            changed = true;
+                        } else {
+                            let nf = in_full[s].and(full_def);
+                            let nc = in_cur[s].and(cur_def);
+                            let ne = in_entry[s] && exec_is_entry;
+                            let nes = in_es[s].and(entry_sgprs);
+                            if nf != in_full[s]
+                                || nc != in_cur[s]
+                                || ne != in_entry[s]
+                                || nes != in_es[s]
+                            {
+                                in_full[s] = nf;
+                                in_cur[s] = nc;
+                                in_entry[s] = ne;
+                                in_es[s] = nes;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for b in 0..n {
+                if !seen[b] {
+                    continue;
+                }
+                let mut full_def = in_full[b];
+                let mut cur_def = in_cur[b];
+                let mut exec_is_entry = in_entry[b];
+                let mut entry_sgprs = in_es[b];
+                for inst in &sub_cfg.cfg.blocks[b].insts {
+                    if !step_inst(
+                        inst,
+                        &mut full_def,
+                        &mut cur_def,
+                        &mut exec_is_entry,
+                        &mut entry_sgprs,
+                        &mut uninit,
+                    ) {
+                        return Vgprs::ALL;
+                    }
+                }
+                let succs = sub_cfg.cfg.successors(b);
+                if succs.is_empty() || succs.iter().any(|&s| s >= n) {
+                    check_accs(full_def, &mut uninit);
+                }
+            }
+            uninit
+        }
+    }
+}
+
 impl<'a> LoweringCtx<'a> {
     fn rq_enable_ray_query(&mut self) {
         self.b.add_capability(CAP_RAY_QUERY_KHR);
         self.b.add_extension("SPV_KHR_ray_query");
+        if self.opts.target.ray_traversal_primitive_culling {
+            self.b.add_capability(CAP_RAY_TRAVERSAL_PRIMITIVE_CULLING_KHR);
+            self.b.add_extension("SPV_KHR_ray_traversal_primitive_culling");
+        }
     }
 
     fn rq_enable_position_fetch(&mut self) {
@@ -21,10 +414,7 @@ impl<'a> LoweringCtx<'a> {
 
     fn rq_var(&mut self, query: usize) -> u32 {
         let stack = self.rq.query_slot(query);
-        if self.rq_vars.len() <= stack {
-            self.rq_vars.resize(stack + 1, None);
-        }
-        if let Some(id) = self.rq_vars[stack] {
+        if let Some(id) = *slot(&mut self.rq_vars, stack) {
             return id;
         }
         self.rq_enable_ray_query();
@@ -36,10 +426,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn rq_inited_var(&mut self, qidx: usize) -> u32 {
-        if self.rq_inited_vars.len() <= qidx {
-            self.rq_inited_vars.resize(qidx + 1, None);
-        }
-        if let Some(id) = self.rq_inited_vars[qidx] {
+        if let Some(id) = *slot(&mut self.rq_inited_vars, qidx) {
             return id;
         }
         let bool_ty = self.b.ty_bool();
@@ -50,10 +437,7 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn rq_merge_sel_var(&mut self, midx: usize) -> u32 {
-        if self.rq_merge_sel_vars.len() <= midx {
-            self.rq_merge_sel_vars.resize(midx + 1, None);
-        }
-        if let Some(id) = self.rq_merge_sel_vars[midx] {
+        if let Some(id) = *slot(&mut self.rq_merge_sel_vars, midx) {
             return id;
         }
         let u32_ty = self.b.ty_u32();
@@ -79,7 +463,9 @@ impl<'a> LoweringCtx<'a> {
     /// query itself and the walk's RayQuery variable is free for later walks.
     fn rq_copy_merged_attrs(&mut self, qidx: usize) {
         let mut kinds: Vec<AttrKind> = Vec::new();
-        for al in self.rq.attr_loads.values() {
+        let mut loads: Vec<_> = self.rq.attr_loads.iter().collect();
+        loads.sort_by_key(|&(&site, _)| site);
+        for (_, al) in loads {
             if let AttrSource::Merged(m) = al.source
                 && !matches!(al.kind, AttrKind::ConstU32(_))
                 && self.rq.merged_queries[m].queries.contains(&qidx)
@@ -154,8 +540,100 @@ impl<'a> LoweringCtx<'a> {
     }
 
     fn rq_top_level_structure(&mut self, host_tlas_bda: u32) -> u32 {
-        let accel_ty = self.b.ty_accel_struct();
+        let accel_ty = self.b.ty_acceleration_structure();
         self.b.emit_res(OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR, accel_ty, &[host_tlas_bda])
+    }
+
+    fn rq_local(&mut self, ty: u32, init: u32, value: u32) -> u32 {
+        let var = self.b.local_var_init(ty, init);
+        self.b.store(var, value);
+        var
+    }
+
+    fn rq_stash(&mut self, reg: Reg) -> u32 {
+        let value = self.rq_read_reg(reg);
+        let u32_ty = self.b.ty_u32();
+        let c0 = self.b.const_u32(0);
+        self.rq_local(u32_ty, c0, value)
+    }
+
+    fn rq_initialize(&mut self, rq_var: u32, host_tlas_bda: u32, ray: [u32; 6]) {
+        let accel = self.rq_top_level_structure(host_tlas_bda);
+        let [ray_flags, cull_mask, origin, tmin, dir, tmax] = ray;
+        self.b.emit(
+            OP_RAY_QUERY_INITIALIZE_KHR,
+            &[rq_var, accel, ray_flags, cull_mask, origin, tmin, dir, tmax],
+        );
+    }
+
+    fn rq_any_lane(&mut self, lane: u32) -> Result<(u32, u32, u32), SpirvError> {
+        let (lo, hi) = self.rq_wave_ballot(lane)?;
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let c0 = self.b.const_u32(0);
+        let any_u32 = if self.wave64 {
+            self.b.emit_res(OP_BITWISE_OR, u32_ty, &[lo, hi])
+        } else {
+            lo
+        };
+        let any = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[any_u32, c0]);
+        Ok((any, lo, hi))
+    }
+
+    fn rq_is_triangle(&mut self, rq_var: u32, inter: u32, triangle: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let kind = self.b.emit_res(
+            OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
+            u32_ty,
+            &[rq_var, inter],
+        );
+        let want = self.b.const_u32(triangle);
+        self.b.emit_res(OP_I_EQUAL, bool_ty, &[kind, want])
+    }
+
+    fn rq_t_bits(&mut self, rq_var: u32, inter: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let f32_ty = self.b.ty_f32();
+        let t = self.b.emit_res(
+            OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
+            f32_ty,
+            &[rq_var, inter],
+        );
+        self.b.bitcast(u32_ty, t)
+    }
+
+    fn rq_bary(&mut self, rq_var: u32, inter: u32) -> u32 {
+        let f32_ty = self.b.ty_f32();
+        let vec2_ty = self.b.ty_vec(f32_ty, 2);
+        self.b.emit_res(
+            OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
+            vec2_ty,
+            &[rq_var, inter],
+        )
+    }
+
+    fn rq_bary_bits(&mut self, bary: u32, component: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let f32_ty = self.b.ty_f32();
+        let value = self.b.composite_extract(f32_ty, bary, component);
+        self.b.bitcast(u32_ty, value)
+    }
+
+    fn rq_front_face(&mut self, rq_var: u32, inter: u32) -> u32 {
+        let bool_ty = self.b.ty_bool();
+        self.b.emit_res(
+            OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
+            bool_ty,
+            &[rq_var, inter],
+        )
+    }
+
+    fn rq_face_byte(&mut self, front: u32) -> u32 {
+        let u32_ty = self.b.ty_u32();
+        let c_fe = self.b.const_u32(0xFE);
+        let c_ff_byte = self.b.const_u32(0xFF);
+        self.b.select(u32_ty, front, c_fe, c_ff_byte)
     }
 
     pub(crate) fn emit_ray_query(&mut self, qidx: usize) -> Result<(), SpirvError> {
@@ -166,10 +644,10 @@ impl<'a> LoweringCtx<'a> {
         let u32_ty = self.b.ty_u32();
         let u64_ty = self.b.ty_u64();
         let f32_ty = self.b.ty_f32();
-        let vec2_ty = self.b.ty_vec(f32_ty, 2);
+        self.b.ty_vec(f32_ty, 2);
         let vec3_ty = self.b.ty_vec(f32_ty, 3);
         let bool_ty = self.b.ty_bool();
-        self.b.ty_accel_struct();
+        self.b.ty_acceleration_structure();
 
         let c0 = self.b.const_u32(0);
         let c1 = self.b.const_u32(1);
@@ -188,21 +666,13 @@ impl<'a> LoweringCtx<'a> {
             .b
             .emit_res(OP_SHIFT_LEFT_LOGICAL, u64_ty, &[shifted_va, c8_64]);
 
-        let ox_u = self.rq_read_input(q.origin_srcs[0]);
-        let oy_u = self.rq_read_input(q.origin_srcs[1]);
-        let oz_u = self.rq_read_input(q.origin_srcs[2]);
-        let ox = self.b.bitcast(f32_ty, ox_u);
-        let oy = self.b.bitcast(f32_ty, oy_u);
-        let oz = self.b.bitcast(f32_ty, oz_u);
-        let origin_vec = self.b.composite_construct(vec3_ty, &[ox, oy, oz]);
-
-        let dx_u = self.rq_read_input(q.dir_srcs[0]);
-        let dy_u = self.rq_read_input(q.dir_srcs[1]);
-        let dz_u = self.rq_read_input(q.dir_srcs[2]);
-        let dx = self.b.bitcast(f32_ty, dx_u);
-        let dy = self.b.bitcast(f32_ty, dy_u);
-        let dz = self.b.bitcast(f32_ty, dz_u);
-        let dir_vec = self.b.composite_construct(vec3_ty, &[dx, dy, dz]);
+        let mut vec3_of = |srcs: [InputSrc; 3]| {
+            let bits = srcs.map(|src| self.rq_read_input(src));
+            let [x, y, z] = bits.map(|word| self.b.bitcast(f32_ty, word));
+            self.b.composite_construct(vec3_ty, &[x, y, z])
+        };
+        let origin_vec = vec3_of(q.origin_srcs);
+        let dir_vec = vec3_of(q.dir_srcs);
 
         let tmax_u32 = self.rq_read_input(q.tmax_src);
         let tmax_f32 = self.b.bitcast(f32_ty, tmax_u32);
@@ -228,26 +698,42 @@ impl<'a> LoweringCtx<'a> {
             }
         };
 
-        let const_flags = self.b.const_u32(q.const_ray_flags);
+        // The console walks the nearest box first, so the first hit it accepts is as a rule the nearest. The host may
+        // return any hit (RADV on GFX11+ walks the largest box first): a program that reads how far it is needs the
+        // nearest.
+        let mut const_ray_flags = q.const_ray_flags;
+        if self.opts.target.ray_traversal_primitive_culling {
+            // Lifted ray queries only commit triangle intersections (never OpRayQueryGenerateIntersectionKHR),
+            // so SkipAABBsKHR is semantically identical and lets drivers DCE dead AABB traversal branches.
+            const_ray_flags |= ray_flag::SKIP_AABBS;
+        }
+        let nearest_needed = q.live_outs.iter().any(|&(_, kind)| kind == LiveOutKind::CommittedRayT);
+        if nearest_needed {
+            const_ray_flags &= !ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        }
+        let const_flags = self.b.const_u32(const_ray_flags);
         let ray_flags = if let Some(df_reg) = q.dyn_ray_flags {
             let mut dyn_mask: u32 = 0xF7;
-            if (q.const_ray_flags & ray_flag::FORCE_OPAQUE) != 0 {
-                dyn_mask &= !ray_flag::FORCE_NON_OPAQUE;
+            for (set, conflicting) in [
+                (ray_flag::FORCE_OPAQUE, ray_flag::FORCE_NON_OPAQUE),
+                (ray_flag::FORCE_NON_OPAQUE, ray_flag::FORCE_OPAQUE),
+                (
+                    ray_flag::CULL_BACK_FACING_TRIANGLES,
+                    ray_flag::CULL_FRONT_FACING_TRIANGLES,
+                ),
+                (
+                    ray_flag::CULL_FRONT_FACING_TRIANGLES,
+                    ray_flag::CULL_BACK_FACING_TRIANGLES,
+                ),
+                (ray_flag::CULL_OPAQUE, ray_flag::CULL_NON_OPAQUE),
+                (ray_flag::CULL_NON_OPAQUE, ray_flag::CULL_OPAQUE),
+            ] {
+                if (q.const_ray_flags & set) != 0 {
+                    dyn_mask &= !conflicting;
+                }
             }
-            if (q.const_ray_flags & ray_flag::FORCE_NON_OPAQUE) != 0 {
-                dyn_mask &= !ray_flag::FORCE_OPAQUE;
-            }
-            if (q.const_ray_flags & ray_flag::CULL_BACK_FACING_TRIANGLES) != 0 {
-                dyn_mask &= !ray_flag::CULL_FRONT_FACING_TRIANGLES;
-            }
-            if (q.const_ray_flags & ray_flag::CULL_FRONT_FACING_TRIANGLES) != 0 {
-                dyn_mask &= !ray_flag::CULL_BACK_FACING_TRIANGLES;
-            }
-            if (q.const_ray_flags & ray_flag::CULL_OPAQUE) != 0 {
-                dyn_mask &= !ray_flag::CULL_NON_OPAQUE;
-            }
-            if (q.const_ray_flags & ray_flag::CULL_NON_OPAQUE) != 0 {
-                dyn_mask &= !ray_flag::CULL_OPAQUE;
+            if nearest_needed {
+                dyn_mask &= !ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
             }
             let dyn_raw = self.rq_read_reg(df_reg);
             let mask_flags = self.b.const_u32(dyn_mask);
@@ -256,6 +742,9 @@ impl<'a> LoweringCtx<'a> {
         } else {
             const_flags
         };
+        let ray = [
+            ray_flags, cull_mask, origin_vec, tmin_f32, dir_vec, tmax_f32,
+        ];
 
         let mut lane_active = self.exec_active();
         if let Some(sr) = q.active_mask_sgpr {
@@ -314,20 +803,37 @@ impl<'a> LoweringCtx<'a> {
             .b
             .select(bool_ty, lane_active, has_valid_tlas, prev_inited);
         self.b.store(rq_inited_var, next_inited);
-        let lane_active_var = self.b.local_var_init(bool_ty, c_false);
-        self.b.store(lane_active_var, lane_active);
-        let valid_tlas_var = self.b.local_var_init(bool_ty, c_false);
-        self.b.store(valid_tlas_var, has_valid_tlas);
-        let tmax_in_var = self.b.local_var_init(u32_ty, c0);
-        self.b.store(tmax_in_var, tmax_u32);
+        let lane_active_var = self.rq_local(bool_ty, c_false, lane_active);
+        let valid_tlas_var = self.rq_local(bool_ty, c_false, has_valid_tlas);
+        let tmax_in_var = self.rq_local(u32_ty, c0, tmax_u32);
 
-        let mut acc_vars: Vec<u32> = Vec::with_capacity(q.accumulators.len());
-        for acc in &q.accumulators {
-            let init_v = self.rq_read_reg(acc.header_reg);
-            let var = self.b.local_var_init(u32_ty, c0);
-            self.b.store(var, init_v);
-            acc_vars.push(var);
-        }
+        let acc_vars: Vec<u32> = q
+            .accumulators
+            .iter()
+            .map(|acc| self.rq_stash(acc.header_reg))
+            .collect();
+        let acc_restores_header: Vec<bool> = q
+            .accumulators
+            .iter()
+            .enumerate()
+            .map(|(k, acc)| {
+                q.callback.is_some()
+                    && (acc.out_regs.contains(&acc.header_reg)
+                        || q.live_outs.iter().any(|&(r, kind)| {
+                            r == acc.header_reg
+                                && matches!(kind, LiveOutKind::Accumulator(j) if j == k)
+                        }))
+                    && !q.live_outs.iter().any(|&(r, kind)| {
+                        r == acc.header_reg
+                            && !matches!(kind, LiveOutKind::Accumulator(j) if j == k)
+                    })
+                    && !q
+                        .accumulators
+                        .iter()
+                        .enumerate()
+                        .any(|(j, other)| j != k && other.out_regs.contains(&acc.header_reg))
+            })
+            .collect();
 
         if let Some(cb) = &q.callback {
             let saved_exec_lo_var = self.b.local_var_init(u32_ty, c0);
@@ -342,41 +848,131 @@ impl<'a> LoweringCtx<'a> {
                 None
             };
 
-            let mut inv_vars: Vec<(Reg, u32)> = Vec::with_capacity(cb.saved_invariants.len());
-            for &r in &cb.saved_invariants {
-                let val = self.rq_read_reg(r);
-                let var = self.b.local_var_init(u32_ty, c0);
-                self.b.store(var, val);
-                inv_vars.push((r, var));
-            }
-            let mut fwd_vars: Vec<(Reg, u32)> = Vec::with_capacity(cb.forwarded_regs.len());
-            for &(dst_r, src_r) in &cb.forwarded_regs {
-                let val = self.rq_read_reg(src_r);
-                let var = self.b.local_var_init(u32_ty, c0);
-                self.b.store(var, val);
-                fwd_vars.push((dst_r, var));
-            }
+            let inv_vars: Vec<(Reg, u32)> = cb
+                .saved_invariants
+                .iter()
+                .map(|&r| (r, self.rq_stash(r)))
+                .collect();
+            let fwd_vars: Vec<(Reg, u32)> = cb
+                .forwarded_regs
+                .iter()
+                .map(|&(dst_r, src_r)| (dst_r, self.rq_stash(src_r)))
+                .collect();
 
             let init_lbl = self.b.alloc_id();
             let after_init = self.b.alloc_id();
             self.b.selection_merge(after_init);
             self.b.branch_cond(can_trace, init_lbl, after_init);
             self.b.label(init_lbl);
-            let accel = self.rq_top_level_structure(host_tlas_bda);
-            self.b.emit(
-                OP_RAY_QUERY_INITIALIZE_KHR,
-                &[
-                    rq_var, accel, ray_flags, cull_mask, origin_vec, tmin_f32, dir_vec, tmax_f32,
-                ],
-            );
+            self.rq_initialize(rq_var, host_tlas_bda, ray);
             self.b.branch(after_init);
             self.b.label(after_init);
             self.invalidate_cache();
 
-            let lane_more_var = self.b.local_var_init(bool_ty, c_false);
-            self.b.store(lane_more_var, can_trace);
+            let lane_more_var = self.rq_local(bool_ty, c_false, can_trace);
             let cand_is_tri_var = self.b.local_var_init(bool_ty, c_false);
             let commit_var = self.b.local_var_init(bool_ty, c_false);
+
+            let cb_clobber_vgprs: Vec<u8> = if self.can_clobber_dead_vgprs() {
+                let mut always_restored = crate::gfx10::effects::Vgprs::NONE;
+                for &(r, _) in &inv_vars {
+                    if let Reg::V(v) = r {
+                        always_restored.insert(v);
+                    }
+                }
+                for (acc, &restore) in q.accumulators.iter().zip(&acc_restores_header) {
+                    if restore
+                        && let Reg::V(v) = acc.header_reg
+                    {
+                        always_restored.insert(v);
+                    }
+                }
+                let extra = if !self.vgpr_live_in.is_empty() && cb_exec_within_entry(cb, self.wave64)
+                {
+                    let pixel = self.opts.stage == super::super::ShaderStage::Pixel;
+                    let mut cross_lane_vgprs = crate::gfx10::effects::Vgprs::NONE;
+                    let mut setup_written = always_restored;
+                    let mut mark_setup = |r: Reg| {
+                        if let Reg::V(v) = r {
+                            setup_written.insert(v);
+                        }
+                    };
+                    for &(r, _) in &fwd_vars {
+                        mark_setup(r);
+                    }
+                    for r in cb.bound_regs(self.wave64) {
+                        mark_setup(r);
+                    }
+                    for acc in &q.accumulators {
+                        mark_setup(acc.header_reg);
+                        for &r in &acc.in_loop_regs {
+                            mark_setup(r);
+                        }
+                    }
+                    let mut written = setup_written;
+                    for inst in cb.body.instructions() {
+                        let fields = inst.fields(self.wave64);
+                        let name = inst.name().unwrap_or("");
+                        let e = crate::gfx10::effects::Effects::of(inst, &fields, self.wave64);
+                        written = written.or(e.vgpr.write);
+                        if name != "v_readfirstlane_b32" && e.cross_lane(pixel) {
+                            cross_lane_vgprs = cross_lane_vgprs.or(e.vgpr.read).or(e.vgpr.write);
+                        }
+                    }
+                    let uninit_read =
+                        cb_uninit_read_vgprs(cb, &q.accumulators, setup_written, self.wave64);
+                    let exit_live = self.vgpr_live_in[q.exit];
+                    let mut safe_overwrite = always_restored;
+                    if self.exec_all && q.active_mask_sgpr.is_none() {
+                        for &(r, kind) in &q.live_outs {
+                            if let Reg::V(v) = r
+                                && matches!(
+                                    kind,
+                                    LiveOutKind::CommittedHitSentinel
+                                        | LiveOutKind::IterOverflowZero
+                                        | LiveOutKind::Accumulator(_)
+                                        | LiveOutKind::CommittedRayT
+                                )
+                            {
+                                safe_overwrite.insert(v);
+                            }
+                        }
+                        for acc in &q.accumulators {
+                            for &r in &acc.out_regs {
+                                if let Reg::V(v) = r {
+                                    safe_overwrite.insert(v);
+                                }
+                            }
+                        }
+                    }
+                    written
+                        .minus(exit_live.minus(safe_overwrite))
+                        .minus(cross_lane_vgprs)
+                        .minus(uninit_read)
+                } else {
+                    crate::gfx10::effects::Vgprs::NONE
+                };
+                always_restored
+                    .or(extra)
+                    .regs()
+                    .filter(|&v| !self.is_shared_vgpr(v) && !self.lane_regs.contains_key(&v))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let cb_clobber_val = (!cb_clobber_vgprs.is_empty()).then(|| {
+                if self.opts.target.nvidia_shapes {
+                    c0
+                } else {
+                    self.b.undef(u32_ty)
+                }
+            });
+            if let Some(val) = cb_clobber_val {
+                for &v in &cb_clobber_vgprs {
+                    let slot = self.vgpr_var(v);
+                    self.b.write_register(slot, val);
+                }
+            }
 
             let loop_hdr = self.b.alloc_id();
             let loop_body = self.b.alloc_id();
@@ -409,13 +1005,7 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(chk_tri_lbl);
             let c_cand = self.b.const_u32(RQ_INTERSECTION_CANDIDATE);
-            let ctype = self.b.emit_res(
-                OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
-                u32_ty,
-                &[rq_var, c_cand],
-            );
-            let c_cand_tri = self.b.const_u32(RQ_CANDIDATE_TRIANGLE);
-            let is_tri = self.b.emit_res(OP_I_EQUAL, bool_ty, &[ctype, c_cand_tri]);
+            let is_tri = self.rq_is_triangle(rq_var, c_cand, RQ_CANDIDATE_TRIANGLE);
             self.b.store(cand_is_tri_var, is_tri);
             self.b.branch(after_chk_tri);
 
@@ -426,15 +1016,7 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
 
             let lane_more_now = self.b.load(bool_ty, lane_more_var);
-            let (more_lo, more_hi) = self.rq_wave_ballot(lane_more_now)?;
-            let more_any_u32 = if self.wave64 {
-                self.b.emit_res(OP_BITWISE_OR, u32_ty, &[more_lo, more_hi])
-            } else {
-                more_lo
-            };
-            let any_more = self
-                .b
-                .emit_res(OP_I_NOT_EQUAL, bool_ty, &[more_any_u32, c0]);
+            let (any_more, _, _) = self.rq_any_lane(lane_more_now)?;
             let stay_lbl = self.b.alloc_id();
             self.b.selection_merge(stay_lbl);
             self.b.branch_cond(any_more, stay_lbl, loop_merge);
@@ -443,13 +1025,7 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
 
             let cand_tri_now = self.b.load(bool_ty, cand_is_tri_var);
-            let (cb_lo, cb_hi) = self.rq_wave_ballot(cand_tri_now)?;
-            let cb_any_u32 = if self.wave64 {
-                self.b.emit_res(OP_BITWISE_OR, u32_ty, &[cb_lo, cb_hi])
-            } else {
-                cb_lo
-            };
-            let any_cb = self.b.emit_res(OP_I_NOT_EQUAL, bool_ty, &[cb_any_u32, c0]);
+            let (any_cb, cb_lo, cb_hi) = self.rq_any_lane(cand_tri_now)?;
             let run_cb_lbl = self.b.alloc_id();
             let after_cb = self.b.alloc_id();
             self.b.selection_merge(after_cb);
@@ -467,8 +1043,7 @@ impl<'a> LoweringCtx<'a> {
                     PreboundLane::Const(true) => self.b.load(bool_ty, cand_is_tri_var),
                     PreboundLane::Const(false) => c_false,
                     PreboundLane::CandFrontFace => {
-                        let ff_var = self.b.local_var_init(bool_ty, c_false);
-                        self.b.store(ff_var, c_false);
+                        let ff_var = self.rq_local(bool_ty, c_false, c_false);
                         let is_c = self.b.load(bool_ty, cand_is_tri_var);
                         let ff_t = self.b.alloc_id();
                         let ff_m = self.b.alloc_id();
@@ -476,11 +1051,7 @@ impl<'a> LoweringCtx<'a> {
                         self.b.branch_cond(is_c, ff_t, ff_m);
                         self.b.label(ff_t);
                         let c_cand = self.b.const_u32(RQ_INTERSECTION_CANDIDATE);
-                        let ff = self.b.emit_res(
-                            OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
-                            bool_ty,
-                            &[rq_var, c_cand],
-                        );
+                        let ff = self.rq_front_face(rq_var, c_cand);
                         self.b.store(ff_var, ff);
                         self.b.branch(ff_m);
                         self.b.label(ff_m);
@@ -496,15 +1067,24 @@ impl<'a> LoweringCtx<'a> {
             }
 
             for &(r, var) in &inv_vars {
+                let v = self.b.load(u32_ty, var);
+                self.rq_write_reg_raw(r, v);
+            }
+            for &(r, var) in &fwd_vars {
                 if matches!(r, Reg::S(_)) {
                     let v = self.b.load(u32_ty, var);
                     self.rq_write_reg_raw(r, v);
                 }
             }
-            for &(dst_r, var) in &fwd_vars {
-                if matches!(dst_r, Reg::S(_)) {
+            for ((acc, &var), &restore) in q
+                .accumulators
+                .iter()
+                .zip(&acc_vars)
+                .zip(&acc_restores_header)
+            {
+                if restore {
                     let v = self.b.load(u32_ty, var);
-                    self.rq_write_reg_raw(dst_r, v);
+                    self.rq_write_reg_raw(acc.header_reg, v);
                 }
             }
 
@@ -516,76 +1096,51 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(setup_lbl);
             self.invalidate_cache();
-            for &(r, var) in &inv_vars {
+            for &(r, var) in &fwd_vars {
                 if !matches!(r, Reg::S(_)) {
                     let v = self.b.load(u32_ty, var);
                     self.rq_write_reg_raw(r, v);
                 }
             }
-            for &(dst_r, var) in &fwd_vars {
-                if !matches!(dst_r, Reg::S(_)) {
-                    let v = self.b.load(u32_ty, var);
-                    self.rq_write_reg_raw(dst_r, v);
+            for ((acc, &var), &restore) in q
+                .accumulators
+                .iter()
+                .zip(&acc_vars)
+                .zip(&acc_restores_header)
+            {
+                let v = self.b.load(u32_ty, var);
+                if !restore {
+                    self.rq_write_reg_raw(acc.header_reg, v);
                 }
-            }
-            for (k, acc) in q.accumulators.iter().enumerate() {
-                let v = self.b.load(u32_ty, acc_vars[k]);
-                self.rq_write_reg_raw(acc.header_reg, v);
                 for &ir in &acc.in_loop_regs {
                     self.rq_write_reg_raw(ir, v);
                 }
             }
 
             let c_cand = self.b.const_u32(RQ_INTERSECTION_CANDIDATE);
-            let cand_t_f = self.b.emit_res(
-                OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
-                f32_ty,
-                &[rq_var, c_cand],
-            );
-            let cand_t_u = self.b.bitcast(u32_ty, cand_t_f);
-            self.rq_write_reg_raw(cb.cand_t_reg, cand_t_u);
+            let cand_t = self.rq_t_bits(rq_var, c_cand);
+            self.rq_write_reg_raw(cb.cand_t_reg, cand_t);
 
-            if cb.cand_inv_d_reg.is_some() || cb.cand_ff_reg.is_some() {
-                let ff = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
-                    bool_ty,
-                    &[rq_var, c_cand],
-                );
-                if let Some(inv_r) = cb.cand_inv_d_reg {
-                    let pos1 = self.b.const_u32(1.0f32.to_bits());
-                    let neg1 = self.b.const_u32((-1.0f32).to_bits());
-                    let inv_val = self.b.select(u32_ty, ff, pos1, neg1);
-                    self.rq_write_reg_raw(inv_r, inv_val);
-                }
-                if let Some(ff_r) = cb.cand_ff_reg {
-                    let c_fe = self.b.const_u32(0xFE);
-                    let c_ff_byte = self.b.const_u32(0xFF);
-                    let ff_val = self.b.select(u32_ty, ff, c_fe, c_ff_byte);
-                    self.rq_write_reg_raw(ff_r, ff_val);
-                }
+            let front = self.rq_front_face(rq_var, c_cand);
+            let pos1 = self.b.const_u32(1.0f32.to_bits());
+            let neg1 = self.b.const_u32((-1.0f32).to_bits());
+            let inv_val = self.b.select(u32_ty, front, pos1, neg1);
+            self.rq_write_reg_raw(cb.cand_inv_d_reg, inv_val);
+            if let Some(ff_r) = cb.cand_ff_reg {
+                let ff_val = self.rq_face_byte(front);
+                self.rq_write_reg_raw(ff_r, ff_val);
             }
             if cb.cand_u_reg.is_some() || cb.cand_v_reg.is_some() {
-                let bary = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
-                    vec2_ty,
-                    &[rq_var, c_cand],
-                );
-                if let Some(u_r) = cb.cand_u_reg {
-                    let bu = self.b.composite_extract(f32_ty, bary, 0);
-                    let bu_u = self.b.bitcast(u32_ty, bu);
-                    self.rq_write_reg_raw(u_r, bu_u);
-                }
-                if let Some(v_r) = cb.cand_v_reg {
-                    let bv = self.b.composite_extract(f32_ty, bary, 1);
-                    let bv_u = self.b.bitcast(u32_ty, bv);
-                    self.rq_write_reg_raw(v_r, bv_u);
+                let bary = self.rq_bary(rq_var, c_cand);
+                for (component, reg) in [cb.cand_u_reg, cb.cand_v_reg].into_iter().enumerate() {
+                    if let Some(r) = reg {
+                        let bits = self.rq_bary_bits(bary, component as u32);
+                        self.rq_write_reg_raw(r, bits);
+                    }
                 }
             }
-            let sentinel = self.b.const_u32(((qidx as u32) + 1) << 3);
-            for &r in &cb.cand_tri_regs {
-                self.rq_write_reg_raw(r, sentinel);
-            }
-            for &r in &cb.cand_inst_regs {
+            let sentinel = self.b.const_u32(query_sentinel(qidx));
+            for &r in cb.cand_tri_regs.iter().chain(&cb.cand_inst_regs) {
                 self.rq_write_reg_raw(r, sentinel);
             }
             let flag_init = self.b.const_u32(cb.cand_flag_init);
@@ -593,14 +1148,9 @@ impl<'a> LoweringCtx<'a> {
                 self.rq_write_reg_raw(r, flag_init);
             }
 
+            let [tri_old, inst_old, u_old, v_old, ff_old] = cb.committed_old_regs;
             let c_comm = self.b.const_u32(RQ_INTERSECTION_COMMITTED);
-            let comm_ty = self.b.emit_res(
-                OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
-                u32_ty,
-                &[rq_var, c_comm],
-            );
-            let c_comm_tri = self.b.const_u32(RQ_COMMITTED_TRIANGLE);
-            let has_comm = self.b.emit_res(OP_I_EQUAL, bool_ty, &[comm_ty, c_comm_tri]);
+            let has_comm = self.rq_is_triangle(rq_var, c_comm, RQ_COMMITTED_TRIANGLE);
             let comm_hit_lbl = self.b.alloc_id();
             let comm_miss_lbl = self.b.alloc_id();
             let comm_merge = self.b.alloc_id();
@@ -609,46 +1159,24 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(comm_hit_lbl);
             self.invalidate_cache();
-            let old_t_f = self.b.emit_res(
-                OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
-                f32_ty,
-                &[rq_var, c_comm],
-            );
-            let old_t_u = self.b.bitcast(u32_ty, old_t_f);
-            self.rq_write_reg_raw(cb.committed_t_old_reg, old_t_u);
-            if let Some(r) = cb.committed_tri_old_reg {
+            let old_t = self.rq_t_bits(rq_var, c_comm);
+            self.rq_write_reg_raw(cb.committed_t_old_reg, old_t);
+            for r in [tri_old, inst_old].into_iter().flatten() {
                 self.rq_write_reg_raw(r, sentinel);
             }
-            if let Some(r) = cb.committed_inst_old_reg {
-                self.rq_write_reg_raw(r, sentinel);
-            }
-            if cb.committed_u_old_reg.is_some() || cb.committed_v_old_reg.is_some() {
-                let obary = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
-                    vec2_ty,
-                    &[rq_var, c_comm],
-                );
-                if let Some(r) = cb.committed_u_old_reg {
-                    let ou = self.b.composite_extract(f32_ty, obary, 0);
-                    let ou_u = self.b.bitcast(u32_ty, ou);
-                    self.rq_write_reg_raw(r, ou_u);
-                }
-                if let Some(r) = cb.committed_v_old_reg {
-                    let ov = self.b.composite_extract(f32_ty, obary, 1);
-                    let ov_u = self.b.bitcast(u32_ty, ov);
-                    self.rq_write_reg_raw(r, ov_u);
+            if u_old.is_some() || v_old.is_some() {
+                let bary = self.rq_bary(rq_var, c_comm);
+                for (component, reg) in [u_old, v_old].into_iter().enumerate() {
+                    if let Some(r) = reg {
+                        let bits = self.rq_bary_bits(bary, component as u32);
+                        self.rq_write_reg_raw(r, bits);
+                    }
                 }
             }
-            if let Some(r) = cb.committed_ff_old_reg {
-                let off = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
-                    bool_ty,
-                    &[rq_var, c_comm],
-                );
-                let c_fe = self.b.const_u32(0xFE);
-                let c_ff_byte = self.b.const_u32(0xFF);
-                let off_val = self.b.select(u32_ty, off, c_fe, c_ff_byte);
-                self.rq_write_reg_raw(r, off_val);
+            if let Some(r) = ff_old {
+                let front = self.rq_front_face(rq_var, c_comm);
+                let face = self.rq_face_byte(front);
+                self.rq_write_reg_raw(r, face);
             }
             self.b.branch(comm_merge);
 
@@ -656,19 +1184,10 @@ impl<'a> LoweringCtx<'a> {
             self.invalidate_cache();
             let tmax_in_val = self.b.load(u32_ty, tmax_in_var);
             self.rq_write_reg_raw(cb.committed_t_old_reg, tmax_in_val);
-            if let Some(r) = cb.committed_tri_old_reg {
+            for r in [tri_old, inst_old, u_old, v_old].into_iter().flatten() {
                 self.rq_write_reg_raw(r, c0);
             }
-            if let Some(r) = cb.committed_inst_old_reg {
-                self.rq_write_reg_raw(r, c0);
-            }
-            if let Some(r) = cb.committed_u_old_reg {
-                self.rq_write_reg_raw(r, c0);
-            }
-            if let Some(r) = cb.committed_v_old_reg {
-                self.rq_write_reg_raw(r, c0);
-            }
-            if let Some(r) = cb.committed_ff_old_reg {
+            if let Some(r) = ff_old {
                 let c_ff_byte = self.b.const_u32(0xFF);
                 self.rq_write_reg_raw(r, c_ff_byte);
             }
@@ -699,6 +1218,11 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(post_lbl);
             self.invalidate_cache();
+            if self.sun.is_some()
+                && let Some(walk) = self.rq.sun_walk(qidx)
+            {
+                self.sun_decide(walk, rq_var, commit_var)?;
+            }
             let should_commit = match cb.commit_decision {
                 CommitDecision::Always => c_true,
                 CommitDecision::Never => c_false,
@@ -719,9 +1243,9 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(after_commit);
             self.invalidate_cache();
-            for (k, acc) in q.accumulators.iter().enumerate() {
+            for (acc, &var) in q.accumulators.iter().zip(&acc_vars) {
                 let next_v = self.rq_read_reg(acc.next_reg);
-                self.b.store(acc_vars[k], next_v);
+                self.b.store(var, next_v);
             }
             self.b.branch(after_post);
 
@@ -741,6 +1265,12 @@ impl<'a> LoweringCtx<'a> {
 
             self.b.label(loop_cont);
             self.invalidate_cache();
+            if let Some(val) = cb_clobber_val {
+                for &v in &cb_clobber_vgprs {
+                    let slot = self.vgpr_var(v);
+                    self.b.write_register(slot, val);
+                }
+            }
             self.b.branch(loop_hdr);
 
             self.b.label(loop_merge);
@@ -750,6 +1280,17 @@ impl<'a> LoweringCtx<'a> {
                 let v = self.b.load(u32_ty, var);
                 self.rq_write_reg_raw(r, v);
             }
+            for ((acc, &var), &restore) in q
+                .accumulators
+                .iter()
+                .zip(&acc_vars)
+                .zip(&acc_restores_header)
+            {
+                if restore {
+                    let v = self.b.load(u32_ty, var);
+                    self.rq_write_reg_raw(acc.header_reg, v);
+                }
+            }
         } else {
             let trace_lbl = self.b.alloc_id();
             let after_trace = self.b.alloc_id();
@@ -757,13 +1298,7 @@ impl<'a> LoweringCtx<'a> {
             self.b.branch_cond(can_trace, trace_lbl, after_trace);
 
             self.b.label(trace_lbl);
-            let accel = self.rq_top_level_structure(host_tlas_bda);
-            self.b.emit(
-                OP_RAY_QUERY_INITIALIZE_KHR,
-                &[
-                    rq_var, accel, ray_flags, cull_mask, origin_vec, tmin_f32, dir_vec, tmax_f32,
-                ],
-            );
+            self.rq_initialize(rq_var, host_tlas_bda, ray);
             let p_hdr = self.b.alloc_id();
             let p_cont = self.b.alloc_id();
             let p_merge = self.b.alloc_id();
@@ -793,28 +1328,21 @@ impl<'a> LoweringCtx<'a> {
         self.invalidate_cache();
 
         let valid_tlas_now = self.b.load(bool_ty, valid_tlas_var);
-        let has_hit_var = self.b.local_var_init(bool_ty, c_false);
-        self.b.store(has_hit_var, c_false);
+        let has_hit_var = self.rq_local(bool_ty, c_false, c_false);
         let chk_hit = self.b.alloc_id();
         let after_chk_hit = self.b.alloc_id();
         self.b.selection_merge(after_chk_hit);
         self.b.branch_cond(valid_tlas_now, chk_hit, after_chk_hit);
         self.b.label(chk_hit);
         let c_comm = self.b.const_u32(RQ_INTERSECTION_COMMITTED);
-        let comm_ty = self.b.emit_res(
-            OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
-            u32_ty,
-            &[rq_var, c_comm],
-        );
-        let c_comm_tri = self.b.const_u32(RQ_COMMITTED_TRIANGLE);
-        let hit_b = self.b.emit_res(OP_I_EQUAL, bool_ty, &[comm_ty, c_comm_tri]);
+        let hit_b = self.rq_is_triangle(rq_var, c_comm, RQ_COMMITTED_TRIANGLE);
         self.b.store(has_hit_var, hit_b);
         self.b.branch(after_chk_hit);
         self.b.label(after_chk_hit);
         self.invalidate_cache();
 
         let has_hit = self.b.load(bool_ty, has_hit_var);
-        let sentinel = self.b.const_u32(((qidx as u32) + 1) << 3);
+        let sentinel = self.b.const_u32(query_sentinel(qidx));
 
         for &(reg, kind) in &q.live_outs {
             match kind {
@@ -826,15 +1354,26 @@ impl<'a> LoweringCtx<'a> {
                     self.rq_write_reg_raw(reg, c0);
                 }
                 LiveOutKind::Accumulator(k) => {
-                    let v = self.b.load(u32_ty, acc_vars[k]);
-                    self.rq_write_reg_raw(reg, v);
+                    if !(acc_restores_header[k] && reg == q.accumulators[k].header_reg) {
+                        let v = self.b.load(u32_ty, acc_vars[k]);
+                        self.rq_write_reg_raw(reg, v);
+                    }
                 }
                 _ => {}
             }
         }
-        for (k, acc) in q.accumulators.iter().enumerate() {
-            let v = self.b.load(u32_ty, acc_vars[k]);
+        for ((acc, &var), &restore) in q
+            .accumulators
+            .iter()
+            .zip(&acc_vars)
+            .zip(&acc_restores_header)
+        {
+            let mut loaded = None;
             for &r in &acc.out_regs {
+                if restore && r == acc.header_reg {
+                    continue;
+                }
+                let v = *loaded.get_or_insert_with(|| self.b.load(u32_ty, var));
                 self.rq_write_reg_raw(r, v);
             }
         }
@@ -864,50 +1403,19 @@ impl<'a> LoweringCtx<'a> {
             for &(reg, kind) in &q.live_outs {
                 match kind {
                     LiveOutKind::CommittedRayT => {
-                        let t_u = *t_cache.get_or_insert_with(|| {
-                            let tf = self.b.emit_res(
-                                OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
-                                f32_ty,
-                                &[rq_var, c_comm],
-                            );
-                            self.b.bitcast(u32_ty, tf)
-                        });
+                        let t_u = *t_cache.get_or_insert_with(|| self.rq_t_bits(rq_var, c_comm));
                         self.rq_write_reg_raw(reg, t_u);
                     }
-                    LiveOutKind::CommittedBaryU => {
-                        let bary = *bary_cache.get_or_insert_with(|| {
-                            self.b.emit_res(
-                                OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
-                                vec2_ty,
-                                &[rq_var, c_comm],
-                            )
-                        });
-                        let bu = self.b.composite_extract(f32_ty, bary, 0);
-                        let bu_u = self.b.bitcast(u32_ty, bu);
-                        self.rq_write_reg_raw(reg, bu_u);
-                    }
-                    LiveOutKind::CommittedBaryV => {
-                        let bary = *bary_cache.get_or_insert_with(|| {
-                            self.b.emit_res(
-                                OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
-                                vec2_ty,
-                                &[rq_var, c_comm],
-                            )
-                        });
-                        let bv = self.b.composite_extract(f32_ty, bary, 1);
-                        let bv_u = self.b.bitcast(u32_ty, bv);
-                        self.rq_write_reg_raw(reg, bv_u);
+                    LiveOutKind::CommittedBaryU | LiveOutKind::CommittedBaryV => {
+                        let bary = *bary_cache.get_or_insert_with(|| self.rq_bary(rq_var, c_comm));
+                        let component = u32::from(kind == LiveOutKind::CommittedBaryV);
+                        let bits = self.rq_bary_bits(bary, component);
+                        self.rq_write_reg_raw(reg, bits);
                     }
                     LiveOutKind::CommittedFrontFace => {
                         let ff_u = *ff_cache.get_or_insert_with(|| {
-                            let ff = self.b.emit_res(
-                                OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
-                                bool_ty,
-                                &[rq_var, c_comm],
-                            );
-                            let c_fe = self.b.const_u32(0xFE);
-                            let c_ff_byte = self.b.const_u32(0xFF);
-                            self.b.select(u32_ty, ff, c_fe, c_ff_byte)
+                            let front = self.rq_front_face(rq_var, c_comm);
+                            self.rq_face_byte(front)
                         });
                         self.rq_write_reg_raw(reg, ff_u);
                     }
@@ -934,7 +1442,6 @@ impl<'a> LoweringCtx<'a> {
         self.b.label(after_lo);
         self.invalidate_cache();
         self.rq_copy_merged_attrs(qidx);
-        let _ = c1;
         Ok(())
     }
 
@@ -981,6 +1488,50 @@ impl<'a> LoweringCtx<'a> {
         Ok(())
     }
 
+    /// The condition of the branch that ends `sub_b`. Where each lane decides by its own candidate, a lane that is off
+    /// goes with lanes that are on. Paired lanes trade masks across barriers, which all of them have to reach, so they
+    /// stay together.
+    fn callback_branch_cond(&mut self, sub: &CallbackSubCfg, sub_b: usize, cond_op: &Cond) -> u32 {
+        if !sub.lane_branches.contains(&sub_b) || self.w64.active() {
+            return self.eval_branch_cond(cond_op);
+        }
+        let bool_ty = self.b.ty_bool();
+        let lo = self.read_sgpr(VCC);
+        let hi = if self.wave64 { self.read_sgpr(VCC + 1) } else { self.b.const_u32(0) };
+        let on = self.exec_active();
+        let mine = self.lane_bit_from_mask(lo, hi);
+        let any = self.eval_branch_cond(&Cond::Op("s_cbranch_vccnz"));
+        let set = self.b.select(bool_ty, on, mine, any);
+        if matches!(cond_op, Cond::Op("s_cbranch_vccz")) {
+            self.b.emit_res(OP_LOGICAL_NOT, bool_ty, &[set])
+        } else {
+            set
+        }
+    }
+
+    /// Before lanes part or meet: keeps whether this lane is on.
+    fn callback_leave(&mut self, on_var: Option<u32>) {
+        if let Some(on_var) = on_var {
+            let on = self.exec_active();
+            self.b.store(on_var, on);
+        }
+    }
+
+    /// After it: makes EXEC the lanes that are here and on. Each way keeps a mask of its own lanes; where ways meet, a
+    /// lane would bring that of its own way, and a mask has to be the same for every lane that reads it.
+    fn callback_join(&mut self, on_var: Option<u32>) -> Result<(), SpirvError> {
+        if let Some(on_var) = on_var {
+            let bool_ty = self.b.ty_bool();
+            let on = self.b.load(bool_ty, on_var);
+            let (lo, hi) = self.rq_wave_ballot(on)?;
+            self.write_sgpr(EXEC, lo);
+            if self.wave64 {
+                self.write_sgpr(EXEC + 1, hi);
+            }
+        }
+        Ok(())
+    }
+
     fn lower_callback_sub_cfg(&mut self, sub: &CallbackSubCfg) -> Result<(), SpirvError> {
         if sub.cfg.blocks.is_empty() {
             return Ok(());
@@ -989,6 +1540,12 @@ impl<'a> LoweringCtx<'a> {
             self.lower_callback_block(sub, 0)?;
             return Ok(());
         }
+
+        let on_var = (!sub.lane_branches.is_empty() && !self.w64.active()).then(|| {
+            let bool_ty = self.b.ty_bool();
+            let off = self.b.const_bool(false);
+            self.b.local_var_init(bool_ty, off)
+        });
 
         let plan = sub.cfg.plan();
         if let CfgPlan::Structured(region) = plan
@@ -1006,7 +1563,7 @@ impl<'a> LoweringCtx<'a> {
             self.b.label(wrap_body);
             self.invalidate_cache();
 
-            let ended = self.lower_cb_region(&region, sub, cb_done)?;
+            let ended = self.lower_cb_region(&region, sub, cb_done, on_var)?;
             if !ended {
                 self.b.branch(cb_done);
             }
@@ -1025,6 +1582,7 @@ impl<'a> LoweringCtx<'a> {
         let end_pc = self.b.const_u32(u32::MAX);
         let cb_pc_var = self.b.local_var_init(u32_ty, c0);
         self.b.store(cb_pc_var, c0);
+        self.callback_leave(on_var);
 
         let loop_hdr = self.b.alloc_id();
         let loop_body = self.b.alloc_id();
@@ -1056,7 +1614,9 @@ impl<'a> LoweringCtx<'a> {
         for (i, blk) in sub.cfg.blocks.iter().enumerate() {
             self.b.label(case_lbls[i]);
             self.invalidate_cache();
+            self.callback_join(on_var)?;
             self.lower_callback_block(sub, i)?;
+            self.callback_leave(on_var);
             match blk.term {
                 Terminator::Jump(t) => {
                     let tc = self.b.const_u32(t as u32);
@@ -1067,7 +1627,7 @@ impl<'a> LoweringCtx<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let cond = self.eval_branch_cond(cond_op);
+                    let cond = self.callback_branch_cond(sub, i, &cond_op);
                     let tc = self.b.const_u32(taken as u32);
                     let fc = self.b.const_u32(not_taken as u32);
                     let next = self.b.select(u32_ty, cond, tc, fc);
@@ -1100,6 +1660,7 @@ impl<'a> LoweringCtx<'a> {
         region: &Region,
         sub: &CallbackSubCfg,
         cb_done: u32,
+        on_var: Option<u32>,
     ) -> Result<bool, SpirvError> {
         match region {
             Region::Block(b) => {
@@ -1113,7 +1674,7 @@ impl<'a> LoweringCtx<'a> {
             }
             Region::Seq(items) => {
                 for item in items {
-                    if self.lower_cb_region(item, sub, cb_done)? {
+                    if self.lower_cb_region(item, sub, cb_done, on_var)? {
                         return Ok(true);
                     }
                 }
@@ -1126,7 +1687,9 @@ impl<'a> LoweringCtx<'a> {
                 else_body,
             } => {
                 self.lower_callback_block(sub, *header)?;
-                let cond = self.eval_branch_cond(cond_op);
+                let joined = on_var.filter(|_| sub.lane_branches.contains(header));
+                self.callback_leave(joined);
+                let cond = self.callback_branch_cond(sub, *header, cond_op);
                 let merge_lbl = self.b.alloc_id();
                 let then_lbl = self.b.alloc_id();
                 if let Some(else_r) = else_body {
@@ -1136,15 +1699,19 @@ impl<'a> LoweringCtx<'a> {
 
                     self.b.label(then_lbl);
                     self.invalidate_cache();
-                    let t_ended = self.lower_cb_region(then_body, sub, cb_done)?;
+                    self.callback_join(joined)?;
+                    let t_ended = self.lower_cb_region(then_body, sub, cb_done, on_var)?;
                     if !t_ended {
+                        self.callback_leave(joined);
                         self.b.branch(merge_lbl);
                     }
 
                     self.b.label(else_lbl);
                     self.invalidate_cache();
-                    let e_ended = self.lower_cb_region(else_r, sub, cb_done)?;
+                    self.callback_join(joined)?;
+                    let e_ended = self.lower_cb_region(else_r, sub, cb_done, on_var)?;
                     if !e_ended {
+                        self.callback_leave(joined);
                         self.b.branch(merge_lbl);
                     }
 
@@ -1154,21 +1721,26 @@ impl<'a> LoweringCtx<'a> {
                         self.b.unreachable();
                         return Ok(true);
                     }
+                    self.callback_join(joined)?;
                 } else {
                     self.b.selection_merge(merge_lbl);
                     self.b.branch_cond(cond, then_lbl, merge_lbl);
                     self.b.label(then_lbl);
                     self.invalidate_cache();
-                    let t_ended = self.lower_cb_region(then_body, sub, cb_done)?;
+                    self.callback_join(joined)?;
+                    let t_ended = self.lower_cb_region(then_body, sub, cb_done, on_var)?;
                     if !t_ended {
+                        self.callback_leave(joined);
                         self.b.branch(merge_lbl);
                     }
                     self.b.label(merge_lbl);
                     self.invalidate_cache();
+                    self.callback_join(joined)?;
                 }
                 Ok(false)
             }
             Region::Loop(body) => {
+                let joined = on_var.filter(|_| cb_region_splits_lanes(body, &sub.lane_branches));
                 let hdr = self.b.alloc_id();
                 let entry = self.b.alloc_id();
                 let cont = self.b.alloc_id();
@@ -1181,17 +1753,20 @@ impl<'a> LoweringCtx<'a> {
                 self.b.label(entry);
                 self.invalidate_cache();
                 self.loops.push((merge, cont, false));
-                let ended = self.lower_cb_region(body, sub, cb_done)?;
+                let ended = self.lower_cb_region(body, sub, cb_done, on_var)?;
                 if !ended {
+                    self.callback_leave(joined);
                     self.b.branch(cont);
                 }
                 let (_, _, broke) = self.loops.pop().unwrap_or((merge, cont, true));
                 self.b.label(cont);
                 self.invalidate_cache();
+                self.callback_join(joined)?;
                 self.b.branch(hdr);
                 self.b.label(merge);
                 self.invalidate_cache();
                 if broke {
+                    self.callback_join(joined)?;
                     Ok(false)
                 } else {
                     self.b.unreachable();
@@ -1205,6 +1780,7 @@ impl<'a> LoweringCtx<'a> {
                     .ok_or_else(|| SpirvError::Lowering("callback break outside loop".into()))?;
                 top.2 = true;
                 let merge = top.0;
+                self.callback_leave(on_var);
                 self.b.branch(merge);
                 Ok(true)
             }
@@ -1214,6 +1790,7 @@ impl<'a> LoweringCtx<'a> {
                     .last()
                     .ok_or_else(|| SpirvError::Lowering("callback continue outside loop".into()))?
                     .1;
+                self.callback_leave(on_var);
                 self.b.branch(cont);
                 Ok(true)
             }
@@ -1231,6 +1808,7 @@ impl<'a> LoweringCtx<'a> {
                     .ok_or_else(|| SpirvError::Lowering("callback exit outside loop".into()))?;
                 top.2 = true;
                 let merge = top.0;
+                self.callback_leave(on_var);
                 self.b.branch(merge);
                 Ok(true)
             }
@@ -1244,15 +1822,18 @@ impl<'a> LoweringCtx<'a> {
                 let cases: Vec<(u32, u32)> = (1..arms.len())
                     .map(|i| (i as u32, labels[i]))
                     .collect();
+                self.callback_leave(on_var);
                 self.b.selection_merge(merge_lbl);
                 self.b.switch(sel, def_lbl, &cases);
                 let mut all_ended = true;
                 for (i, arm) in arms.iter().enumerate() {
                     self.b.label(labels[i]);
                     self.invalidate_cache();
-                    let ended = self.lower_cb_region(arm, sub, cb_done)?;
+                    self.callback_join(on_var)?;
+                    let ended = self.lower_cb_region(arm, sub, cb_done, on_var)?;
                     if !ended {
                         all_ended = false;
+                        self.callback_leave(on_var);
                         self.b.branch(merge_lbl);
                     }
                 }
@@ -1262,6 +1843,7 @@ impl<'a> LoweringCtx<'a> {
                     self.b.unreachable();
                     Ok(true)
                 } else {
+                    self.callback_join(on_var)?;
                     Ok(false)
                 }
             }
@@ -1332,12 +1914,9 @@ impl<'a> LoweringCtx<'a> {
         let u32_ty = self.b.ty_u32();
         let c0 = self.b.const_u32(0);
         let n_words = usize::from(dwords).clamp(1, 4);
-        let mut out_vars = Vec::with_capacity(n_words);
-        for _ in 0..n_words {
-            let v = self.b.local_var_init(u32_ty, c0);
-            self.b.store(v, c0);
-            out_vars.push(v);
-        }
+        let out_vars: Vec<u32> = (0..n_words)
+            .map(|_| self.rq_local(u32_ty, c0, c0))
+            .collect();
 
         match al.source {
             AttrSource::Single(qidx) => {
@@ -1353,7 +1932,7 @@ impl<'a> LoweringCtx<'a> {
                 let cases: Vec<(u32, u32)> = queries
                     .iter()
                     .enumerate()
-                    .map(|(i, &qidx)| ((((qidx as u32) + 1) << 3), case_lbls[i]))
+                    .map(|(i, &qidx)| (query_sentinel(qidx), case_lbls[i]))
                     .collect();
                 self.b.selection_merge(sw_merge);
                 self.b.switch(sel, def_lbl, &cases);
@@ -1447,6 +2026,12 @@ impl<'a> LoweringCtx<'a> {
         self.invalidate_cache();
     }
 
+    fn rq_store_getter(&mut self, op: u32, rq_var: u32, inter: u32, out: u32) {
+        let u32_ty = self.b.ty_u32();
+        let v = self.b.emit_res(op, u32_ty, &[rq_var, inter]);
+        self.b.store(out, v);
+    }
+
     fn emit_rq_attr_getter(
         &mut self,
         rq_var: u32,
@@ -1457,30 +2042,24 @@ impl<'a> LoweringCtx<'a> {
         let u32_ty = self.b.ty_u32();
         let f32_ty = self.b.ty_f32();
         match kind {
-            AttrKind::InstanceId => {
-                let v = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
-                    u32_ty,
-                    &[rq_var, inter],
-                );
-                self.b.store(out_vars[0], v);
-            }
-            AttrKind::InstanceIndex => {
-                let v = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
-                    u32_ty,
-                    &[rq_var, inter],
-                );
-                self.b.store(out_vars[0], v);
-            }
-            AttrKind::InstanceContribution => {
-                let v = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_OFFSET_KHR,
-                    u32_ty,
-                    &[rq_var, inter],
-                );
-                self.b.store(out_vars[0], v);
-            }
+            AttrKind::InstanceId => self.rq_store_getter(
+                OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
+                rq_var,
+                inter,
+                out_vars[0],
+            ),
+            AttrKind::InstanceIndex => self.rq_store_getter(
+                OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
+                rq_var,
+                inter,
+                out_vars[0],
+            ),
+            AttrKind::InstanceContribution => self.rq_store_getter(
+                OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_OFFSET_KHR,
+                rq_var,
+                inter,
+                out_vars[0],
+            ),
             AttrKind::GeometryIndexShl8 => {
                 let g = self.b.emit_res(
                     OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
@@ -1491,14 +2070,12 @@ impl<'a> LoweringCtx<'a> {
                 let shl = self.b.emit_res(OP_SHIFT_LEFT_LOGICAL, u32_ty, &[g, c8]);
                 self.b.store(out_vars[0], shl);
             }
-            AttrKind::PrimitiveIndex => {
-                let v = self.b.emit_res(
-                    OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
-                    u32_ty,
-                    &[rq_var, inter],
-                );
-                self.b.store(out_vars[0], v);
-            }
+            AttrKind::PrimitiveIndex => self.rq_store_getter(
+                OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
+                rq_var,
+                inter,
+                out_vars[0],
+            ),
             AttrKind::ObjToWorldRow(row) => {
                 let mat_ty = self.b.ty_mat4x3_f32();
                 let o2w = self.b.emit_res(
@@ -1534,6 +2111,20 @@ impl<'a> LoweringCtx<'a> {
                 self.b.store(out_vars[0], kv);
             }
         }
+    }
+}
+
+/// Whether lanes part inside `region` by their own candidates.
+fn cb_region_splits_lanes(region: &Region, lane_branches: &HashSet<usize>) -> bool {
+    match region {
+        Region::Seq(items) | Region::Dispatch(items) => items.iter().any(|r| cb_region_splits_lanes(r, lane_branches)),
+        Region::If { header, then_body, else_body, .. } => {
+            lane_branches.contains(header)
+                || cb_region_splits_lanes(then_body, lane_branches)
+                || else_body.as_ref().is_some_and(|e| cb_region_splits_lanes(e, lane_branches))
+        }
+        Region::Loop(body) => cb_region_splits_lanes(body, lane_branches),
+        _ => false,
     }
 }
 

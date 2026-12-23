@@ -16,7 +16,11 @@ const DOWN: Action = Action::Move(Direction::Down);
 const RIGHT: Action = Action::Move(Direction::Right);
 
 fn launcher(page: Page) -> (Offscreen, AppWindow) {
-    let surface = Offscreen::new(1100, 700).unwrap();
+    launcher_sized(page, 1100, 700)
+}
+
+fn launcher_sized(page: Page, width: u32, height: u32) -> (Offscreen, AppWindow) {
+    let surface = Offscreen::new(width, height).unwrap();
     let ui = AppWindow::new().unwrap();
     ui.global::<Ink>().set_motion(false);
     ui.invoke_skip_intro();
@@ -244,11 +248,12 @@ fn a_select_opens_and_changes_its_value_from_the_controller() {
         .on_rebind(move |row, choice| seen.borrow_mut().push((row, choice)));
 
     press(&surface, &ui, &[Action::Activate, DOWN, DOWN, DOWN]);
+    // Backing out of an open list keeps the value it had.
     press(&surface, &ui, &[Action::Activate, DOWN, Action::Cancel]);
     press(&surface, &ui, &[DOWN]);
     press(&surface, &ui, &[Action::Activate, DOWN, Action::Activate]);
 
-    assert_eq!(*rebound.borrow(), [(1, 1), (2, 1)]);
+    assert_eq!(*rebound.borrow(), [(2, 1)]);
 }
 
 #[test]
@@ -271,17 +276,18 @@ fn a_previous_build_is_restored_only_after_it_is_confirmed() {
     surface.frame();
 
     press(&surface, &ui, &[Action::Activate]);
-    press(&surface, &ui, &[DOWN; 11]);
+    press(&surface, &ui, &[DOWN; 12]);
     press(&surface, &ui, &[Action::Activate]);
     let after_selecting = restored.borrow().clone();
     press(&surface, &ui, &[RIGHT, Action::Activate]);
 
-    assert_eq!(after_selecting, []);
-    assert_eq!(*restored.borrow(), [8]);
+    assert!(after_selecting.is_empty(), "{after_selecting:?}");
+    assert_eq!(*restored.borrow(), [9]);
 }
 
 /// The shown rows of the earlier-builds list, each as `(focus stops, widths of its buttons)`.
 fn previous_build_rows(ui: &AppWindow) -> Vec<(usize, Vec<f32>)> {
+    use i_slint_core::accessibility::AccessibleStringProperty;
     use i_slint_core::item_tree::ItemRc;
     use i_slint_core::items::{AccessibleRole, FocusScope};
     use i_slint_core::window::WindowInner;
@@ -303,7 +309,11 @@ fn previous_build_rows(ui: &AppWindow) -> Vec<(usize, Vec<f32>)> {
         }
     }
     fn rows(item: &ItemRc, out: &mut Vec<(usize, Vec<f32>)>) {
-        if item.accessible_role() == AccessibleRole::ListItem && item.geometry().size.height > 0.0 {
+        // The sidebar beside the page lists its sections too.
+        let build = item
+            .accessible_string_property(AccessibleStringProperty::Label)
+            .is_some_and(|label| label.starts_with("Roll back to"));
+        if build && item.accessible_role() == AccessibleRole::ListItem && item.geometry().size.height > 0.0 {
             let (mut stops, mut buttons) = (0, Vec::new());
             inside(item, &mut stops, &mut buttons);
             out.push((stops, buttons));
@@ -323,7 +333,8 @@ fn previous_build_rows(ui: &AppWindow) -> Vec<(usize, Vec<f32>)> {
 }
 
 fn previous_builds(rows: usize) -> (Offscreen, AppWindow) {
-    let (surface, ui) = launcher(Page::Updates);
+    // The list builds only the rows that fit, and the Updates page leaves it little room: a taller window shows them all.
+    let (surface, ui) = launcher_sized(Page::Updates, 1100, 1000);
     let app = ui.global::<App>();
     app.set_has_install(true);
     let builds = vec![PreviousBuild::default(); rows];
@@ -391,7 +402,9 @@ fn click(surface: &Offscreen, ui: &AppWindow, x: f32, y: f32) {
 
 #[test]
 fn each_previous_build_row_is_a_single_focus_stop() {
-    let (_surface, ui) = previous_builds(3);
+    let (surface, ui) = previous_builds(3);
+    surface.resize(1100, 900);
+    surface.frame();
 
     let stops: Vec<_> = previous_build_rows(&ui)
         .into_iter()
@@ -584,4 +597,87 @@ fn a_readme_is_read_to_its_end_before_the_focus_leaves_it() {
     assert_eq!(mods.get_scrolled(), end);
     let up = read(UP, 0.0);
     assert!(up.is_sorted_by(|a, b| a < b && b - a < page), "{up:?}");
+}
+
+#[test]
+fn b_closes_the_stop_using_folder_question_wherever_the_focus_went() {
+    let (surface, ui) = launcher(Page::Mods);
+    let mods = ui.global::<Mods>();
+    mods.set_folder("/home/player/mods".into());
+    mods.set_items(ModelRc::new(VecModel::from(vec![ModEntry::default()])));
+    mods.set_in_profile(true);
+    mods.set_own_folder(true);
+    let dropped = Rc::new(Cell::new(0));
+    let count = dropped.clone();
+    mods.on_drop_folder(move || count.set(count.get() + 1));
+    let left = Action::Move(Direction::Left);
+    // The moves before B: one can take the focus out of the question, to the page behind it.
+    let moves: [&[Action]; 5] = [&[], &[UP], &[DOWN], &[left], &[RIGHT]];
+    for (case, before) in moves.into_iter().enumerate() {
+        mods.set_drop_open(true);
+        surface.frame();
+        press(&surface, &ui, before);
+        press(&surface, &ui, &[Action::Cancel]);
+        assert!(!mods.get_drop_open(), "moves {case}: B leaves the question open");
+        assert_eq!(dropped.get(), 0, "moves {case}: B left the folder");
+    }
+}
+
+#[test]
+fn updates_page_shows_notes_for_installed_offered_and_selected_previous_builds() {
+    let (surface, ui) = launcher_sized(Page::Updates, 1360, 1000);
+    let app = ui.global::<App>();
+    app.set_has_install(true);
+    app.set_installed("aaaaaaaaaaaa".into());
+    app.set_up_to_date(true);
+    app.set_installed_notes("Installed build notes".into());
+    app.set_previous_builds(ModelRc::new(VecModel::from(vec![
+        PreviousBuild {
+            id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            short: "bbbbbbbbbbbb".into(),
+            date: "2026-12-10".into(),
+            subject: "Older with notes".into(),
+            notes: "Previous build details".into(),
+        },
+        PreviousBuild {
+            id: "cccccccccccccccccccccccccccccccccccccccc".into(),
+            short: "cccccccccccc".into(),
+            date: "2026-12-08".into(),
+            subject: "Older without notes".into(),
+            notes: "".into(),
+        },
+    ])));
+    surface.frame();
+
+    // Up to date: shows installed build notes, not previous build details.
+    assert!(!common::text_rects(&ui, "What’s in this build").is_empty());
+    assert!(!common::text_rects(&ui, "Installed build notes").is_empty());
+    assert!(common::text_rects(&ui, "Previous build details").is_empty());
+
+    // Selecting a previous build with notes replaces the installed notes with that build's notes.
+    let rows = common::button_rects(&ui, "Roll back");
+    click(&surface, &ui, rows[0].0 + rows[0].2 / 2.0, rows[0].1 + rows[0].3 / 2.0);
+    assert!(!common::text_rects(&ui, "What’s in this build").is_empty());
+    assert!(!common::text_rects(&ui, "Previous build details").is_empty());
+    assert!(common::text_rects(&ui, "Installed build notes").is_empty());
+
+    // Selecting a previous build without notes hides the notes section altogether.
+    let rows = common::button_rects(&ui, "Roll back");
+    click(&surface, &ui, rows[0].0 + rows[0].2 / 2.0, rows[0].1 + rows[0].3 / 2.0);
+    assert!(common::text_rects(&ui, "What’s in this build").is_empty());
+    assert!(common::text_rects(&ui, "Previous build details").is_empty());
+    assert!(common::text_rects(&ui, "Installed build notes").is_empty());
+
+    // Deselecting with an offered update shows both the offered update's notes and the installed build's notes.
+    let sel = common::button_rects(&ui, "Selected")[0];
+    click(&surface, &ui, sel.0 + sel.2 / 2.0, sel.1 + sel.3 / 2.0);
+    app.set_up_to_date(false);
+    app.set_update_offer("dddddddddddd".into());
+    app.set_update_notes("Offered update notes".into());
+    surface.frame();
+
+    assert!(!common::text_rects(&ui, "What’s new in dddddddddddd").is_empty());
+    assert!(!common::text_rects(&ui, "Offered update notes").is_empty());
+    assert!(!common::text_rects(&ui, "What’s in this build").is_empty());
+    assert!(!common::text_rects(&ui, "Installed build notes").is_empty());
 }

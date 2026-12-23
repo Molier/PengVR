@@ -11,7 +11,7 @@
 //! (`plate.comp`), and the eyes fill their holes from it. `late_split_fill` is for what it does not know.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use pengvin_loader::stereo::{LateSplit, LateSplitFill, LateSplitHoles};
@@ -21,7 +21,7 @@ use vixr_core::stereo::plate::{View, step};
 
 use super::{DXGI_R16G16B16A16_FLOAT, DXGI_R32_UINT, Upscale, VK_E5B9G9R9_UFLOAT, blit, handle, own_image};
 use crate::d3d12x::backend::{self, NativeImageHandle};
-use crate::d3d12x::{sync, textures};
+use crate::d3d12x::sync;
 use crate::vk::swapchain::xr;
 use crate::vk::ffi::*;
 
@@ -270,7 +270,7 @@ pub fn install_headset() {
 }
 
 /// Called by `external::upscale` after the output is written. Records nothing when off.
-pub(super) fn record(args: &Upscale, out_va: u64, out: &NativeImageHandle) {
+pub(super) fn record(args: &Upscale, out: &NativeImageHandle) {
     let cfg = pengvin_loader::settings::settings();
     // Never overwrite the centre mirror, even when the runtime is absent.
     if cfg.openxr {
@@ -283,13 +283,12 @@ pub(super) fn record(args: &Upscale, out_va: u64, out: &NativeImageHandle) {
         return;
     }
     let frame = FRAME.fetch_add(1, Ordering::Relaxed);
-    tally(try_record(cfg, args, out_va, out, frame));
+    tally(try_record(cfg, args, out, frame));
 }
 
 fn try_record(
     cfg: &pengvin_loader::settings::Settings,
     args: &Upscale,
-    out_va: u64,
     out: &NativeImageHandle,
     frame: u64,
 ) -> Result<(Push, maths::Warp, Projection, u32), &'static str> {
@@ -298,9 +297,8 @@ fn try_record(
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or("no projection from the upscaler call")?;
-    let depth_va = args.input_addresses[2];
-    let (depth, _) = textures::native_at(depth_va, args.depth.image).ok_or("no image of the depth")?;
-    let (colour, _) = textures::native_at(out_va, out.image).ok_or("no image of the output")?;
+    let [_, _, depth] = args.inputs.as_ref().ok_or("no image of the depth")?;
+    let (depth, colour) = (Arc::clone(depth), Arc::clone(args.destination.as_ref().ok_or("no image of the output")?));
     if depth.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT == 0 {
         return Err("the depth cannot be sampled");
     }

@@ -1,3 +1,4 @@
+mod order;
 mod scanout;
 
 use pengvin_probe::Mutex;
@@ -5,7 +6,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::compose::{Composer, Over, PerfHud};
 use super::context::VkContext;
 use super::ffi::*;
@@ -62,8 +63,13 @@ pub(crate) fn wanted() -> bool {
 static ON: AtomicBool = AtomicBool::new(false);
 static RATE_PAUSED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn rate_paused() -> bool {
+fn rate_paused() -> bool {
     RATE_PAUSED.load(Ordering::Acquire)
+}
+
+/// Suspend interpolation without changing the selected provider or retiring its swapchain.
+pub(crate) fn paused() -> bool {
+    crate::pacing::policy().menu_open() || rate_paused() || crate::frame::pauses_frame_generation()
 }
 
 #[derive(Default)]
@@ -80,7 +86,12 @@ impl BaseRate {
         RATE_PAUSED.store(false, Ordering::Release);
     }
 
-    pub(crate) fn presented(&mut self, now: std::time::Instant) {
+    pub(crate) fn presented(&mut self, now: std::time::Instant, menu_open: bool) {
+        if menu_open {
+            // Neither menu FPS nor time spent paused should trip or release the gameplay guard.
+            self.last = None;
+            return;
+        }
         let Some(last) = self.last.replace(now) else { return };
         let delta = now.duration_since(last);
         if delta >= std::time::Duration::from_millis(250) {
@@ -118,8 +129,18 @@ pub(crate) fn switched_on() -> bool {
 
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
 
+pub fn needs_inputs() -> bool {
+    !crate::pacing::policy().menu_open()
+        && (switched_on() || super::dlssg::generating() || super::dlssg::warp_enabled())
+}
+
 pub fn can_stand() -> bool {
-    !super::dlssg::wanted() && KEPT.load(Ordering::Acquire) && FNS.get().is_some() && DEVICE_KEPT.get() == Some(&true) && !GAVE_UP.load(Ordering::Acquire)
+    !super::dlssg::wanted()
+        && KEPT.load(Ordering::Acquire)
+        && FNS.get().is_some()
+        && DEVICE_KEPT.get() == Some(&true)
+        && !GAVE_UP.load(Ordering::Acquire)
+        && crate::settings::settings().fsr_presenter != crate::settings::FsrPresenter::PacedOnly
 }
 
 pub(crate) fn stands() -> bool {
@@ -193,7 +214,7 @@ fn state_of(on: bool, can_stand: bool, sampled: bool, taken: bool) -> FrameGen {
 pub(crate) fn generated() -> u64 { COUNTS.generated.load(Ordering::Relaxed) }
 
 pub(crate) fn state() -> (FrameGen, u64) {
-    let state = state_of(switched_on(), can_stand(), crate::frame::pauses_frame_generation() || rate_paused(), holds_queue());
+    let state = state_of(switched_on(), can_stand(), paused(), holds_queue());
     (state, COUNTS.generated.load(Ordering::Relaxed))
 }
 
@@ -382,6 +403,22 @@ struct ConfigureFrameGeneration {
 }
 
 #[repr(C)]
+struct DispatchFrameGeneration {
+    header: Header,
+    command_buffer: *mut c_void,
+    present_color: Resource,
+    outputs: [Resource; 4],
+    count: u32,
+    reset: bool,
+    transfer: u32,
+    luminance: [f32; 2],
+    rect: [i32; 4],
+    frame: u64,
+}
+
+const _: () = assert!(size_of::<DispatchFrameGeneration>() == 312);
+
+#[repr(C)]
 struct PrepareV2 {
     header: Header,
     frame: u64,
@@ -475,20 +512,6 @@ struct Functions {
     present_count: *const c_void,
 }
 
-static REPLACED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-
-unsafe extern "system" fn get_images(device: VkDevice, swapchain: VkSwapchainKHR, count: *mut u32, images: *mut VkImage) -> VkResult {
-    // SAFETY: stored from the DLL's functions before PengVIn calls this (`Swapchain::make`).
-    let f = unsafe { std::mem::transmute::<usize, GetImagesFn>(REPLACED[0].load(Ordering::Acquire)) };
-    unsafe { f(device, swapchain, count, images) }
-}
-
-unsafe extern "system" fn acquire(device: VkDevice, swapchain: VkSwapchainKHR, timeout: u64, sem: VkSemaphore, fence: VkFence, index: *mut u32) -> VkResult {
-    // SAFETY: as in `get_images`.
-    let f = unsafe { std::mem::transmute::<usize, AcquireFn>(REPLACED[1].load(Ordering::Acquire)) };
-    unsafe { f(device, swapchain, timeout, sem, fence, index) }
-}
-
 fn count_shown() {
     if !pengvin_probe::ON {
         return;
@@ -516,13 +539,6 @@ fn count_shown() {
         "frame generation: frames shown"
     );
     *window = Some((now, title, shown));
-}
-
-unsafe extern "system" fn present(queue: VkQueue, info: *const VkPresentInfoKHR) -> VkResult {
-    count_shown();
-    // SAFETY: as in `get_images`.
-    let f = unsafe { std::mem::transmute::<usize, PresentFn>(REPLACED[2].load(Ordering::Acquire)) };
-    unsafe { f(queue, info) }
 }
 
 fn dll_get_device_proc_addr(ctx: &VkContext) -> usize {
@@ -575,10 +591,14 @@ fn layout_of(state: u32) -> VkImageLayout {
 
 /// What one present draws over each frame AMD shows for it.
 pub(crate) struct Shown<'a> {
-    pub composer: Option<&'a Composer>,
+    pub composer: &'a Composer,
     pub over: Option<Over<'a>>,
-    /// The mod overlay and performance HUD panels, copied over last in order.
+    /// The performance HUD panel, copied over last.
     pub hud: crate::hud::HeldPanels,
+    /// The mods' overlay, drawn over the scene under the other planes.
+    pub mod_overlay: Option<PerfHud<'a>>,
+    /// The controls' feedback, drawn over the mods' overlay.
+    pub controls: Option<PerfHud<'a>>,
     /// A layered ASI overlay surface, drawn under PengVIn's menu.
     pub layered: Option<PerfHud<'a>>,
     pub overlays: [Option<PerfHud<'a>>; 2],
@@ -623,13 +643,7 @@ fn output_view(ctx: &VkContext, image: VkImage, format: VkFormat) -> Option<VkIm
         viewType: VK_IMAGE_VIEW_TYPE_2D,
         format,
         components: VkComponentMapping::default(),
-        subresourceRange: VkImageSubresourceRange {
-            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-            baseMipLevel: 0,
-            levelCount: 1,
-            baseArrayLayer: 0,
-            layerCount: 1,
-        },
+        subresourceRange: VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1),
     };
     let mut view = VK_NULL_HANDLE;
     // SAFETY: a view of an image AMD's swapchain holds until it is made again or destroyed, which drop `VIEWS`.
@@ -674,7 +688,7 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
         SHOWN_ELSEWHERE.store(true, Ordering::Relaxed);
         once!(warn, "frame generation: AMD showed a frame outside PengVIn's present; from the next present the planes over the scene go back into the image it generates from");
     }
-    let over = shown.and_then(|s| Some((s.composer?, s.over.as_ref()?)));
+    let over = shown.and_then(|s| s.over.as_ref().map(|over| (s.composer, over)));
     let view = over.and_then(|(composer, _)| output_view(ctx, image, composer.format()));
     match (over, view) {
         (Some((composer, over)), Some(view)) => {
@@ -683,8 +697,16 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
                 query: hud.query,
             });
             let overlays = shown.map_or([None, None], |s| s.overlays);
+            let mod_overlay = shown.and_then(|s| s.mod_overlay).map(|hud| PerfHud {
+                plane: hud.plane,
+                query: hud.query,
+            });
+            let controls = shown.and_then(|s| s.controls).map(|hud| PerfHud {
+                plane: hud.plane,
+                query: hud.query,
+            });
             once!(info, generated = shown_frame.generated, "frame generation: the first frame shown with the planes over the title's scene drawn after generation");
-            composer.record_shown(cmd, source, (image, view, layout), extent, over, layered, &overlays, shown_frame.generated);
+            composer.record_shown(cmd, source, (image, view, layout), extent, over, mod_overlay, controls, layered, &overlays, shown_frame.generated);
         }
         _ => {
             let shown = (layout, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
@@ -705,13 +727,8 @@ unsafe extern "win64" fn show_frame(description: *mut Header, _: *mut c_void) ->
 /// AMD's swapchain composes on the game queue, inside `vkQueuePresentKHR` on the caller's thread, when its present
 /// queue cannot both draw and compute (`FrameInterpolationSwapChainVK`'s choice of composition mode).
 fn composes_on_game_queue(ctx: &VkContext, family: u32) -> bool {
-    let mut count = 0u32;
-    // SAFETY: a count query, then the properties into room for that count.
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, null_mut()) };
-    let mut families = vec![VkQueueFamilyProperties::default(); count as usize];
-    unsafe { (ctx.inst.get_physical_device_queue_family_properties)(ctx.physical_device, &mut count, families.as_mut_ptr()) };
     let both = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-    families.get(family as usize).is_some_and(|f| f.queueFlags & both != both)
+    ctx.queue_families.get(family as usize).is_some_and(|f| f.queueFlags & both != both)
 }
 
 fn queue_submit(ctx: &VkContext) -> Option<unsafe extern "system" fn(VkQueue, u32, *const c_void, VkFence) -> VkResult> {
@@ -726,19 +743,29 @@ fn queue_submit(ctx: &VkContext) -> Option<unsafe extern "system" fn(VkQueue, u3
 }
 
 unsafe extern "win64" fn submit_on_graphics(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
-    submit_locked(|ctx| ctx.graphics_queue(), count, submits, fence)
+    submit_locked(QueueRole::Game, count, submits, fence)
+}
+
+unsafe extern "win64" fn submit_on_present(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
+    submit_locked(QueueRole::Present, count, submits, fence)
 }
 
 unsafe extern "win64" fn submit_on_acquire(count: u32, submits: *const c_void, fence: VkFence) -> VkResult {
-    submit_locked(acquire_queue, count, submits, fence)
+    submit_locked(QueueRole::Acquire, count, submits, fence)
 }
 
 fn acquire_queue(ctx: &VkContext) -> &super::context::VkQueueHandle {
     ctx.framegen_acquire_queue().unwrap_or_else(|| ctx.compute_queue())
 }
 
+enum QueueRole {
+    Game,
+    Present,
+    Acquire,
+}
+
 fn submit_locked(
-    queue: impl Fn(&VkContext) -> &super::context::VkQueueHandle,
+    role: QueueRole,
     count: u32,
     submits: *const c_void,
     fence: VkFence,
@@ -749,15 +776,33 @@ fn submit_locked(
     let Some(submit) = queue_submit(ctx) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let queue = queue(ctx);
-    let q = queue.lock();
-    if super::anti_lag::pacer_active() && ctx.is_graphics_queue(queue.family(), queue.index()) {
-        return unsafe {
-            super::frame_pacer::submit1(ctx, *q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
-        };
+    let queue = match role {
+        QueueRole::Game => ctx.graphics_queue(),
+        QueueRole::Present => ctx.framegen_present_queue().unwrap(),
+        QueueRole::Acquire => acquire_queue(ctx),
+    };
+    let track = order::active(ctx);
+    let producer = matches!(role, QueueRole::Present);
+    // The presenter needs both queues to make progress. Wait before locking either.
+    if track && !producer && !unsafe { order::before_submit(count, submits) } {
+        return VK_ERROR_DEVICE_LOST;
     }
-    // SAFETY: the swapchain's submits, on a queue held.
-    unsafe { submit(*q, count, submits, fence) }
+    let q = queue.lock();
+    let result = if (super::anti_lag::pacer_active() || super::card_clock::on())
+        && ctx.is_graphics_queue(queue.family(), queue.index())
+    {
+        unsafe {
+            super::frame_pacer::submit1(ctx, &q, count, submits.cast::<VkSubmitInfo>(), fence, submit)
+        }
+    } else {
+        // SAFETY: the swapchain's submits, on a queue held.
+        unsafe { submit(*q, count, submits, fence) }
+    };
+    if track && result == VK_SUCCESS {
+        // Publish in submission order while the queue is still held.
+        unsafe { order::submitted(producer, count, submits) };
+    }
+    result
 }
 
 static CTX: OnceLock<&'static VkContext> = OnceLock::new();
@@ -770,7 +815,7 @@ struct Display {
 }
 
 struct Effect {
-    resume: bool,
+    reset_pending: bool,
     context: *mut c_void,
     display: Display,
     born: u64,
@@ -833,8 +878,34 @@ pub struct Prepare {
     pub far: f32,
     pub fov: f32,
     pub metres: f32,
-    /// The camera in world space: position, up, right, forward (unit vectors); zeros when it is not known.
-    pub camera: [[f32; 3]; 4],
+    pub camera: Option<[[f32; 3]; 4]>,
+    pub upscaler_flags: u32,
+}
+
+impl Prepare {
+    fn dispatch(self, frame: u64, cmd: VkCommandBuffer, depth: (VkImage, [u32; 8]), motion: (VkImage, [u32; 8])) -> PrepareV2 {
+        let input = |(image, description): (VkImage, [u32; 8])| Resource {
+            resource: image as usize as *mut c_void, description, state: STATE_COMMON,
+        };
+        PrepareV2 {
+            header: Header { kind: PREPARE_V2, next: null_mut() },
+            frame,
+            flags: 0,
+            command_buffer: super::tape::driver(cmd) as *mut c_void,
+            render: self.render,
+            jitter: self.jitter,
+            motion_scale: self.motion_scale,
+            frame_ms: self.frame_ms,
+            reset: self.reset,
+            near: self.near,
+            far: self.far,
+            fov: self.fov,
+            metres: if self.metres.is_finite() && self.metres > 0.0 { self.metres } else { 1.0 },
+            depth: input(depth),
+            motion: input(motion),
+            camera: self.camera.unwrap_or_default(),
+        }
+    }
 }
 
 pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &crate::upscaler::Image, values: Prepare) {
@@ -855,11 +926,13 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
     let Some(e) = effect.as_mut() else {
         return;
     };
-    if rate_paused() {
-        e.resume = true;
+    if paused() {
+        e.reset_pending = true;
         return;
     }
     let frame = COUNTS.prepared.load(Ordering::Relaxed) + 1;
+    e.reset_pending |= values.reset;
+    let values = Prepare { reset: e.reset_pending, ..values };
     // AMD's order: the frame is configured, then prepared. Not while a present of the frame before is under way,
     // which takes the frame configured at its start.
     let configured = {
@@ -867,39 +940,21 @@ pub fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, motion: &cr
         configure_effect(fns, e, swapchain as VkSwapchainKHR, true, frame)
     };
     if !configured {
+        e.reset_pending = true;
         return;
     }
-    let resource = |i: &crate::upscaler::Image| Resource { resource: i.image as usize as *mut c_void, description: i.description, state: STATE_COMMON };
-    let mut prepare = PrepareV2 {
-        header: Header { kind: PREPARE_V2, next: null_mut() },
-        frame,
-        flags: 0,
-        command_buffer: cmd as *mut c_void,
-        render: values.render,
-        jitter: values.jitter,
-        motion_scale: values.motion_scale,
-        frame_ms: values.frame_ms,
-        reset: values.reset || e.resume,
-        near: values.near,
-        far: values.far,
-        fov: values.fov,
-        // The title gives its upscaler 0; its world (and view space) is in metres.
-        metres: if values.metres > 0.0 { values.metres } else { 1.0 },
-        depth: resource(depth),
-        motion: resource(motion),
-        camera: values.camera,
-    };
+    let mut prepare = values.dispatch(frame, cmd, (depth.image, depth.description), (motion.image, motion.description));
     // SAFETY: a preparation on the effect's context, into the command buffer the title's list records into.
     let code = {
         let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
         calling("prepare", || unsafe { (fns.dispatch)(&mut e.context, &mut prepare.header) })
     };
     if code != OK {
+        e.reset_pending = true;
         once!(warn, code, "frame generation: AMD's DLL refused a preparation; frames are not generated");
         return;
     }
     once!(info, frame, ?values, "frame generation: the first preparation");
-    e.resume = false;
     COUNTS.prepared.store(frame, Ordering::Relaxed);
 }
 
@@ -911,7 +966,11 @@ fn configure_effect(fns: &Fns, e: &mut Effect, swapchain: VkSwapchainKHR, enable
         present_callback: SHOWS_OVER.load(Ordering::Acquire).then_some(show_frame as PresentCallback),
         present_context: null_mut(),
         generation_callback: Some(generate),
-        generation_context: null_mut(),
+        generation_context: if enabled && e.reset_pending {
+            std::ptr::without_provenance_mut(frame as usize)
+        } else {
+            null_mut()
+        },
         enabled,
         async_workloads: false,
         hudless: NO_RESOURCE,
@@ -977,7 +1036,7 @@ fn make_effect(fns: &Fns, screen: Display) -> Option<Effect> {
     log_memory(fns, &mut context, FRAMEGENERATION_MEMORY, "the effect's context");
     let _one = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
     EFFECT_CONTEXT.store(context as u64, Ordering::Release);
-    Some(Effect { resume: false, context, display: screen, born, _chain: (backend, version) })
+    Some(Effect { reset_pending: true, context, display: screen, born, _chain: (backend, version) })
 }
 
 fn wait_for_presents(fns: &Fns, mut context: *mut c_void) {
@@ -1004,7 +1063,7 @@ fn retire_effect(effect: Option<Effect>) {
     crate::console_side::retire_since(e, born);
 }
 
-unsafe extern "win64" fn generate(params: *mut Header, _: *mut c_void) -> u32 {
+unsafe extern "win64" fn generate(params: *mut Header, reset_frame: *mut c_void) -> u32 {
     let Some(fns) = FNS.get() else {
         return 1;
     };
@@ -1013,9 +1072,11 @@ unsafe extern "win64" fn generate(params: *mut Header, _: *mut c_void) -> u32 {
     if context.is_null() {
         return 1;
     }
-    // `ffxDispatchDescFrameGeneration.frameID`, after the generation rectangle.
-    // SAFETY: the swapchain's own description, laid out so.
-    GENERATED.store(unsafe { params.cast::<u8>().add(304).cast::<u64>().read_unaligned() }, Ordering::Relaxed);
+    let dispatch = unsafe { &mut *params.cast::<DispatchFrameGeneration>() };
+    GENERATED.store(dispatch.frame, Ordering::Relaxed);
+    if !reset_frame.is_null() && reset_frame.addr() as u64 == dispatch.frame {
+        dispatch.reset = true;
+    }
     // SAFETY: the swapchain's dispatch description, on the effect's context, which is not destroyed while
     // `DISPATCH` is held.
     let result = calling("generate", || unsafe { (fns.dispatch)(&mut context, params) });
@@ -1060,6 +1121,7 @@ impl Swapchain {
         let _ = CTX.set(ctx);
         let queue = |h: &super::context::VkQueueHandle, submit: Option<SubmitFn>| QueueInfo { queue: *h.lock(), family: h.family(), submit };
         let mut version = Version { header: Header { kind: SWAPCHAIN_VERSION_VK, next: null_mut() }, version: SWAPCHAIN_API };
+        order::reset();
         let mut create = CreateSwapchain {
             header: Header { kind: CREATE_SWAPCHAIN_VK, next: &raw mut version.header },
             physical_device: ctx.physical_device,
@@ -1070,7 +1132,7 @@ impl Swapchain {
             create_info: VkSwapchainCreateInfoKHR { oldSwapchain: *swapchain, ..unsafe { std::ptr::read(ci) } },
             game: queue(ctx.graphics_queue(), Some(submit_on_graphics)),
             async_compute: QueueInfo { queue: 0, family: 0, submit: None },
-            present: queue(present, None),
+            present: queue(present, Some(submit_on_present)),
             acquire: queue(acquire_queue(ctx), Some(submit_on_acquire)),
         };
         let mut context = null_mut();
@@ -1112,9 +1174,6 @@ impl Swapchain {
         tracing::info!(screen = ?screen, present_family = present.family(), present_queue = present.index(),
             acquire_family = acquire.family(), acquire_queue = acquire.index(), shows_over,
             "frame generation: AMD's swapchain stands for PengVIn's; with shows_over, the planes over the title's scene are drawn on each frame it shows, after generation");
-        for (slot, f) in REPLACED.iter().zip([f.get_images.map(|f| f as usize), f.acquire.map(|f| f as usize), f.present.map(|f| f as usize)]) {
-            slot.store(f.unwrap_or(0), Ordering::Release);
-        }
         Ok(Self {
             context,
             functions: f,
@@ -1125,16 +1184,17 @@ impl Swapchain {
         })
     }
 
-    pub(crate) fn get_images(&self) -> PFN_vkGetSwapchainImagesKHR {
-        get_images
+    pub(crate) unsafe fn images(&self, device: VkDevice, handle: VkSwapchainKHR, count: &mut u32, out: *mut VkImage) -> VkResult {
+        unsafe { (self.functions.get_images.unwrap())(device, handle, count, out) }
     }
 
-    pub(crate) fn acquire(&self) -> PFN_vkAcquireNextImageKHR {
-        acquire
+    pub(crate) unsafe fn acquire(&self, device: VkDevice, handle: VkSwapchainKHR, timeout: u64, ready: VkSemaphore, index: &mut u32) -> VkResult {
+        unsafe { (self.functions.acquire.unwrap())(device, handle, timeout, ready, VK_NULL_HANDLE, index) }
     }
 
-    pub(crate) fn present(&self) -> PFN_vkQueuePresentKHR {
-        present
+    pub(crate) unsafe fn present(&self, queue: VkQueue, info: &VkPresentInfoKHR) -> VkResult {
+        count_shown();
+        unsafe { (self.functions.present.unwrap())(queue, info) }
     }
 
     /// AMD calls `show_frame` for each frame it shows, inside its present: the title's planes over the scene can be
@@ -1146,6 +1206,12 @@ impl Swapchain {
 
     pub(crate) fn extent(&self) -> VkExtent2D {
         self.extent
+    }
+
+    pub(crate) fn drain(&self) {
+        if let Some(fns) = FNS.get() {
+            wait_for_presents(fns, self.context);
+        }
     }
 
     pub(crate) fn recreate(&mut self, ctx: &VkContext, ci: &VkSwapchainCreateInfoKHR, swapchain: &mut VkSwapchainKHR, pace: bool) -> VkResult {
@@ -1164,6 +1230,7 @@ impl Swapchain {
         let res = scanout::creating(ctx, ci.surface, self.shows_over, pace, || unsafe {
             create(ctx.device, &ci, null(), swapchain, *swapchain as *mut c_void)
         });
+        order::reset();
         drop_views(ctx);
         self.called_back = false;
         // The present after it configures again, whatever a preparation configured before it.
@@ -1188,16 +1255,19 @@ impl Swapchain {
         };
         let screen = *DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let prepared = COUNTS.prepared.load(Ordering::Relaxed);
-        let enabled = prepared > self.configured && screen == Some(e.display);
+        // A gameplay preparation can race the menu opening. Consume it disabled so it
+        // cannot be reused on return, and reset interpolation on the next preparation.
+        let menu = crate::pacing::policy().menu_open();
+        let enabled = !menu && prepared > self.configured && screen == Some(e.display);
         let skipped = prepared.saturating_sub(self.configured);
         if skipped > 1 {
             once!(info, skipped, "frame generation: more than one preparation between two presents");
         }
-        let frame = if enabled { prepared } else { self.configured };
+        let frame = if enabled || menu { prepared } else { self.configured };
         // The preparation configured its frame before it was prepared, as AMD asks.
-        if !(enabled && CONFIGURED.load(Ordering::Relaxed) == frame) {
-            configure_effect(fns, e, swapchain, enabled, frame);
-        }
+        let configured = (enabled && CONFIGURED.load(Ordering::Relaxed) == frame)
+            || configure_effect(fns, e, swapchain, enabled, frame);
+        e.reset_pending = !enabled || !configured;
         self.called_back = CALLED_BACK.load(Ordering::Relaxed);
         self.configured = frame;
         presenting
@@ -1227,6 +1297,7 @@ impl Swapchain {
             (fns.destroy)(&mut context, null());
             (self.functions.destroy.expect("checked when made"))(ctx.device, swapchain, null(), swapchain as *mut c_void);
         }
+        order::reset();
         retire_effect(effect);
         drop_views(ctx);
         tracing::info!("frame generation: AMD's swapchain and contexts are destroyed");
@@ -1237,6 +1308,17 @@ pub mod mfg;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn menu_frames_and_the_gap_back_to_play_do_not_count_towards_the_base_rate_guard() {
+        use std::time::{Duration, Instant};
+        let mut rate = super::BaseRate::default();
+        let start = Instant::now();
+        for (ms, menu) in [(0, false), (40, false), (50, true), (60, true), (210, false), (250, false)] {
+            rate.presented(start + Duration::from_millis(ms), menu);
+        }
+        assert_eq!((rate.frames, rate.elapsed), (2, Duration::from_millis(80)));
+    }
+
     #[test]
     fn generation_counts_only_successful_callbacks_and_leaves_preparation_intact() {
         let counts = super::FrameCounts::new();

@@ -63,6 +63,14 @@ const VERSION_RGB: [u8; 3] = [78, 78, 84];
 const LOGO_RED: [u8; 3] = [0xd0, 0x1b, 0x33];
 /// What the logo (transparent in splash.svg) is drawn on, and the screen around it.
 const LOGO_BACKGROUND: [u8; 3] = [0x11, 0x11, 0x11];
+/// The Christmas theme's page colour, under splash-xmas.svg.
+const CHRISTMAS_BACKGROUND: [u8; 3] = [0x3a, 0x15, 0x19];
+/// The launcher's Christmas theme is on: the splash wears it too.
+static CHRISTMAS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_christmas(on: bool) {
+    CHRISTMAS.store(on, Ordering::Relaxed);
+}
 pub fn loaded(bytes: u64) {
     LOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
     LOADED_REQUESTS.fetch_add(1, Ordering::Relaxed);
@@ -296,7 +304,7 @@ pub(crate) fn planes<'a>(
         let shown = SHOWN.lock().unwrap_or_else(|p| p.into_inner()).clone();
         match shown {
             Some((image, place, size)) if size == [tw, th] => {
-                let image: &'a NativeImage = &**prompt_slot.insert(image);
+                let image: &'a NativeImage = prompt_slot.insert(image);
                 out.push(Plane {
                     placement: Some(place),
                     ..whole(image)
@@ -422,7 +430,7 @@ pub(crate) fn probe(ui: Plane<'_>, waits: &[(VkSemaphore, u64)]) {
 
 /// The window in pixels. X11 gives none here: the wide output the loader listed.
 fn window_size() -> Option<(u32, u32)> {
-    pengvin_win32::window::client_size().or_else(pengvin_loader::resolution::listed_wide)
+    pengvin_win32::window::client_size().or_else(crate::frame::listed_wide)
 }
 
 fn canvas([w, h]: [u32; 2]) -> (f32, f32) {
@@ -478,7 +486,13 @@ fn picture(ctx: &'static VkContext) -> Option<&'static NativeImage> {
             // As tall as the layout draws it on this window, so it is never scaled up.
             let height = window_size().map_or(1080, |(_, h)| h);
             let height = (lay::LOGO_HEIGHT * height as f32).round().max(1.0) as u32;
-            let loaded = rasterise(include_bytes!("../../../assets/splash.svg"), height)
+            let christmas = CHRISTMAS.load(Ordering::Relaxed);
+            let (logo, background): (&[u8], _) = if christmas {
+                (include_bytes!("../../../assets/splash-xmas.svg"), CHRISTMAS_BACKGROUND)
+            } else {
+                (include_bytes!("../../../assets/splash.svg"), LOGO_BACKGROUND)
+            };
+            let loaded = rasterise(logo, height, background)
                 .and_then(|(w, h, rgba)| {
                     let _ = BACKGROUND.set(lay::corner_colour(&rgba, w, h));
                     let _ = ASPECT.set(w as f32 / h as f32);
@@ -499,12 +513,11 @@ fn picture(ctx: &'static VkContext) -> Option<&'static NativeImage> {
 }
 
 /// The logo (an SVG) rasterised `height` pixels tall, as RGBA.
-pub(crate) fn rasterise(svg: &[u8], height: u32) -> Result<(u32, u32, Vec<u8>), String> {
+pub(crate) fn rasterise(svg: &[u8], height: u32, [r, g, b]: [u8; 3]) -> Result<(u32, u32, Vec<u8>), String> {
     let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).map_err(|e| e.to_string())?;
     let scale = height as f32 / tree.size().height();
     let width = (tree.size().width() * scale).round() as u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or("empty picture")?;
-    let [r, g, b] = LOGO_BACKGROUND;
     pixmap.fill(resvg::tiny_skia::Color::from_rgba8(r, g, b, 255));
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     // Premultiplied alpha, but the background fill makes every pixel opaque.
@@ -529,91 +542,18 @@ fn upload(
         false,
     )?;
     if staging.mapped.is_null() {
-        ctx.destroy_buffer_alloc(staging);
         return Err(VkError::InvalidArgument(
             "splash: staging buffer not mapped".into(),
         ));
     }
     // SAFETY: our mapped staging buffer, `rgba.len()` bytes.
     unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr(), staging.mapped, rgba.len()) };
-    let queue = ctx.graphics_queue();
-    let mut pool = VK_NULL_HANDLE;
-    let mut fence = VK_NULL_HANDLE;
-    // Set once the copy is submitted: the objects below may be in use until its fence is signalled.
-    let mut submitted = false;
-    let result = (|| {
-        let pool_info = VkCommandPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-            queueFamilyIndex: queue.family(),
-        };
-        VkError::check("vkCreateCommandPool(splash)", unsafe {
-            (ctx.dev.create_command_pool)(ctx.device, &pool_info, std::ptr::null(), &mut pool)
-        })?;
-        let fence_info = VkFenceCreateInfo {
-            sType: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-        };
-        VkError::check("vkCreateFence(splash)", unsafe {
-            (ctx.dev.create_fence)(ctx.device, &fence_info, std::ptr::null(), &mut fence)
-        })?;
-        let alloc_info = VkCommandBufferAllocateInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
-            commandPool: pool,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            commandBufferCount: 1,
-        };
-        let mut cmd: VkCommandBuffer = 0;
-        VkError::check("vkAllocateCommandBuffers(splash)", unsafe {
-            (ctx.dev.allocate_command_buffers)(ctx.device, &alloc_info, &mut cmd)
-        })?;
-        let begin = VkCommandBufferBeginInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            pNext: std::ptr::null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            pInheritanceInfo: std::ptr::null(),
-        };
-        VkError::check("vkBeginCommandBuffer(splash)", unsafe {
-            (ctx.dev.begin_command_buffer)(cmd, &begin)
-        })?;
-        let range = VkImageSubresourceRange {
-            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-            baseMipLevel: 0,
-            levelCount: 1,
-            baseArrayLayer: 0,
-            layerCount: 1,
-        };
+    let job = ctx.send_once(ctx.graphics_queue(), &[], &[], |cmd| {
+        let range = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
         let barrier = |old, new, src: (VkFlags64, VkFlags64), dst: (VkFlags64, VkFlags64)| {
-            let b = VkImageMemoryBarrier2 {
-                sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                pNext: std::ptr::null(),
-                srcStageMask: src.0,
-                srcAccessMask: src.1,
-                dstStageMask: dst.0,
-                dstAccessMask: dst.1,
-                oldLayout: old,
-                newLayout: new,
-                srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
-                dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
-                image: image.image,
-                subresourceRange: range,
-            };
-            let dep = VkDependencyInfo {
-                sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                pNext: std::ptr::null(),
-                dependencyFlags: 0,
-                memoryBarrierCount: 0,
-                pMemoryBarriers: std::ptr::null(),
-                bufferMemoryBarrierCount: 0,
-                pBufferMemoryBarriers: std::ptr::null(),
-                imageMemoryBarrierCount: 1,
-                pImageMemoryBarriers: &b,
-            };
+            let b = VkImageMemoryBarrier2::transition(image.image, range, (old, src.0, src.1), (new, dst.0, dst.1));
             // SAFETY: a command buffer being recorded; the barrier lives for the call.
-            unsafe { (ctx.dev.cmd_pipeline_barrier2)(cmd, &dep) };
+            unsafe { ctx.barriers(cmd, &[], &[], &[b]) };
         };
         barrier(
             VK_IMAGE_LAYOUT_UNDEFINED,
@@ -621,36 +561,13 @@ fn upload(
             (VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0),
             (VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT),
         );
-        let region = VkBufferImageCopy2 {
-            sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-            pNext: std::ptr::null(),
-            bufferOffset: 0,
-            bufferRowLength: 0,
-            bufferImageHeight: 0,
-            imageSubresource: VkImageSubresourceLayers {
-                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                mipLevel: 0,
-                baseArrayLayer: 0,
-                layerCount: 1,
-            },
-            imageOffset: VkOffset3D::default(),
-            imageExtent: VkExtent3D {
-                width,
-                height,
-                depth: 1,
-            },
-        };
-        let copy = VkCopyBufferToImageInfo2 {
-            sType: VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
-            pNext: std::ptr::null(),
-            srcBuffer: staging.buffer,
-            dstImage: image.image,
-            dstImageLayout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            regionCount: 1,
-            pRegions: &region,
-        };
+        let region = VkBufferImageCopy2::packed(
+            0,
+            VkImageSubresourceLayers::single(VK_IMAGE_ASPECT_COLOR_BIT, 0, 0),
+            [width, height, 1],
+        );
         // SAFETY: as above.
-        unsafe { (ctx.dev.cmd_copy_buffer_to_image2)(cmd, &copy) };
+        unsafe { ctx.buffer_to_image(cmd, staging.buffer, (image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), &[region]) };
         barrier(
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_IMAGE_LAYOUT_GENERAL,
@@ -660,51 +577,16 @@ fn upload(
                 VK_ACCESS_2_SHADER_READ_BIT,
             ),
         );
-        VkError::check("vkEndCommandBuffer(splash)", unsafe {
-            (ctx.dev.end_command_buffer)(cmd)
-        })?;
-        let cmd_info = VkCommandBufferSubmitInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-            pNext: std::ptr::null(),
-            commandBuffer: cmd,
-            deviceMask: 0,
-        };
-        let submit = VkSubmitInfo2 {
-            sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            pNext: std::ptr::null(),
-            flags: 0,
-            waitSemaphoreInfoCount: 0,
-            pWaitSemaphoreInfos: std::ptr::null(),
-            commandBufferInfoCount: 1,
-            pCommandBufferInfos: &cmd_info,
-            signalSemaphoreInfoCount: 0,
-            pSignalSemaphoreInfos: std::ptr::null(),
-        };
-        queue.submit2(ctx, &[submit], fence)?;
-        submitted = true;
-        ctx.wait_fence(fence)
-    })();
-    // Submitted but the wait ended without the completion known: the fence, pool, staging buffer and image may still be in use, so they are kept (a lost device frees them).
-    let lost = matches!(result, Err(VkError::Vulkan(_, VK_ERROR_DEVICE_LOST)));
-    if submitted && result.is_err() && !lost {
-        tracing::warn!(error = ?result, "splash: the upload's end is not known; its objects are kept");
-        // (The staging buffer is plain handles: returning here, before it is destroyed, keeps it.)
-        let _kept = std::mem::ManuallyDrop::new(image);
-        return Err(VkError::InvalidArgument(
-            "splash: upload not known to have ended".into(),
-        ));
-    }
-    // SAFETY: our own objects; the submission finished (or never started).
-    unsafe {
-        if fence != VK_NULL_HANDLE {
-            (ctx.dev.destroy_fence)(ctx.device, fence, std::ptr::null());
-        }
-        if pool != VK_NULL_HANDLE {
-            (ctx.dev.destroy_command_pool)(ctx.device, pool, std::ptr::null());
+        Ok((image, staging))
+    })?;
+    match job.wait() {
+        Ok((image, _)) => Ok(image),
+        Err(why @ VkError::Vulkan(_, VK_ERROR_DEVICE_LOST)) => Err(why),
+        Err(why) => {
+            tracing::warn!(%why, "splash: the upload's end is not known; its objects are kept");
+            Err(VkError::InvalidArgument("splash: upload not known to have ended".into()))
         }
     }
-    ctx.destroy_buffer_alloc(staging);
-    result.map(|()| image)
 }
 
 #[cfg(test)]
@@ -717,13 +599,20 @@ mod tests {
         // (height, width): the viewBox is 1795 x 1506.
         let cases = [(803, 957), (1071, 1277), (1606, 1914), (360, 429)];
         for (height, want_width) in cases {
-            let (w, h, rgba) = rasterise(LOGO, height).unwrap();
+            let (w, h, rgba) = rasterise(LOGO, height, LOGO_BACKGROUND).unwrap();
             assert_eq!((w, h), (want_width, height), "size at {height}");
             assert_eq!(rgba.len(), (w * h * 4) as usize, "bytes at {height}");
             assert!(rgba.chunks(4).all(|p| p[3] == 255), "opaque at {height}");
             assert_eq!(lay::corner_colour(&rgba, w, h), LOGO_BACKGROUND, "background at {height}");
             assert!(rgba.chunks(4).any(|p| p[..3] == LOGO_RED), "red at {height}");
         }
+    }
+
+    #[test]
+    fn the_christmas_logo_rasterises_on_the_christmas_red() {
+        let (w, h, rgba) = rasterise(include_bytes!("../../../assets/splash-xmas.svg"), 803, CHRISTMAS_BACKGROUND).unwrap();
+        assert_eq!((w, h), (957, 803));
+        assert_eq!(lay::corner_colour(&rgba, w, h), CHRISTMAS_BACKGROUND);
     }
 
     #[test]

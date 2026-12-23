@@ -182,7 +182,7 @@ impl Reach {
         let Some(buffer) = &self.buffer else { return };
         let region = VkBufferImageCopy2 {
             sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-            pNext: std::ptr::null(),
+            pNext: None,
             bufferOffset: 4 * slot as u64,
             bufferRowLength: 0,
             bufferImageHeight: 0,
@@ -255,7 +255,8 @@ impl Resources {
             None => (None, false),
         };
         display.eye_scale = settings.eye_scale;
-        display.eye_density = settings.eye_density;
+        static EYES: AtomicU64 = AtomicU64::new(u64::MAX);
+        display.eye_density = if in_turn(settings.eye_compare_s, &EYES, "vr.eye_density: compared") { settings.eye_density } else { 0.0 };
         display.view_deg = settings.view_deg;
         display.test_lens = settings.test_lens;
         display.steady = settings.steady;
@@ -345,7 +346,10 @@ impl Resources {
                 };
                 let known = plate.as_ref().map(|[made, _]| made.view);
                 self.held[slot].extend(plate.into_iter().flatten());
-                let finer = taken.inset.as_ref().filter(|_| in_turn(settings.inset_compare_s)).and_then(|inset| {
+                let finer = taken.inset.as_ref().filter(|_| {
+                    static BOX: AtomicU64 = AtomicU64::new(u64::MAX);
+                    in_turn(settings.inset_compare_s, &BOX, "vr.inset: compared")
+                }).and_then(|inset| {
                     self.finish(ctx, cmd, slot, scene, source, inset)
                         .inspect_err(|error| {
                             static ONCE: OnceLock<()> = OnceLock::new();
@@ -426,7 +430,7 @@ impl Resources {
             // What no warp writes, the corners the lenses hide, is black.
             // SAFETY: the command buffer records outside a render pass, and the image is in GENERAL.
             unsafe {
-                (ctx.dev.cmd_clear_color_image)(cmd, scratch.image, VK_IMAGE_LAYOUT_GENERAL, &[0.0, 0.0, 0.0, 1.0], 1, &scratch.range());
+                (ctx.dev.cmd_clear_color_image)(cmd, scratch.image, VK_IMAGE_LAYOUT_GENERAL, &VkClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, 1, &scratch.range());
             }
             barrier(ctx, cmd, &[]);
         }
@@ -496,41 +500,28 @@ fn copy(ctx: &VkContext, cmd: VkCommandBuffer, from: VkImage, target: &Target) {
 }
 
 /// Whether the inset is shown now: always, or every other `seconds` to compare.
-fn in_turn(seconds: f32) -> bool {
+fn in_turn(seconds: f32, shown: &AtomicU64, what: &str) -> bool {
     if !(seconds > 0.0) {
         return true;
     }
     static START: OnceLock<std::time::Instant> = OnceLock::new();
-    static SHOWN: AtomicU64 = AtomicU64::new(u64::MAX);
     let turn = (START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() / seconds) as u64;
-    if SHOWN.swap(turn, Ordering::Relaxed) != turn {
-        tracing::info!(shown = turn.is_multiple_of(2), "vr.inset: compared");
+    if shown.swap(turn, Ordering::Relaxed) != turn {
+        tracing::info!(shown = turn.is_multiple_of(2), "{what}");
     }
     turn.is_multiple_of(2)
 }
 
 impl Frame {
-    pub(super) fn add_wait(
-        &self,
-        waits: &mut Vec<VkSemaphoreSubmitInfo>,
-        window: VkSemaphoreSubmitInfo,
-    ) {
+    pub(super) fn add_wait(&self, waits: &mut Waits) {
         if let Some(ready) = self.ready {
-            wait_for_depth(waits, window, ready);
+            wait_for_depth(waits, ready);
         }
     }
 
-    pub(super) fn add_signal(&self, signals: &mut Vec<VkSemaphoreSubmitInfo>, window: VkSemaphoreSubmitInfo) {
+    pub(super) fn add_signal(&self, signals: &mut Signals) {
         if let Some((clock, _)) = DONE.get().filter(|_| self.point > 0) {
-            if signals.is_empty() {
-                signals.push(window);
-            }
-            signals.push(VkSemaphoreSubmitInfo {
-                semaphore: *clock,
-                value: self.point,
-                stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                ..window
-            });
+            signals.push(VkSemaphoreSubmitInfo::point(*clock, self.point));
         }
     }
 
@@ -556,25 +547,15 @@ impl Drop for Frame {
     }
 }
 
-fn wait_for_depth(
-    waits: &mut Vec<VkSemaphoreSubmitInfo>,
-    window: VkSemaphoreSubmitInfo,
-    ready: (VkSemaphore, u64),
-) {
-    if waits.is_empty() {
-        waits.push(window);
-    }
-    let (semaphore, value) = ready;
+type Waits = smallvec::SmallVec<[VkSemaphoreSubmitInfo; 4]>;
+type Signals = smallvec::SmallVec<[VkSemaphoreSubmitInfo; 2]>;
+
+fn wait_for_depth(waits: &mut Waits, (semaphore, value): (VkSemaphore, u64)) {
     if let Some(wait) = waits.iter_mut().find(|w| w.semaphore == semaphore) {
         wait.value = wait.value.max(value);
         wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     } else {
-        waits.push(VkSemaphoreSubmitInfo {
-            semaphore,
-            value,
-            stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            ..window
-        });
+        waits.push(VkSemaphoreSubmitInfo::point(semaphore, value));
     }
 }
 
@@ -592,9 +573,9 @@ mod tests {
             stageMask: VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
             deviceIndex: 0,
         };
-        let mut waits = Vec::new();
+        let mut waits = Waits::from_slice(&[acquire]);
         for value in [4, 8, 6] {
-            wait_for_depth(&mut waits, acquire, (9, value));
+            wait_for_depth(&mut waits, (9, value));
         }
         assert_eq!(waits.len(), 2);
         assert_eq!((waits[0].semaphore, waits[0].value), (7, 0));

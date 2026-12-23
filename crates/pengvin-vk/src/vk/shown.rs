@@ -51,6 +51,10 @@ pub(crate) fn presenting() -> Presenting {
     Presenting { _held: PRESENTING.lock().unwrap_or_else(|e| e.into_inner()) }
 }
 
+pub(super) fn try_presenting() -> Option<Presenting> {
+    Some(Presenting { _held: PRESENTING.try_lock().ok()? })
+}
+
 /// [`presenting`] held.
 pub(crate) struct Presenting {
     _held: pengvin_probe::MutexGuard<'static, ()>,
@@ -87,6 +91,10 @@ fn set_refresh(generation: u64, refresh: Option<Refresh>, extent: (u32, u32)) {
     seen.1 = refresh;
     drop(seen);
     let Some(refresh) = refresh else { return };
+    let period = refresh.period.as_nanos() as u64;
+    if let Some(rate) = 1_000_000_000_000u64.checked_div(period) {
+        pengvin_core::diagnostics::perf::title::refresh(rate);
+    }
     crate::pacing::policy().set_display(crate::pacing::Display {
         refresh: refresh.period.as_nanos() as u64,
         variable: refresh.variable,
@@ -254,6 +262,7 @@ impl Timed {
         if let Some(id) = self.asked.pop_front() {
             if matches!(record, Record::Out(_)) {
                 crate::light::Counter::Confirmed.add(1);
+                pengvin_core::diagnostics::perf::title::confirmed();
                 self.shown += 1;
             }
             if let Record::Out(Some(at)) = record {

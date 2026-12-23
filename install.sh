@@ -3,14 +3,14 @@ set -euo pipefail
 
 rid=z2K8fticzSEZb5PF9YDFk2GHY3V3b
 delegate=z6MkkqggdCL9gzKmDcrEYVjT4NW5TbB8E6jmkrnW34sj9oih
-stable_base=9c429fc9749d17b821b8e0e235018af358363dd5
-unstable_base=c7c490ece22b22776f49bfceca81fe93369e2142
+stable_base=2aba0df3a036603e61fdfbdd8408781f5c2bd4c9
+unstable_base=4112c264626d6048484d8cb473da53f2a5603483
 box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
-box_packages=(base-devel git python rustup glslang ninja cmake unzip 7zip vulkan-headers vulkan-icd-loader
+box_packages=(base-devel git python python-numpy rustup glslang ninja cmake unzip 7zip vulkan-headers vulkan-icd-loader
   libxcb libx11 libxshmfence libxrandr wayland libpipewire libxcursor libxi libxss libxkbcommon-x11 fontconfig
-  alsa-lib libpulse)
+  alsa-lib libpulse mesa)
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
@@ -24,9 +24,7 @@ step() {
 }
 
 progress() {
-  if [[ $mode == --update && $report == --progress ]]; then
-    printf '::pengvin::%s\n' "$*"
-  fi
+  [[ $mode != --update || -z $report ]] || printf '::pengvin::%s\n' "$*"
 }
 
 contained() {
@@ -35,7 +33,8 @@ contained() {
 
 box_needed() {
   ! contained || return 1
-  [[ -e /run/ostree-booted || $(. /etc/os-release && echo "${ID:-}") == steamos ]] || return 1
+  [[ $(. /etc/os-release && echo "${ID:-}") == steamos ]] && return 0
+  [[ -e /run/ostree-booted ]] || return 1
   local tool
   for tool in cc glslangValidator rustup cargo; do
     command -v "$tool" >/dev/null || return 0
@@ -61,7 +60,7 @@ enter_box() {
   fi
   reply=$(mktemp "$HOME/.pengvin-install.XXXXXXXX")
   trap 'rm -f -- "$reply"' EXIT
-  distrobox enter -n "$box" -- bash -c '
+  distrobox enter -n "$box" -- /bin/bash -c '
     reply=$1; shift
     report_exit() { echo "$?" >"$reply"; }
     trap report_exit EXIT
@@ -89,7 +88,12 @@ box_tools() {
 
 find_radicle() {
   local folder folders
-  rad=$(command -v rad) || stop "Install Radicle to get PengVIn updates."
+  if ! rad=$(command -v rad); then
+    # The box sees the host's home folder, not Homebrew's or the system's programs.
+    [[ ${CONTAINER_ID:-} != "$box" ]] || ! contained ||
+      stop "Radicle is not visible in the $box Distrobox: install it with the command in the README, which puts it in ~/.radicle/bin."
+    stop "Install Radicle to get PengVIn updates."
+  fi
   IFS=: read -ra folders <<<"$PATH"
   for folder in "${folders[@]}"; do
     if [[ $folder == /* && -x $folder/rad && -x $folder/git-remote-rad ]]; then
@@ -136,13 +140,98 @@ start_node() {
   setsid --wait timeout 30 "$rad" node start </dev/null >/dev/null 2>&1 9>&-
 }
 
-sync_release() {
+# A developer's own host instead of Radicle: its main and unstable branches are kept in a bare mirror, unsigned.
+sync_mirror() {
   progress sync
+  [[ -d $store ]] || git init -q --bare "$store" || stop "Cannot create $store" 30
+  local name quiet
+  # A branch the host no longer carries must not keep the commit an earlier fetch left.
+  for name in main unstable; do
+    git -C "$store" update-ref -d "refs/heads/$name" || stop "Cannot clear the earlier $name release from $store." 30
+  done
+  if [[ $fetch != git && $fetch != gh ]]; then
+    bash -c "$fetch" fetch "$store" "$host" >&2 || stop "Could not fetch PengVIn from $host." 20
+    return
+  fi
+  [[ $fetch == git ]] || command -v gh >/dev/null || stop "Install the GitHub CLI (gh) first."
+  # A host may carry only main: the unstable channel then has no release.
+  for name in main unstable; do
+    quiet=/dev/stderr
+    [[ $name == main ]] || quiet=/dev/null
+    if [[ $fetch == gh ]]; then
+      git -C "$store" -c credential.helper= -c 'credential.helper=!gh auth git-credential' -c fetch.fsckObjects=true \
+        fetch -q --no-tags "$host" "+refs/heads/$name:refs/heads/$name" >&2
+    else
+      git -C "$store" -c fetch.fsckObjects=true fetch -q --no-tags "$host" "+refs/heads/$name:refs/heads/$name" >&2
+    fi 2>"$quiet" || [[ $name == unstable ]] || stop "Could not fetch PengVIn from $host." 20
+  done
+}
+
+fetch_signed_http() {
+  local url=$1 prefix=refs/namespaces/$delegate/refs tip parent release_id identity
+  git init -q --bare --initial-branch=main --template= "$store" || return 1
+  LC_ALL=C timeout --foreground -k 3 1200 git -C "$store" -c credential.helper= -c fetch.fsckObjects=true \
+    -c http.lowSpeedLimit=512 -c http.lowSpeedTime=20 fetch --progress --no-tags --no-write-fetch-head \
+    --no-recurse-submodules --no-auto-maintenance "$url" "+$prefix/*:$prefix/*" || return 1
+  tip=$(git -C "$store" rev-parse --verify "$prefix/rad/sigrefs^{commit}") || return 1
+  git -C "$store" cat-file blob "$tip:refs" >"$mirror/refs" &&
+    git -C "$store" cat-file blob "$tip:signature" >"$mirror/signature" &&
+    openssl pkeyutl -verify -pubin -rawin -inkey "$mirror/delegate.pem" -sigfile "$mirror/signature" -in "$mirror/refs" || return 1
+  [[ $(awk '$2 == "refs/rad/root" {print $1}' "$mirror/refs") == d46a0e37432b76d7589eca41e84a4f349a6ab68d ]] || return 1
+  parent=$(awk '$2 == "refs/rad/sigrefs-parent" {print $1}' "$mirror/refs")
+  [[ $parent =~ ^[0-9a-f]{40}$ && $parent == "$(git -C "$store" rev-parse "$tip^")" ]] || return 1
+  git -C "$store" for-each-ref --format='%(objectname) %(refname:strip=3)' "$prefix/" | \
+    awk '$2 != "refs/rad/sigrefs"' | sort >"$mirror/actual" || return 1
+  awk '$2 != "refs/rad/sigrefs-parent"' "$mirror/refs" | sort >"$mirror/signed" || return 1
+  cmp -s "$mirror/signed" "$mirror/actual" || return 1
+  release_id=$(git -C "$store" rev-parse --verify "$prefix/heads/main^{commit}") || return 1
+  identity=$(git -C "$store" rev-parse --verify "$prefix/rad/id^{commit}") || return 1
+  git -C "$store" merge-base --is-ancestor "$stable_base" "$release_id" &&
+    git -C "$store" update-ref refs/heads/main "$release_id" &&
+    git -C "$store" update-ref refs/rad/id "$identity" || return 1
+  signed=$tip
+}
+
+sync_installer() {
+  local server seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP peers=()
+  stable_base=bd66bedcb0c35edd55cee7e90a3a0a9e207dce47
+  if [[ ! -d $store ]]; then
+    timeout --foreground 20 "$rad" seed --no-fetch --scope followed "rad:$rid" >&2 || :
+  fi
+  if timeout --foreground 4 "$rad" node connect --timeout 3s "$seed@seed.pengvin.dev:8776" 2>/dev/null | grep '^✓' >/dev/null; then
+    peers=(--seed "$seed")
+  fi
+  if timeout --foreground -k 3 45 "$rad" sync --fetch --replicas 1 --max-replicas 3 "${peers[@]}" --timeout 30s --signed-refs-feature-level parent "rad:$rid" >&2 &&
+    [[ -d $store ]] && (read_signed && revision main >/dev/null); then
+    return
+  fi
+  if [[ -d $store ]] && (read_signed && revision main >/dev/null); then
+    progress cached
+    return
+  fi
+  progress https
+  rad_store=$store
+  mirror=$(mktemp -d "${rad_store%/*}/../.pengvin.XXXXXXXX")
+  trap "$(printf 'rm -rf -- %q' "$mirror")" EXIT
+  printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'MCowBQYDK2VwAyEAXuTCGhW0llFE1Mc4o1AM+Hi7NG7XFqrWxou2vnM0Z8o=' '-----END PUBLIC KEY-----' >"$mirror/delegate.pem"
+  for server in iris.radicle.network seed.radicle.garden seed.pipapo.org; do
+    store=$mirror/$server
+    step "Fetching signed source from $server"
+    if fetch_signed_http "https://$server/$rid.git"; then return; fi
+  done
+  stop "No Radicle node supplied a verified release. Check your connection and try again." 20
+}
+
+sync_release() {
+  if [[ -n $host ]]; then sync_mirror; return; fi
+  progress sync
+  if [[ $installer == true ]]; then sync_installer; return; fi
   # A node that was offline works through the network's backlog first, and answers nothing until it is done.
   # A stopped node refuses at once.
-  local asked started=false limit=120 give_up=$((SECONDS + 180)) peers=()
+  local seed=z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP
+  local asked nid connection started=false limit=120 give_up=$((SECONDS + 180)) peers=()
   if [[ $sources == true || ${1:-} == retry ]]; then limit=15 give_up=0; fi
-  until asked=$SECONDS; "$rad" node status --only nid >/dev/null 2>&1; do
+  until asked=$SECONDS; nid=$("$rad" node status --only nid 2>/dev/null); do
     if ((SECONDS - asked < 5)); then
       start_node || stop "Start Radicle with '$rad_shown node start'."
       continue
@@ -156,16 +245,24 @@ sync_release() {
       ((SECONDS < give_up)) || stop "Radicle is still catching up with its network. Try again in a few minutes." 20
     done
   fi
-  if [[ ${1:-} == retry ]]; then peers=(--max-replicas 3); fi
+  if [[ ${1:-} == retry ]]; then
+    peers=(--max-replicas 3)
+  elif [[ $nid != "$seed" ]] &&
+    connection=$(timeout 4 "$rad" node connect --timeout 3s "$seed@hkm0b4ywrts.sn.mynetname.net:8776" 2>/dev/null) &&
+    [[ $connection == ✓* ]]; then
+    peers=(--seed "$seed")
+  fi
   # Seeds are tried one at a time, each for the whole timeout, so a long one lets a dead seed use up the limit.
   # Every run looks up the seeds again, so one found since the last run gets its turn.
-  until timeout -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2; do
+  until timeout -k 3 "$limit" "$rad" sync --fetch --replicas 1 "${peers[@]}" --timeout 10s --signed-refs-feature-level parent "rad:$rid" >&2 && [[ -d $store ]]; do
+    peers=()
     ((SECONDS < give_up)) || stop "Could not sync PengVIn. Check your connections with '$rad_shown node status'." 20
     sleep 3
   done
 }
 
 read_signed() {
+  [[ -z $host && -z $mirror ]] || return 0
   signed=$("$rad" inspect --sigrefs "rad:$rid" | awk -v key="$delegate" '$1 == key && $3 == "parent" { print $2 }') &&
     [[ $signed =~ ^[a-f0-9]{40}$ ]] || stop "Radicle could not verify the release signature." 20
 }
@@ -173,15 +270,25 @@ read_signed() {
 revision() {
   local commit base=$stable_base
   if [[ $1 == unstable ]]; then base=$unstable_base; fi
-  commit=$(git -C "$store" cat-file blob "$signed:refs" | awk -v ref="refs/heads/$1" '$2 == ref { print $1 }') &&
-    [[ $commit =~ ^[a-f0-9]{40}$ ]] || return 20
-  git -C "$store" merge-base --is-ancestor "$base" "$commit" 2>/dev/null || return 20
+  if [[ -n $host ]]; then
+    commit=$(git -C "$store" rev-parse --verify -q "refs/heads/$1^{commit}") || return 20
+  else
+    commit=$(git -C "$store" cat-file blob "$signed:refs" | awk -v ref="refs/heads/$1" '$2 == ref { print $1 }') &&
+      [[ $commit =~ ^[a-f0-9]{40}$ ]] || return 20
+  fi
+  # Another host's history need not share Radicle's signed releases.
+  [[ -n $host ]] || git -C "$store" merge-base --is-ancestor "$base" "$commit" 2>/dev/null || return 20
   echo "$commit"
 }
 
 check_revision() {
   local attempt
-  previous=$(git -C "$src" rev-parse --verify -q "refs/pengvin/$branch" 2>/dev/null) || previous=
+  previous=$(git -C "$src" rev-parse --verify -q "$refs/$branch" 2>/dev/null) || previous=
+  if [[ -n $host ]]; then
+    # A developer's host is taken as it is: no signature, and it may rewrite its history.
+    release=$(revision "$branch") || stop "$host has no $branch branch." 20
+    return 0
+  fi
   for attempt in first retry; do
     if [[ $attempt == retry ]]; then
       [[ $sources == false && $synced == true ]] || break
@@ -217,6 +324,11 @@ prepare_source() {
 
 fetch_commit() {
   git -C "$src" cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  if [[ -n $host || -n $mirror ]]; then
+    git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head "$store" "$1" ||
+      stop "Could not read the source from ${host:-Radicle}." 20
+    return
+  fi
   git -C "$src" -c fetch.fsckObjects=true fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
     "rad://$rid/$delegate" "$1" || stop "Could not read the signed source from Radicle." 20
 }
@@ -225,8 +337,11 @@ fetch_source() {
   local target=${restore:-$release}
   progress verify "${target:0:12}"
   fetch_commit "$release"
+  [[ -z $host ]] || return 0
   local head other channel=main
   head=$(installed_commit) || return 0
+  # A build installed from another host need not be in Radicle's history: the release replaces it.
+  [[ -z $(git -C "$src" for-each-ref --points-at "$head" refs/pengvin-host/) ]] || return 0
   if [[ $head == "$previous" ]] || git -C "$src" merge-base --is-ancestor "$head" "$release"; then
     return
   fi
@@ -247,39 +362,99 @@ fetch_source() {
 }
 
 save_revision() {
-  local action="delete refs/pengvin/restored"
-  if [[ -n $restore ]]; then action="update refs/pengvin/restored $restore"; fi
+  local action="delete $refs/restored"
+  if [[ -n $restore ]]; then action="update $refs/restored $restore"; fi
   git -C "$src" update-ref --stdin <<EOF || stop "Cannot save the $branch revision." 30
-update refs/pengvin/$branch $tip
+update $refs/$branch $tip
 $action
 EOF
 }
 
-check_out() {
-  repository "$build" && git -C "$build" checkout -q -f --detach "$release" 2>/dev/null &&
-    git -C "$build" clean -qfdx
+open_installed() {
+  local reply pid ready
+  exec {reply}< <(exec setsid "$pengvin" gui --report-opened 0>&1 1>/dev/null 2>&1 9>&-)
+  pid=$!
+  if IFS= read -r -n 1 -t 30 ready <&"$reply" && [[ $ready == $'\1' ]]; then
+    exec {reply}<&-
+    opened=true
+    return 0
+  fi
+  exec {reply}<&-
+  kill -KILL "$pid" 2>/dev/null || :
+  wait "$pid" 2>/dev/null || :
+  return 1
+}
+
+install_release() {
+  local kept current=$data/current code=0 previous= legacy=false
+  kept=$(readlink "$current") || kept=
+  rm -rf -- "$build"
+  git clone -q --local --no-checkout "$src" "$build" && git -C "$build" checkout -q --detach "$release" ||
+    stop "Cannot check out the signed source." 30
+  require_build_tools
+  [[ $clean == false ]] || clean_builds
+  if [[ -f $build/scripts/install-release.sh ]]; then
+    (cd "$build" && bash scripts/install-release.sh "$target" "$report") || code=$?
+  else
+    legacy=true
+    if [[ -n $kept && -d $current ]]; then
+      previous=$(readlink -f "$current")
+      rm -rf -- "$data/staging/previous"
+      cp -al -- "$previous" "$data/staging/previous" || stop "Cannot keep the installed version." 40
+    fi
+    (build_release) || code=$?
+  fi
+  progress confirm
+  if ((code == 0)) && installed && "$pengvin" --version >/dev/null; then
+    if $legacy; then
+      if [[ -n $restore ]]; then
+        git -C "$src" checkout -q --detach "$release" || code=30
+      fi
+      rm -rf -- "$data/staging/old-source"
+      if ((code == 0)) && [[ -e $data/build ]]; then mv -T "$data/build" "$data/staging/old-source" || code=40; fi
+      if ((code == 0)) && ! mv -T "$build" "$data/build"; then
+        [[ ! -e $data/staging/old-source ]] || mv -T "$data/staging/old-source" "$data/build"
+        code=40
+      fi
+    fi
+    if ! $legacy && [[ $mode == install && -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]]; then
+      record_channel
+      open_installed || code=40
+    fi
+    if ((code == 0)); then
+      rm -rf -- "$data/staging/previous" "$data/staging/old-source"
+      return 0
+    fi
+  fi
+  if [[ -n $kept ]]; then
+    if [[ -n $previous && ! -e $previous ]]; then mv -T "$data/staging/previous" "$previous"; fi
+    ln -sfT "$kept" "$data/.current" && mv -T "$data/.current" "$current" || stop "Cannot restore the previous version." 40
+  elif [[ -L $current ]]; then
+    rm -f -- "$current"
+  fi
+  ((code == 0)) || exit "$code"
+  stop "The new version did not start." 40
 }
 
 build_release() {
-  if ! check_out; then
-    rm -rf "$build"
-    git clone -q --shared --no-checkout "$src" "$build" && check_out || stop "Cannot check out the signed source." 30
-  fi
-  if [[ -n $restore ]]; then
-    git -C "$src" checkout -q --detach "$release" || stop "Cannot check out the signed source." 30
-  fi
-  require_build_tools
-  save_revision
   progress build
-  [[ $clean == false ]] || clean_builds
   step "Building PengVIn"
-  (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p pengvin) || stop "Build failed." 40
-  "$data/target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
+  local jobs=() count
+  if [[ $installer == true && -z ${CARGO_BUILD_JOBS:-} ]]; then
+    count=$(awk '/^MemAvailable:/ {print int($2 / 2097152)}' /proc/meminfo)
+    if ((count < 1)); then count=1; fi
+    if ((count > 8)); then count=8; fi
+    if ((count < $(nproc))); then jobs=(--jobs "$count"); fi
+  fi
+  local features=()
+  if grep -q '^interpreted = ' "$build/apps/pengvin/Cargo.toml"; then features=(--no-default-features --features launcher); fi
+  (cd "$build" && CARGO_TARGET_DIR=$target cargo build --release --locked -p pengvin "${features[@]}" "${jobs[@]}") || stop "Build failed." 40
+  "$target/release/pengvin" --version >/dev/null || stop "The new build does not start." 40
   progress install
-  # Cheat Menu, Villain Wear and Kerosene build here only when switched on; the launcher builds
-  # the others when a player switches them on.
-  if [[ $("$data/target/release/pengvin" install --help 2>/dev/null) == *--source* ]]; then
-    "$data/target/release/pengvin" install --source "$build" || stop "Installation failed." 40
+  # Cheat Menu and Villain Wear build here only when switched on; the launcher builds the others
+  # when a player switches them on.
+  if [[ $("$target/release/pengvin" install --help 2>/dev/null) == *--source* ]]; then
+    "$target/release/pengvin" install --source "$build" || stop "Installation failed." 40
   else
     install_older
   fi
@@ -289,10 +464,13 @@ build_release() {
 # another. With --clean-builds cargo removes them first; the crates PengVIn uses from crates.io stay.
 # A failed clean leaves at most part of them, which the build makes again, so the update goes on.
 clean_builds() {
-  [[ -d $data/target && ! -L $data/target && ! -L $build ]] || return 0
-  local command=(cargo clean --release --workspace --locked --offline --manifest-path "$build/Cargo.toml" --target-dir "$data/target")
-  step "Removing earlier builds: ${command[*]}"
-  (cd "$build" && "${command[@]}") >&2 || printf 'Earlier builds were not removed.\n' >&2
+  local folder command
+  for folder in "$target" "$data/target"; do
+    [[ -d $folder && ! -L $folder && ! -L $build ]] || continue
+    command=(cargo clean --release --workspace --locked --offline --manifest-path "$build/Cargo.toml" --target-dir "$folder")
+    step "Removing earlier builds: ${command[*]}"
+    (cd "$build" && "${command[@]}") >&2 || printf 'Earlier builds were not removed.\n' >&2
+  done
 }
 
 # Builds before on-demand mod builds take no --source: build their mods here, as they expect.
@@ -303,13 +481,13 @@ install_older() {
   done
   if ((${#mods[@]})); then
     step "Building built-in mods"
-    (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked "${mods[@]}") || stop "Build failed." 40
+    (cd "$build" && CARGO_TARGET_DIR=$target cargo build --release --locked "${mods[@]}") || stop "Build failed." 40
   fi
   local kerosene=()
   if [[ -f $build/mods/kerosene/Cargo.toml ]] && build_kerosene; then
     kerosene=(--kerosene "$build/mods/kerosene")
   fi
-  "$data/target/release/pengvin" install ${kerosene[@]+"${kerosene[@]}"} || stop "Installation failed." 40
+  "$target/release/pengvin" install ${kerosene[@]+"${kerosene[@]}"} || stop "Installation failed." 40
 }
 
 build_kerosene() {
@@ -319,7 +497,7 @@ build_kerosene() {
     return 1
   fi
   step "Building Kerosene"
-  (cd "$build" && CARGO_TARGET_DIR=$data/target cargo build --release --locked -p kerosene) && return
+  (cd "$build" && CARGO_TARGET_DIR=$target cargo build --release --locked -p kerosene) && return
   printf 'Kerosene did not build, so it is not installed.\n' >&2
   return 1
 }
@@ -350,10 +528,10 @@ main() {
   local data=${XDG_DATA_HOME:-}
   [[ $data == /* ]] || data=$HOME/.local/share
   data=$data/PengVIn
-  local src=$data/src build=$data/build pengvin=$data/current/pengvin mode=install report= tool release
-  local branch=main option tip restore= history=false sources=false refresh=false synced=false store signed previous
-  local rad rad_shown typed clean=false
-  local args=("$@")
+  local src=$data/src build=$data/staging/source target=$data/staging/target pengvin=$data/current/pengvin mode=install report= tool release
+  local branch=main option tip restore= history=false sources=false refresh=false synced=false opened=false store signed previous
+  local rad rad_shown typed clean=false host= fetch=git refs=refs/pengvin installer=false mirror= rad_store=
+  local args=("$@") boxed=false
   case ${1:-} in
     install | --check | --update) mode=$1; shift ;;
   esac
@@ -361,10 +539,16 @@ main() {
     case $option in
       --unstable) branch=unstable ;;
       --progress) report=--progress ;;
+      --installer) installer=true ;;
       --clean-builds) [[ $mode != --check ]] || stop "Cleaning builds requires an update."; clean=true ;;
       --refresh) [[ $mode == --check ]] || stop "Refresh requires an update check."; refresh=true ;;
       --sources) [[ $mode == --check ]] || stop "Sources require an update check."; sources=true ;;
       --history) [[ $mode == --check ]] || stop "History requires an update check."; history=true ;;
+      --host=*)
+        host=${option#*=}
+        [[ $host =~ ^[A-Za-z0-9/] && $host != *[[:space:]]* ]] || stop "Invalid update address."
+        ;;
+      --fetch=*) fetch=${option#*=}; [[ -n $fetch ]] || stop "Invalid fetch command." ;;
       --restore=*)
         restore=${option#*=}
         [[ $mode == --update && $restore =~ ^[a-f0-9]{40}$ ]] || stop "Invalid build ID." 30
@@ -372,25 +556,36 @@ main() {
       *) stop "Unknown update option: $option" ;;
     esac
   done
+  if [[ $installer == true ]]; then
+    [[ $mode == --update && -z $host && -z $restore && $branch == main ]] || stop "The installer requires the signed stable channel."
+  fi
   typed=$(command -v rad) || typed=
   PATH=${RAD_HOME:-$HOME/.radicle}/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH
+  if [[ $mode != --check ]] && box_needed; then
+    enter_box "${args[@]}"
+  fi
   if [[ $mode != --check ]] && own_box; then
+    PATH=${RAD_HOME:-$HOME/.radicle}/bin:/usr/local/bin:/usr/bin:${CARGO_HOME:-$HOME/.cargo}/bin
+    unset CC CXX CPATH CMAKE_PREFIX_PATH PKG_CONFIG_PATH LIBRARY_PATH LD_LIBRARY_PATH
     box_tools
+    boxed=true
   fi
   for tool in git timeout flock awk; do
     command -v "$tool" >/dev/null || stop "Install $tool first."
   done
-  find_radicle "$typed"
-  store=$("$rad" self --home 2>/dev/null)/storage/$rid || stop "Set up Radicle with '$rad_shown auth'."
-  if [[ $mode != --check ]] && box_needed; then
-    enter_box "${args[@]}"
+  if [[ -n $host ]]; then
+    # Each host has its own mirror, so switching hosts never answers with another host's release.
+    store=$data/mirrors/$(printf %s "$host" | git hash-object --stdin) refs=refs/pengvin-host
+  else
+    find_radicle "$typed"
+    store=$("$rad" self --home 2>/dev/null)/storage/$rid || stop "Set up Radicle with '$rad_shown auth'."
   fi
   if [[ $mode != --check ]]; then
-    mkdir -p "$data"
+    mkdir -p "$data/staging"
     exec 9>>"$data/update.lock"
     flock -n 9 || stop "Another update is running." 14
-    if [[ -d $src/target && ! -L $src/target && ! -e $data/target ]]; then
-      mv -T "$src/target" "$data/target" 2>/dev/null || :
+    if [[ -d $src/target && ! -L $src/target && ! -e $target ]]; then
+      mv -T "$src/target" "$target" 2>/dev/null || :
     fi
   fi
   [[ $mode != install ]] || step "Looking for the latest signed release"
@@ -398,7 +593,7 @@ main() {
     sync_release
     synced=true
   fi
-  [[ -d $store ]] || stop "Check for updates to download PengVIn with Radicle." 20
+  [[ -d $store ]] || stop "Check for updates to download PengVIn." 20
   read_signed
   if [[ $sources == true ]]; then
     printf '%s\0' "$store"
@@ -411,10 +606,8 @@ main() {
   if [[ $mode == --check ]]; then
     echo "$release"
     if [[ $history == true ]]; then
-      git -C "$store" log --first-parent --skip=1 --no-show-signature --format='%H%x09%cs%x09%s' "$release" -- ||
+      git -C "$store" log -z --first-parent --no-show-signature --format='%H%x09%cs%x09%s%x09%b' "$release" -- ||
         stop "Cannot read the $branch history." 30
-      git -C "$store" show --no-patch --no-show-signature --format='%x00%B' "$release" -- ||
-        stop "Cannot read the $branch release notes." 30
     fi
     return
   fi
@@ -426,18 +619,25 @@ main() {
       stop "That build is not in the $branch history." 30
     release=$restore
   fi
-  if installed; then
-    save_revision
-  else
-    build_release
-    progress confirm
-    installed || stop "The installed version does not match the signed release." 40
+  if [[ -n $rad_store && ! -e $rad_store && ! -L $rad_store ]]; then
+    mv -nT "$store" "$rad_store" || stop "Cannot save PengVIn in Radicle." 30
+  fi
+  save_revision
+  if ! installed; then
+    install_release
+  elif [[ $installer == true || $boxed == true && $mode == install ]]; then
+    if ! "$pengvin" --version >/dev/null; then
+      install_release
+    elif [[ $boxed == true || ! -f ${data%/*}/applications/pengvin.desktop ]]; then
+      progress install
+      "$pengvin" install || stop "Installation failed." 40
+    fi
   fi
   record_channel
   [[ $mode == install ]] || return 0
   exec 9>&-
   if [[ -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]]; then
-    setsid -f "$pengvin" gui </dev/null >/dev/null 2>&1
+    $opened || setsid -f "$pengvin" gui </dev/null >/dev/null 2>&1
     step "PengVIn is open, and it is in your application menu from now on"
   else
     step "PengVIn is in your application menu"

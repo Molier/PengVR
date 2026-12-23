@@ -397,6 +397,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "aws-lc-rs"
+version = "1.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
+dependencies = [
+ "aws-lc-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "pkg-config",
+]
+
+[[package]]
 name = "backon"
 version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -612,10 +634,6 @@ name = "cac-core"
 version = "0.1.0"
 
 [[package]]
-name = "cac-dxgi-pure"
-version = "0.1.0"
-
-[[package]]
 name = "cac-font"
 version = "0.1.0"
 
@@ -752,6 +770,7 @@ dependencies = [
 name = "cheat-menu"
 version = "0.1.0"
 dependencies = [
+ "pengvin-canvas",
  "pengvin-mod",
  "tempfile",
 ]
@@ -848,6 +867,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "197fd99cb113a8d5d9b6376f3aa817f32c1078f2343b714fff7d2ca44fdf67d5"
 dependencies = [
  "hashbrown 0.16.1",
+]
+
+[[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -1057,25 +1085,6 @@ name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-deque"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
-dependencies = [
- "crossbeam-epoch",
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-epoch"
-version = "0.9.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -1390,6 +1399,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edf234dd1594d6dd434a8fb8cada51ddbbc593e40e4a01556a0b31c62da2775b"
 
 [[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "dyn-clone"
+version = "1.0.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
+
+[[package]]
 name = "ed25519"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1421,6 +1442,9 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "embedded-io"
@@ -1502,6 +1526,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06"
 dependencies = [
  "num-traits",
+ "serde",
 ]
 
 [[package]]
@@ -1547,6 +1572,12 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fax"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
 name = "fdeflate"
@@ -2319,6 +2350,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "i-slint-backend-qt"
+version = "1.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3be1b378322926cc22e20b18fd7ae5f50434810a4f4da1a9311aec61076a2782"
+dependencies = [
+ "const-field-offset",
+ "i-slint-common",
+ "i-slint-core",
+ "i-slint-core-macros",
+ "vtable",
+]
+
+[[package]]
 name = "i-slint-backend-selector"
 version = "1.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2326,6 +2370,7 @@ checksum = "413d6a72d11da38259d1b53c6a32b60dbf820aef6b95d73fc236bdf76bdae316"
 dependencies = [
  "cfg_aliases",
  "i-slint-backend-linuxkms",
+ "i-slint-backend-qt",
  "i-slint-backend-testing",
  "i-slint-backend-winit",
  "i-slint-common",
@@ -2408,6 +2453,7 @@ dependencies = [
  "objc2 0.6.5",
  "pulldown-cmark",
  "resvg",
+ "serde",
  "skrifa",
 ]
 
@@ -2425,25 +2471,21 @@ dependencies = [
  "i-slint-common",
  "icu_normalizer",
  "icu_properties",
- "image",
  "indexmap",
  "itertools",
  "lyon_extra",
  "lyon_path",
  "num_enum",
  "once_cell",
+ "postcard",
  "proc-macro2",
  "quote",
- "rayon",
- "resvg",
  "rowan",
  "rspolib",
  "serde",
  "serde_json",
- "skrifa",
  "smol_str 0.3.7",
  "strum",
- "swash",
  "syn 3.0.10",
  "typed-index-collections",
  "unicode-segmentation",
@@ -2856,6 +2898,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "tiff",
  "zune-core",
  "zune-jpeg",
 ]
@@ -3222,16 +3265,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kerosene"
-version = "0.3.0"
-dependencies = [
- "cc",
- "object",
- "pengvin-mod",
- "serde_json",
-]
-
-[[package]]
 name = "keyboard-types"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3246,6 +3279,15 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
+name = "kodecs-opus"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bcb6d070dd0390efe9039ca41231c9802d09cda4178c12612795dad8f975cca3"
+dependencies = [
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "kurbo"
@@ -3503,6 +3545,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
+]
+
+[[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -3933,6 +3985,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
 dependencies = [
  "aes-gcm",
+ "aws-lc-rs",
  "bytes",
  "derive_more",
  "enum-assoc",
@@ -4417,12 +4470,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "opus-pure"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccd077a3f06e5fc42b04bb59f70d5fe0cdb2c119eef0e240af7e287180ee23ba"
-
-[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4569,7 +4616,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4585,46 +4632,65 @@ dependencies = [
  "pengvin-gpu",
  "pengvin-gui",
  "pengvin-hle",
+ "pengvin-link",
  "pengvin-linux",
  "pengvin-loader",
  "pengvin-pe",
  "pengvin-probe",
  "pengvin-profile",
+ "pengvin-runtime",
  "pengvin-shader",
  "pengvin-win32",
  "pengvin-xr",
+ "proc-macro2",
  "pulldown-cmark",
  "rico",
+ "rusqlite",
+ "rustc-demangle",
  "rustix 1.1.6",
+ "schemars",
  "serde",
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "syn 2.0.119",
  "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
  "toml",
  "toml_edit",
  "tracing",
+ "tracing-subscriber",
  "vixr-core",
  "vixr-play",
  "walkdir",
+ "zstd",
+]
+
+[[package]]
+name = "pengvin-canvas"
+version = "0.3.1"
+dependencies = [
+ "image",
+ "pengvin-mod",
+ "tempfile",
 ]
 
 [[package]]
 name = "pengvin-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "libc",
+ "schemars",
  "serde",
  "serde_json",
- "tempfile",
- "thiserror 2.0.21",
  "toml",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
 name = "pengvin-experiments"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "ash",
@@ -4635,6 +4701,7 @@ dependencies = [
  "libc",
  "linux-raw-sys 0.12.1",
  "pengvin-core",
+ "pengvin-link",
  "png",
  "rusqlite",
  "rustix 1.1.6",
@@ -4651,42 +4718,60 @@ dependencies = [
 
 [[package]]
 name = "pengvin-formats"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "pengvin-game"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
+ "iced-x86",
+ "libc",
  "pengvin-core",
+ "pengvin-linux",
+ "pengvin-loader",
+ "pengvin-mod",
  "pengvin-pe",
+ "pengvin-probe",
+ "pengvin-win32",
  "rico",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
 name = "pengvin-gpu"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
+ "bytemuck",
  "iced-x86",
  "image",
+ "jobserver",
  "libc",
  "libdeflater",
+ "md-5",
  "pengvin-core",
  "pengvin-formats",
+ "pengvin-game",
  "pengvin-linux",
  "pengvin-loader",
+ "pengvin-mod",
  "pengvin-pe",
  "pengvin-probe",
  "pengvin-shader",
  "pengvin-vk",
  "pengvin-win32",
+ "pengvin-xr",
  "resvg",
  "rusqlite",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "smallvec",
  "tempfile",
@@ -4698,32 +4783,39 @@ dependencies = [
 
 [[package]]
 name = "pengvin-gui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "data-encoding",
  "fontique",
+ "i-slint-compiler",
  "i-slint-core",
  "pengvin-linux",
  "png",
  "rfd",
  "slint",
  "slint-build",
+ "slint-interpreter",
+ "spin_on",
+ "url",
 ]
 
 [[package]]
 name = "pengvin-hle"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
+ "kodecs-opus",
  "libc",
  "libdeflater",
- "opus-pure",
  "pengvin-core",
  "pengvin-formats",
+ "pengvin-game",
  "pengvin-gpu",
  "pengvin-linux",
  "pengvin-loader",
  "pengvin-pe",
  "pengvin-probe",
+ "pengvin-runtime",
  "pengvin-win32",
  "rico",
  "serde",
@@ -4734,15 +4826,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "pengvin-installer"
+version = "0.3.1"
+dependencies = [
+ "libc",
+ "slint",
+ "slint-build",
+]
+
+[[package]]
 name = "pengvin-kernel"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
+name = "pengvin-link"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "iroh",
+ "pengvin-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "pengvin-linux"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "gimli",
  "libc",
@@ -4753,16 +4867,90 @@ dependencies = [
 
 [[package]]
 name = "pengvin-loader"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "blake3",
+ "iced-x86",
  "libc",
- "libloading 0.8.9",
  "memchr",
  "object",
  "pengvin-core",
  "pengvin-linux",
+ "pengvin-pe",
+ "pengvin-probe",
+ "pengvin-win32",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "pengvin-mod"
+version = "0.3.1"
+
+[[package]]
+name = "pengvin-mod-sdk"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libloading 0.8.9",
+ "object",
+ "pengvin-mod",
+ "tempfile",
+]
+
+[[package]]
+name = "pengvin-nvml"
+version = "0.3.1"
+
+[[package]]
+name = "pengvin-pe"
+version = "0.3.1"
+dependencies = [
+ "object",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "pengvin-probe"
+version = "0.3.1"
+
+[[package]]
+name = "pengvin-profile"
+version = "0.3.1"
+dependencies = [
+ "flate2",
+ "gimli",
+ "iced-x86",
+ "libc",
+ "libdeflater",
+ "object",
+ "pengvin-linux",
+ "pengvin-loader",
+ "pengvin-probe",
+ "rustc-demangle",
+ "serde_json",
+]
+
+[[package]]
+name = "pengvin-runtime"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "image",
+ "libc",
+ "libloading 0.8.9",
+ "memchr",
+ "pengvin-canvas",
+ "pengvin-core",
+ "pengvin-game",
+ "pengvin-gpu",
+ "pengvin-linux",
+ "pengvin-loader",
  "pengvin-mod",
  "pengvin-pe",
  "pengvin-probe",
@@ -4777,77 +4965,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "pengvin-mod"
-version = "0.3.0"
-
-[[package]]
-name = "pengvin-mod-sdk"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "clap",
- "libloading 0.8.9",
- "object",
- "pengvin-mod",
- "tempfile",
-]
-
-[[package]]
-name = "pengvin-nvml"
-version = "0.3.0"
-
-[[package]]
-name = "pengvin-pe"
-version = "0.3.0"
-dependencies = [
- "object",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "pengvin-probe"
-version = "0.3.0"
-
-[[package]]
-name = "pengvin-profile"
-version = "0.3.0"
-dependencies = [
- "gimli",
- "iced-x86",
- "libc",
- "libdeflater",
- "object",
- "pengvin-linux",
- "pengvin-loader",
- "pengvin-probe",
- "rustc-demangle",
- "serde_json",
-]
-
-[[package]]
 name = "pengvin-shader"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "blake3",
+ "bumpalo",
  "pengvin-core",
  "proc-macro2",
  "sha2 0.10.9",
  "smallvec",
+ "syn 2.0.119",
  "thiserror 2.0.21",
+ "toml",
+ "walkdir",
  "zlib-rs",
 ]
 
 [[package]]
 name = "pengvin-vk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
- "blake3",
+ "arc-swap",
+ "ash",
+ "bytemuck",
  "image",
+ "jobserver",
  "libc",
  "libdeflater",
+ "once_cell",
+ "pengvin-canvas",
  "pengvin-core",
  "pengvin-formats",
  "pengvin-linux",
  "pengvin-loader",
+ "pengvin-mod",
  "pengvin-pe",
  "pengvin-probe",
  "pengvin-shader",
@@ -4863,7 +5014,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-win32"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ab_glyph",
  "image",
@@ -4872,13 +5023,19 @@ dependencies = [
  "pengvin-linux",
  "pengvin-probe",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "x11-dl",
+ "x11rb",
 ]
 
 [[package]]
 name = "pengvin-xr"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ash",
  "clap",
@@ -5243,7 +5400,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "radio-volume"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pengvin-mod",
 ]
@@ -5299,26 +5456,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rayon"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
-dependencies = [
- "either",
- "rayon-core",
-]
-
-[[package]]
-name = "rayon-core"
-version = "1.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
-dependencies = [
- "crossbeam-deque",
- "crossbeam-utils",
-]
-
-[[package]]
 name = "read-fonts"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5354,6 +5491,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "ref-cast"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
+dependencies = [
+ "ref-cast-impl",
+]
+
+[[package]]
+name = "ref-cast-impl"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5485,7 +5642,7 @@ dependencies = [
 
 [[package]]
 name = "rico"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "pengvin-core",
  "pengvin-linux",
@@ -5628,6 +5785,7 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
+ "aws-lc-rs",
  "log",
  "once_cell",
  "ring",
@@ -5692,6 +5850,7 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",
@@ -5723,6 +5882,31 @@ name = "schannel"
 version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
+
+[[package]]
+name = "schemars"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
+dependencies = [
+ "dyn-clone",
+ "ref-cast",
+ "schemars_derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "scoped-tls"
@@ -5830,6 +6014,17 @@ name = "serde_derive"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_derive_internals"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6090,10 +6285,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4f942e3dff10848c7027e465ecdde27297cff5f8db597800d61922e8c083931"
 dependencies = [
  "derive_more",
- "fontique",
  "i-slint-compiler",
  "spin_on",
  "toml_edit",
+]
+
+[[package]]
+name = "slint-interpreter"
+version = "1.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4be93211f2882d435dc5db59f6708e50357dbbfaafd031ff0e1e644a88100de"
+dependencies = [
+ "derive_more",
+ "either",
+ "hashbrown 0.16.1",
+ "i-slint-backend-selector",
+ "i-slint-common",
+ "i-slint-compiler",
+ "i-slint-core",
+ "i-slint-core-macros",
+ "js-sys",
+ "lyon_path",
+ "num-traits",
+ "once_cell",
+ "smol_str 0.3.7",
+ "typed-index-collections",
+ "vtable",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -6581,6 +6801,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiff"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+dependencies = [
+ "fax",
+ "flate2",
+ "half",
+ "quick-error",
+ "weezl",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6762,6 +6996,7 @@ version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c0b2bf81da5942ea4a3754b29770ad29a37c37b87de363977814d1c8773cee8"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "futures-core",
@@ -7148,6 +7383,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "villain-wear"
 version = "0.2.1"
 dependencies = [
+ "arc-swap",
  "cac-body-pure",
  "cac-core",
  "cac-input-pure",
@@ -7160,7 +7396,7 @@ dependencies = [
 
 [[package]]
 name = "vise-bridge"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "pengvin-mod",
  "serde_json",
@@ -7168,15 +7404,17 @@ dependencies = [
 
 [[package]]
 name = "vixr-core"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "vixr-play"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "pengvin-game",
  "pengvin-linux",
  "pengvin-loader",
  "pengvin-xr",
+ "rico",
  "tracing",
  "vixr-core",
 ]

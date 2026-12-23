@@ -9,17 +9,36 @@ use crate::{
     resource::ResourceDesc,
     vk::{NativeImage, ffi},
 };
-use std::sync::{Arc, Mutex, Once, atomic::Ordering};
+use std::sync::{
+    Arc, Mutex, Once,
+    atomic::{AtomicBool, Ordering},
+};
+
+// A private tile can outlive the recording that allocated it. Only a full, unconditional
+// clear makes it safe to sample, locally first and on other lists once submitted.
+#[derive(Clone, Default)]
+pub(super) struct Initialization(Arc<AtomicBool>);
+
+impl Initialization {
+    pub(super) fn visible(&self, local: &[Self]) -> bool {
+        self.0.load(Ordering::Acquire) || local.iter().any(|entry| Arc::ptr_eq(&self.0, &entry.0))
+    }
+
+    pub(super) fn submit(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 struct Map {
     parent: u64,
     image: NativeImageHandle,
     view: u64,
     words: [u32; 8],
+    initialized: Initialization,
     _keep: Arc<NativeImage>,
 }
 static MAPS: Mutex<Vec<Map>> = Mutex::new(Vec::new());
-static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FAILED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SunMaps {
     #[default]
@@ -196,12 +215,7 @@ fn allocate(parent: u64, side: u32) -> Option<Map> {
         1,
         124,
         VkComponentMapping::default(),
-        VkImageSubresourceRange {
-            aspect_mask: 2,
-            level_count: 1,
-            layer_count: 1,
-            ..Default::default()
-        },
+        VkImageSubresourceRange::whole(2, 1, 1),
         0x24,
         0.,
         false,
@@ -210,12 +224,7 @@ fn allocate(parent: u64, side: u32) -> Option<Map> {
         vk.destroy_image_view(view);
         return None;
     };
-    sync::init_image(sync::ImageInit {
-        image: keep.clone(),
-        aspect: 2,
-        mips: 1,
-        layers: 1,
-    });
+    sync::init_image(keep.clone());
     tracing::info!(
         parent,
         sidecar = image.image,
@@ -228,11 +237,12 @@ fn allocate(parent: u64, side: u32) -> Option<Map> {
         image,
         view,
         words,
+        initialized: Initialization::default(),
         _keep: keep,
     })
 }
 
-pub(super) fn target(parent: u64, side: u32) -> Option<(NativeImageHandle, u64)> {
+pub(super) fn target(parent: u64, side: u32) -> Option<(NativeImageHandle, u64, Initialization)> {
     if !sides().contains(&side) {
         return None;
     }
@@ -241,7 +251,7 @@ pub(super) fn target(parent: u64, side: u32) -> Option<(NativeImageHandle, u64)>
         .iter()
         .find(|m| m.parent == parent && m.image.width == side)
     {
-        return Some((m.image, m.view));
+        return Some((m.image, m.view, m.initialized.clone()));
     }
     if FAILED.load(Ordering::Relaxed) {
         return None;
@@ -249,7 +259,7 @@ pub(super) fn target(parent: u64, side: u32) -> Option<(NativeImageHandle, u64)>
     if maps.len() < 2 * sides().len()
         && let Some(m) = allocate(parent, side)
     {
-        let v = (m.image, m.view);
+        let v = (m.image, m.view, m.initialized.clone());
         maps.push(m);
         return Some(v);
     }
@@ -261,7 +271,7 @@ pub(super) fn target(parent: u64, side: u32) -> Option<(NativeImageHandle, u64)>
     None
 }
 
-pub(super) fn words(program: u32, table: u32) -> [u32; 8] {
+pub(super) fn words(program: u32, table: u32, local: &[Initialization]) -> [u32; 8] {
     if !resolve(program) {
         return [0; 8];
     }
@@ -278,6 +288,11 @@ pub(super) fn words(program: u32, table: u32) -> [u32; 8] {
                 .iter()
                 .find(|m| super::slot_map::image_id(m.parent) == id)
             {
+                // A resolve recorded before the initializing list is submitted uses
+                // the compatibility blit in the original atlas.
+                if !m.initialized.visible(local) {
+                    return [0; 8];
+                }
                 static SEEN: [Once; 2] = [Once::new(), Once::new()];
                 SEEN[usize::from(matches!(program, 0x795c_a349 | 0x8d12_8a5b))].call_once(|| {
                     tracing::info!(
