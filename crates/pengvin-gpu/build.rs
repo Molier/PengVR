@@ -286,6 +286,9 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
             compile(name, "src/external/turns.comp", &[], &[pass]);
         }));
     }
+    jobs.push(Box::new(|| {
+        compile("turns_own", "src/external/turns_motion.comp", &[], &["-DOWN"]);
+    }));
     println!("cargo:rerun-if-changed=src/external/turns_tone.comp");
     for (name, pass) in [("turns_tone_grid", "-DGRID"), ("turns_tone", "-DAPPLY")] {
         jobs.push(Box::new(move || {
@@ -301,6 +304,7 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         ("external", "inset_motion"),
         ("external", "inset_post"),
         ("external", "turns_motion"),
+        ("external", "turns_carry"),
         ("external", "hit"),
         ("external", "materials"),
         ("external", "layers"),

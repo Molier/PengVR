@@ -1359,6 +1359,9 @@ pengvin_core::section! {
         #[title = "Compare the turned camera (seconds)"]
         #[help = "With it and without in turn, this many seconds each; 0 always with it."]
         pub gaze_cam_compare_s: f32 = 0.0,
+        #[title = "Turned camera: moving things go on"]
+        #[help = "In the picture that is some frames old, cars and people are drawn where they are by now, going on as they went. Else they move by jerks in the surround."]
+        pub gaze_cam_carry: bool = false,
         #[title = "Scripted gaze (test)"]
         #[help = "Looks in place of the headset's eye tracking, over and over: degrees right, degrees up, seconds; parted by semicolons. Empty uses the eyes."]
         pub gaze_test: String = String::new(),
@@ -2600,6 +2603,7 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         gaze_cam_deg: s.vr.gaze_cam_deg,
         gaze_cam_every: s.vr.gaze_cam_every,
         gaze_cam_compare_s: s.vr.gaze_cam_compare_s,
+        gaze_cam_carry: s.vr.gaze_cam_carry,
         gaze_test: s.vr.gaze_test.clone(),
         late_split_ipd_mm: s.vr.late_split_ipd_mm,
         late_split_max_px: s.vr.late_split_max_px,

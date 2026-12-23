@@ -17,7 +17,7 @@ layout(binding = 0) uniform texture2D narrow;
 layout(binding = 1) uniform texture2D depth; // DEPTH's
 layout(binding = 2, rgba16f) writeonly uniform image2D dst;
 layout(binding = 4) uniform texture2D wide;
-layout(binding = 5) uniform texture2D narrow_depth;
+layout(binding = 5) uniform texture2D old_depth; // of the older layer; with CARRIED how far aside its colour is, too
 #endif
 layout(push_constant) uniform Push {
     // A point of the new camera (right, up, ahead; metres) in the layers' cameras: gazecam::packed.
@@ -41,6 +41,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 const uint WIDE_IS_NEW = 1u;
+const uint CARRIED = 2u; // the older layer's depth is turns_carry.comp's: its moving things where they are by now
 const float EDGE = 0.04; // the narrow picture's soft border, of its height
 const float APART = 0.12; // depths this far apart, of the nearer, are two surfaces
 const float FAR = 0.004; // and never nearer than this, one over metres
@@ -137,6 +138,16 @@ vec3 sampled(texture2D from, vec2 at, float span) {
     return 0.25 * (resample(from, at - q) + resample(from, at + q) + resample(from, at + vec2(q, -q)) + resample(from, at + vec2(-q, q)));
 }
 
+// Where the older layer's colour for this place is: what is there now was elsewhere when it was drawn.
+vec2 carried(vec2 at, uint jitter) {
+    if ((pc.flags & CARRIED) == 0u) {
+        return at;
+    }
+    vec2 texels = vec2(DEPTH_SIZE) / vec2(SOURCE_SIZE);
+    ivec2 p = clamp(ivec2(floor(at * texels + unpackSnorm2x16(jitter))), ivec2(0), ivec2(DEPTH_SIZE) - 1);
+    return at + texelFetch(old_depth, p, 0).gb / texels;
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, ivec2(OUT_SIZE)))) {
@@ -158,8 +169,9 @@ void main() {
         share = smoothstep(0.0, 1.0, min(deep.x, deep.y));
         if (new_wide && share > 0.0) {
             // An old picture counts only where it showed this very surface.
-            float was = stored(narrow_depth, at * vec2(DEPTH_SIZE) / size, pc.narrow_jitter), now = inv / seen.z;
+            float was = stored(old_depth, at * vec2(DEPTH_SIZE) / size, pc.narrow_jitter), now = inv / seen.z;
             share *= 1.0 - smoothstep(0.5, 1.0, abs(was - now) / max(APART * max(was, now), FAR));
+            at = carried(at, pc.narrow_jitter);
         }
     }
     vec3 c = share > 0.0 ? sampled(narrow, at, pc.narrow_focal / pc.focal) : vec3(0.0);
@@ -168,7 +180,8 @@ void main() {
 #else
     if (share < 1.0) {
         seen = turn(pc.to_wide, ray) + moved(pc.to_wide, pc.wide_away) * inv;
-        vec3 rest = seen.z > 1e-3 ? sampled(wide, place(seen, pc.wide_focal, size), pc.wide_focal / pc.focal) : vec3(0.0);
+        at = place(seen, pc.wide_focal, size);
+        vec3 rest = seen.z > 1e-3 ? sampled(wide, new_wide ? at : carried(at, pc.wide_jitter), pc.wide_focal / pc.focal) : vec3(0.0);
         c = mix(rest, c, share);
     }
     imageStore(dst, p, vec4(c, 1.0));

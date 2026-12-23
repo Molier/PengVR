@@ -91,6 +91,7 @@ impl Views {
             (Some(held), Some(last)) if create.flags & (1 << 1) == 0 => {
                 let ticks = self.tick.wrapping_sub(held.tick);
                 let moves = Moves {
+                    wide,
                     now: seen,
                     last: last.seen,
                     held: held.seen,

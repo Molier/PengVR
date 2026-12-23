@@ -31,6 +31,8 @@ pub struct Settings {
     pub gaze_cam_deg: f32,
     pub gaze_cam_every: f32,
     pub gaze_cam_compare_s: f32,
+    /// The older of its two pictures has its moving things where they are by now.
+    pub gaze_cam_carry: bool,
     pub gaze_test: String,
     /// Eye distance, millimetres; 0 means the default.
     pub late_split_ipd_mm: f32,

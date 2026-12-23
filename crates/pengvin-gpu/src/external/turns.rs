@@ -26,13 +26,26 @@ const GRID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_tone_gri
 const TONE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_tone.raw.spv"));
 const MOTION_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_motion.raw.spv"));
 
+const OWN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_own.raw.spv"));
+const CARRY_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_carry.raw.spv"));
+
 const WIDE_IS_NEW: u32 = 1;
+const CARRIED: u32 = 2;
+/// Things go on by themselves for at most so many ticks.
+const CARRY_MOST: u32 = 5;
+/// A thing that goes further than this share of the picture's height did not go, it was put elsewhere.
+const CARRY_REACH: f32 = 0.25;
+/// turns_carry.comp's tiles, texels a side, and its stages.
+const CARRY_TILE: u32 = 16;
+const CARRY_STAGES: [u32; 3] = [1, 2, 3];
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 /// A picture older than this is not laid under a new one.
 const STALE: Duration = Duration::from_millis(400);
 /// The finer cut is this much larger than the narrow picture seen straight on: turned aside it covers more of the plane.
 const CUT_ROOM: f32 = 1.12;
+/// The least pixels a degree the finer cut has.
+const CUT_LEAST: f32 = 36.0;
 /// The most pixels the finer cut has on a side.
 const CUT_MOST: f32 = 3400.0;
 
@@ -93,6 +106,16 @@ struct TonePush {
     wide_jitter: [i16; 2],
 }
 
+/// turns_carry.comp's.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CarryPush {
+    size: [u16; 2],
+    ticks: f32,
+    limit: f32,
+    stage: u32,
+}
+
 /// The tone grid's cells and its steps of brightness, as the shader has them.
 const TONE_GRID: [u32; 3] = [24, 16, 8];
 /// How much of the grid is new each tick.
@@ -147,6 +170,7 @@ pub fn seen(near: f32, far: f32) -> Option<(Rendered, bool)> {
 /// What a frame's upscaling is given besides the title's own.
 #[derive(Clone, Copy)]
 pub struct Moves {
+    pub wide: bool,
     pub now: Seen,
     pub last: Seen,
     pub held: Seen,
@@ -159,9 +183,12 @@ pub struct Moves {
     pub flags: u32,
 }
 
-/// The vectors, written anew every frame: the upscalings follow each other on one queue.
+/// The vectors, written anew every frame: the upscalings follow each other on one queue. Then each view's things' own ways.
 #[derive(Default)]
-pub struct Maker(Option<Arc<OwnImage>>);
+pub struct Maker(Option<Arc<OwnImage>>, [Option<Arc<OwnImage>>; 2]);
+
+/// The newest own ways of each view, and the camera they are seen with.
+static OWN: Mutex<[Option<(Arc<OwnImage>, View)>; 2]> = Mutex::new([None, None]);
 
 impl Maker {
     /// Motion vectors in rendered pixels to `held`. None when a cut lies between the frames.
@@ -197,9 +224,21 @@ impl Maker {
         let pass = pipeline(&MOTION, MOTION_SPV, "VI-XR gaze camera: vectors to the view's own last frame")?;
         let from = motion.default_view;
         run(u.cmd, pass, [from, depth.depth_view.unwrap_or(depth.default_view), out.view, from, from], &push, &groups(m.render), |_, _| ())?;
+        let which = if m.wide { WIDE } else { NARROW };
+        let own = if settings().gaze_cam_carry {
+            let own = self::image(&mut self.1[which], ctx, m.render, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT, "XR gaze camera's things' ways")?;
+            barrier(ctx, u.cmd, own.to_general().as_slice());
+            static OWN_WAYS: OnceLock<Result<Pipeline, String>> = OnceLock::new();
+            let pass = pipeline(&OWN_WAYS, OWN_SPV, "VI-XR gaze camera: the things' own ways")?;
+            run(u.cmd, pass, [from, depth.depth_view.unwrap_or(depth.default_view), own.view, from, from], &push, &groups(m.render), |_, _| ())?;
+            Some(own)
+        } else {
+            None
+        };
+        OWN.lock().unwrap_or_else(|e| e.into_inner())[which] = own.clone().map(|own| (own, m.now.view));
         sync::memory_barrier(u.cmd);
         let image = Image { image: out.image, description: [FFX_TEXTURE2D, FFX_R16G16_FLOAT, m.render[0], m.render[1], 1, 1, 0, 0] };
-        sync::hold(u.cmd, (out, Arc::clone(motion), Arc::clone(depth)));
+        sync::hold(u.cmd, (out, own, Arc::clone(motion), Arc::clone(depth)));
         Ok(Some(image))
     }
 }
@@ -210,7 +249,10 @@ struct Layer {
     depth: Arc<OwnImage>,
     values: xr::Prepare,
     seen: Seen,
+    /// What its things did in its tick.
+    own: Option<Arc<OwnImage>>,
     at: Instant,
+    tick: u32,
 }
 
 #[derive(Default)]
@@ -221,12 +263,15 @@ struct State {
     cut: Option<Arc<OwnImage>>,
     tone: Option<Arc<OwnImage>>,
     toned: Option<Arc<OwnImage>>,
+    /// turns_carry.comp's: tiles, where things land, and that with its gaps filled.
+    carry: [Option<Arc<OwnImage>>; 3],
+    tick: u32,
     /// Which way the narrow camera looked in the wide one's when the tone was last followed.
     tone_of: Option<[f32; 2]>,
     told: Option<(Instant, [u32; 3])>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { layers: [None, None], base: None, depth: None, cut: None, tone: None, toned: None, tone_of: None, told: None });
+static STATE: Mutex<State> = Mutex::new(State { layers: [None, None], base: None, depth: None, cut: None, tone: None, toned: None, carry: [None, None, None], tick: 0, tone_of: None, told: None });
 
 const NARROW: usize = 0;
 const WIDE: usize = 1;
@@ -259,7 +304,11 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     let picture = image(&mut kept, ctx, source, format, VK_IMAGE_USAGE_TRANSFER_DST_BIT, "XR gaze camera's kept picture")?;
     barrier(ctx, cmd, picture.to_general().as_slice());
     super::inset::copy(ctx, cmd, from.image, [x, y], picture.image, VK_IMAGE_ASPECT_COLOR_BIT, source);
-    state.layers[which] = Some(Layer { picture, depth, values, seen, at: Instant::now() });
+    let own = OWN.lock().unwrap_or_else(|e| e.into_inner())[which].as_ref()
+        .filter(|(own, view)| own.size() == values.render && (view.rows, view.position) == (seen.view.rows, seen.view.position))
+        .map(|(own, _)| Arc::clone(own));
+    state.tick = state.tick.wrapping_add(1);
+    state.layers[which] = Some(Layer { picture, depth, values, seen, own, at: Instant::now(), tick: state.tick });
     if state.layers.iter().flatten().any(|layer| layer.at.elapsed() > STALE || layer.values.render != values.render || layer.picture.size() != source) {
         state.layers[which ^ 1] = None;
     }
@@ -295,7 +344,8 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     let depth = image(&mut state.depth, ctx, render, VK_FORMAT_R32_SFLOAT, storage, "XR gaze camera's depth")?;
     let base = image(&mut state.base, ctx, source, VK_FORMAT_R16G16B16A16_SFLOAT, storage, "XR gaze camera's picture")?;
     let cfg = settings();
-    let box_focal = (cfg.inset_density.clamp(10.0, 60.0).to_degrees()).max(base_focal);
+    // `inset_density` is chosen for a coarser picture: this one is upscaled to about 38 a degree, and a cut under that loses some.
+    let box_focal = (cfg.inset_density.clamp(CUT_LEAST, 60.0).to_degrees()).max(base_focal);
     // All of the narrow picture, not only its middle: after most glances the eyes still are in the old one, and it is
     // sharp there before the camera has followed.
     let up = (0.5 * narrow.seen.fov_y).tan();
@@ -307,12 +357,23 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     let fresh: Vec<_> = [&depth, &base, &cut, &tone, &toned].iter().filter_map(|image| image.to_general()).collect();
     barrier(ctx, cmd, &fresh);
 
+    // The older picture's things where they are by now: its depth so, and how far aside their colour is.
+    let old = if turn.wide { narrow } else { wide_layer };
+    let ticks = state.tick.wrapping_sub(old.tick);
+    let carried = match old.own.as_ref().filter(|_| cfg.gaze_cam_carry && (1..=CARRY_MOST).contains(&ticks)) {
+        Some(own) => Some(carry(ctx, cmd, &mut state.carry, own, render, ticks)?),
+        None => None,
+    };
+    let push = Push { flags: push.flags | if carried.is_some() { CARRIED } else { 0 }, ..push };
+    let old_depth = carried.as_ref().map_or(old.depth.view, |image| image.view);
+
     static DEPTH: OnceLock<Result<Pipeline, String>> = OnceLock::new();
     static BASE: OnceLock<Result<Pipeline, String>> = OnceLock::new();
     static BOX: OnceLock<Result<Pipeline, String>> = OnceLock::new();
     let near_view = narrow.depth.view;
     let pass = pipeline(&DEPTH, DEPTH_SPV, "VI-XR gaze camera: both views' depth")?;
-    run(cmd, pass, [near_view, wide_layer.depth.view, depth.view, near_view, near_view], &push, &groups(render), |_, _| ())?;
+    let depths = if turn.wide { [old_depth, wide_layer.depth.view] } else { [near_view, old_depth] };
+    run(cmd, pass, [depths[0], depths[1], depth.view, near_view, near_view], &push, &groups(render), |_, _| ())?;
 
     // The narrow picture in the wide one's tone, or its border shows.
     let (across, across_away) = packed(&narrow.seen.view, &wide_layer.seen.view).ok_or("a cut between the views")?;
@@ -337,7 +398,7 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     let pass = pipeline(&TONE, TONE_SPV, "VI-XR gaze camera: the narrow picture toned")?;
     run(cmd, pass, [narrow.picture.view, tone.view, toned.view, tone.view, tone.view], &tone_push, &groups(source), |_, _| ())?;
 
-    let views = |out| [toned.view, depth.view, out, wide_layer.picture.view, near_view];
+    let views = |out| [toned.view, depth.view, out, wide_layer.picture.view, old_depth];
     let pass = pipeline(&BASE, BASE_SPV, "VI-XR gaze camera: both views' pictures")?;
     let base_push = Push { middle: source.map(|n| 0.5 * n as f32), focal: base_focal, out_size: pair(source), ..push };
     run(cmd, pass, views(base.view), &base_push, &groups(source), |_, _| ())?;
@@ -352,10 +413,11 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
 
     let scale = box_focal / base_focal;
     let at = std::array::from_fn(|i| 0.5 * source[i] as f32 + ahead[i] * base_focal - half[i] / scale);
-    let held = vec![
+    let mut held = vec![
         Arc::clone(&narrow.picture), Arc::clone(&narrow.depth), Arc::clone(&wide_layer.picture), Arc::clone(&wide_layer.depth),
         Arc::clone(&base), Arc::clone(&cut), tone, Arc::clone(&toned),
     ];
+    held.extend(old.own.iter().chain(&carried).chain(state.carry.iter().flatten()).map(Arc::clone));
     let age = [narrow, wide_layer][which ^ 1].at.elapsed().as_micros() as u32;
     tell(&mut state.told, turn.wide, age, || {
         let px = |focal: f32| focal.to_radians();
@@ -369,6 +431,26 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
         finer: xr::Finer { view: cut.view, size: cut_size, at, scale: [scale; 2] },
         held,
     }))
+}
+
+/// The older picture's moving things so many ticks on (turns_carry.comp): stored depth, and how far aside the colour is.
+fn carry(ctx: &'static VkContext, cmd: VkCommandBuffer, kept: &mut [Option<Arc<OwnImage>>; 3], own: &OwnImage, render: [u32; 2], ticks: u32) -> Result<Arc<OwnImage>, String> {
+    let [tiles, landed, filled] = kept;
+    let tiled = render.map(|n| n.div_ceil(CARRY_TILE));
+    let made = |at: &mut Option<Arc<OwnImage>>, size| image(at, ctx, size, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT, "XR gaze camera's moving things");
+    let (tiles, landed, filled) = (made(tiles, tiled)?, made(landed, render)?, made(filled, render)?);
+    let fresh: Vec<_> = [&tiles, &landed, &filled].iter().filter_map(|image| image.to_general()).collect();
+    barrier(ctx, cmd, &fresh);
+    static CARRY: OnceLock<Result<Pipeline, String>> = OnceLock::new();
+    let pass = pipeline(&CARRY, CARRY_SPV, "VI-XR gaze camera: the older picture's moving things")?;
+    let steps = [(own.view, &tiles, tiled), (own.view, &landed, render), (landed.view, &filled, render)];
+    for (stage, (from, out, size)) in CARRY_STAGES.into_iter().zip(steps) {
+        let push = CarryPush { size: pair(render), ticks: ticks as f32, limit: CARRY_REACH * render[1] as f32, stage };
+        // The tiles are read by the second stage only; the first writes them.
+        let aside = if stage == CARRY_STAGES[1] { tiles.view } else { from };
+        run(cmd, pass, [from, from, out.view, aside, from], &push, &groups(size), |_, _| ())?;
+    }
+    Ok(filled)
 }
 
 /// Where a layer's axis lies in the new camera, tangents right and down.
@@ -421,7 +503,7 @@ mod tests {
 
     #[test]
     fn the_constants_are_as_the_shaders_have_them() {
-        assert_eq!((size_of::<Push>(), size_of::<MotionPush>(), size_of::<TonePush>()), (128, 116, 72));
+        assert_eq!((size_of::<Push>(), size_of::<MotionPush>(), size_of::<TonePush>(), size_of::<CarryPush>()), (128, 116, 72, 16));
     }
 
     #[test]
