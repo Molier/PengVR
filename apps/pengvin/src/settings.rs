@@ -1462,8 +1462,8 @@ pengvin_core::section! {
         #[help = "In first person in a vehicle, aim works as on foot: the view stays with the head and the car, the gun follows the hand while one is out. The right stick then does not look around. Needs aim = hand or head."]
         pub vehicle_aim: bool = false,
         #[title = "Steer by hand (degrees)"]
-        #[help = "In a vehicle, gripping with both hands takes hold of a wheel in the air and turning them steers; this many degrees are full lock, 15 to 180. 0 leaves steering to the left stick, which always wins when pushed. 100 is a start."]
-        pub steer_deg: f32 = 0.0,
+        #[help = "In a vehicle, gripping with both hands takes hold of a wheel in the air and turning them steers; this many degrees are full lock, 15 to 180. 0 leaves steering to the left stick, which always wins when pushed."]
+        pub steer_deg: f32 = 90.0,
         #[title = "Kneel to crouch"]
         #[help = "In first person on foot, going down 30 cm crouches and coming up again stands up; the view goes down only as far as the head. Needs head_pose = full, and aim = hand or head."]
         pub kneel: bool = false,

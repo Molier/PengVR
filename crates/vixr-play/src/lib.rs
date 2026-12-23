@@ -45,7 +45,7 @@ use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
 use vixr_core::motion::aim_help::{self, Help, Target};
 use vixr_core::motion::gun_hold::{self, GunHold, Shake};
 use vixr_core::motion::holster::{BodyFrame, DEFAULT_ZONES, Event, Holsters};
-use vixr_core::motion::wheel::{WheelPoint, WheelSteering, wheel_gamepad_axis};
+use vixr_core::motion::wheel::{WheelPoint, WheelSteering, title_stick};
 use vixr_core::motion::steer::{self, Flick, Lead, Ray, Ride, Steer, wrap};
 use vixr_core::stereo::orient::{qconj, qmul, qrot};
 
@@ -861,8 +861,6 @@ impl State {
 
     /// The left stick's sideways value from the hands on a car's wheel: taken by both grips, held while one of them is.
     fn wheel(&mut self, play: &VrPlay, hands: &[Option<Hand>; 2], vehicle: bool, now: f32) -> Option<f32> {
-        /// The stick's own dead middle, which the title takes no turn from: a guess, not measured.
-        const DEAD: f32 = 0.12;
         const GAP_S: f32 = 1.0;
         let grips = self.grips;
         let pad = &mut self.pad;
@@ -890,7 +888,7 @@ impl State {
         });
         let which = u8::from(grips[RIGHT]) | u8::from(grips[LEFT]) << 1;
         let turn = pad.wheel.update(which, point(RIGHT), point(LEFT), 0.19, play.steer_deg, 2.0, f32::NAN, f32::NAN);
-        let axis = wheel_gamepad_axis(turn, DEAD, 1.0);
+        let axis = title_stick(turn);
         pad.wheel_sent = (axis, now);
         Some(axis)
     }
@@ -1274,7 +1272,7 @@ mod tests {
         };
         assert_eq!(s.wheel(&play, &at(0.0), true, 0.0), Some(0.0));
         let half = s.wheel(&play, &at(45.0), true, 0.01).unwrap();
-        assert!((0.5..0.6).contains(&half), "{half}");
+        assert!((0.62..0.66).contains(&half), "{half}");
         assert_eq!(s.wheel(&play, &[None; 2], true, 0.02), Some(half), "a gap");
         s.grips = [false; 2];
         assert_eq!(s.wheel(&play, &at(45.0), true, 0.03), None);

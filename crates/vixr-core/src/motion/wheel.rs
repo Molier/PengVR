@@ -77,6 +77,36 @@ pub fn wheel_gamepad_axis(value: f32, inner: f32, outer: f32) -> f32 {
     }
 }
 
+/// The title's own steering, from Amusingdock25/larp-roomscale-vr at e5931b8 (GPL-3.0), larp-gpu/src/vr/steer.rs
+/// `TITLE_CURVE`, measured there in a parked car: the left stick's sideways value, and the degrees the car's own wheel
+/// turns for it. Nothing up to 0.22.
+const TITLE_CURVE: [(f32, f32); 11] = [
+    (0.22, 0.0),
+    (0.25, 2.2),
+    (0.30, 5.6),
+    (0.35, 9.9),
+    (0.40, 14.5),
+    (0.50, 25.6),
+    (0.60, 39.6),
+    (0.70, 54.3),
+    (0.80, 65.4),
+    (0.90, 75.8),
+    (1.00, 93.0),
+];
+
+/// The stick that turns the title's wheel to `share` of its lock, -1 to 1.
+pub fn title_stick(share: f32) -> f32 {
+    if !share.is_finite() || share == 0.0 {
+        return 0.0;
+    }
+    let deg = share.abs().min(1.0) * TITLE_CURVE[TITLE_CURVE.len() - 1].1;
+    let stick = TITLE_CURVE
+        .windows(2)
+        .find(|w| deg <= w[1].1)
+        .map_or(1.0, |w| w[0].0 + (w[1].0 - w[0].0) * (deg - w[0].1) / (w[1].1 - w[0].1));
+    stick.copysign(share)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WheelPoint {
@@ -985,5 +1015,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_titles_wheel_is_asked_for_by_its_own_curve() {
+        assert_eq!([title_stick(0.0), title_stick(1.0), title_stick(-1.0), title_stick(5.0)], [0.0, 1.0, -1.0, 1.0]);
+        assert!((title_stick(39.6 / 93.0) - 0.6).abs() < 1e-5);
+        // A small turn is past the stick's dead middle at once, and more turn is never less stick.
+        assert!(title_stick(0.01) > 0.22);
+        assert!((1..100).all(|n| title_stick(n as f32 / 100.0) > title_stick((n - 1) as f32 / 100.0)));
+        assert_eq!(title_stick(f32::NAN), 0.0);
     }
 }
