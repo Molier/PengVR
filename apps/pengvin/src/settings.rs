@@ -3142,7 +3142,7 @@ mod tests {
             let l = loader_settings(s);
             (l.camera_fov, l.camera_margin_deg, l.head_pose, l.camera_base, l.flat_quad)
         };
-        assert_eq!(read(&Settings::default()), (CameraFov::Title, 3.0, HeadPose::Off, CameraBase::Level, false));
+        assert_eq!(read(&Settings::default()), (CameraFov::Title, 0.0, HeadPose::Off, CameraBase::Level, false));
         let mut settings = Settings::default();
         for text in
             ["vr.camera_fov=eyes", "vr.camera_margin_deg=6", "vr.head_pose=full", "vr.camera_base=pitch", "vr.flat_quad=true"]
