@@ -476,6 +476,11 @@ pub fn hands_at(seen: &head::Sample) -> [Option<Hand>; 2] {
     hands_at_ns(seen.rendered.target_ns)
 }
 
+/// Both hands as they are now, and not as the runtime guesses them for `seen`'s time.
+pub fn hands_now(seen: &head::Sample) -> [Option<Hand>; 2] {
+    hands_at_ns(seen.rendered.target_ns - (head::lead_ms() * 1e6) as i64)
+}
+
 fn hands_at_ns(target_ns: i64) -> [Option<Hand>; 2] {
     let Some(center) = head::center() else {
         return [None; 2];

@@ -29,12 +29,23 @@ const BATTERY_WIDE: f32 = 0.10;
 const BATTERY_HIGH: f32 = 0.45;
 const CHARGE_IN: [f32; 2] = [0.76, 0.56];
 /// The dot's cell is this wide seen from the eye, radians.
-const DOT_WIDE: f32 = 0.022;
+const DOT_WIDE: f32 = 0.009;
 /// The edge's layer: metres ahead, and wide enough for every headset's view.
 const EDGE_AWAY: f32 = 1.0;
 const EDGE_WIDE: f32 = 5.0;
 /// An aim older than this is a paused title's.
 const STALE: Duration = Duration::from_millis(250);
+
+/// What shows where the title aims: one thing, or the sights alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Our dot; the title's crosshair is left out.
+    Dot,
+    /// The crosshair the title draws in the middle of its interface.
+    Title,
+    /// Neither: the gun's own sights are at an eye. A scope's picture has the dot all the same.
+    Sights,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Dot {
@@ -42,7 +53,7 @@ struct Dot {
     look: [f32; 2],
     eye: [f32; 3],
     away: f32,
-    drawn: bool,
+    mark: Mark,
     at: Instant,
 }
 
@@ -66,9 +77,9 @@ fn marks() -> std::sync::MutexGuard<'static, Marks> {
 }
 
 /// The title aims at what is `away` metres from `eye` along `look` (yaw, pitch; left and up positive), from the
-/// recentred origin. `drawn`: with our dot there. The interface's middle, with the title's crosshair, goes there too.
-pub fn aim(look: [f32; 2], eye: [f32; 3], away: f32, drawn: bool) {
-    marks().dot = Some(Dot { look, eye, away, drawn, at: Instant::now() });
+/// recentred origin. The interface's middle, with the title's crosshair, goes there too when that is the mark.
+pub fn aim(look: [f32; 2], eye: [f32; 3], away: f32, mark: Mark) {
+    marks().dot = Some(Dot { look, eye, away, mark, at: Instant::now() });
 }
 
 /// The title does not aim apart from the head.
@@ -76,10 +87,10 @@ pub fn no_aim() {
     marks().dot = None;
 }
 
-/// Where the aim is in LOCAL, turned to the eye, and how far away.
-pub(crate) fn aimed() -> Option<(([f32; 4], [f32; 3]), f32)> {
+/// Where the aim is in LOCAL, turned to the eye, and how far away; and whether the title's crosshair goes there.
+pub(crate) fn aimed() -> Option<(([f32; 4], [f32; 3]), f32, bool)> {
     let dot = marks().dot.filter(|dot| dot.at.elapsed() < STALE)?;
-    Some((dot_pose(&dot, &head::center()?), dot.away))
+    Some((dot_pose(&dot, &head::center()?), dot.away, dot.mark == Mark::Title))
 }
 
 /// How far the edge of the view is darkened, `0..=1`.
@@ -225,7 +236,7 @@ impl Overlay {
         let (dot, edge, black) = {
             let marks = marks();
             let black = marks.black.and_then(|(at, back)| black_step(at.elapsed(), back));
-            (marks.dot.filter(|dot| dot.drawn && dot.at.elapsed() < STALE), marks.edge, black)
+            (marks.dot.filter(|dot| dot.mark == Mark::Dot && dot.at.elapsed() < STALE), marks.edge, black)
         };
         let mut layers = Vec::new();
         if edge > 0.05 {
@@ -262,9 +273,8 @@ impl Overlay {
         panel: ([f32; 4], [f32; 3]),
         away: f32,
     ) -> Option<xr::CompositionLayerQuad<'a, G>> {
-        marks().dot.filter(|dot| dot.drawn && dot.at.elapsed() < STALE)?;
-        // Smaller than over play: the scope's picture is magnified and the dot is not.
-        Some(self.quad(0, space, panel, [away * DOT_WIDE * 0.5; 2]))
+        marks().dot.filter(|dot| dot.mark != Mark::Title && dot.at.elapsed() < STALE)?;
+        Some(self.quad(0, space, panel, [away * DOT_WIDE; 2]))
     }
 
     /// The batteries that are asked for, at the lower corners of the interface's panel at `panel`, `wide` by `high` metres.
@@ -452,7 +462,7 @@ mod tests {
 
     #[test]
     fn the_dot_is_on_the_line_of_aim_and_faces_the_eye() {
-        let dot = Dot { look: [0.4, -0.2], eye: [0.0, 0.1, 0.0], away: 12.0, drawn: true, at: Instant::now() };
+        let dot = Dot { look: [0.4, -0.2], eye: [0.0, 0.1, 0.0], away: 12.0, mark: Mark::Dot, at: Instant::now() };
         let turned = [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2];
         let center = head::Pose { orientation: turned, position: [1.0, 1.6, 2.0] };
         let (q, p) = dot_pose(&dot, &center);

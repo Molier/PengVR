@@ -179,12 +179,12 @@ impl Panel {
     }
 
     /// The panel at `hangs`; while the title's aim is elsewhere (`aim`: its place, turned to the eye, and metres away),
-    /// with the middle cut out and hung there, as large as it looked on the panel: the title draws its crosshair in it.
+    /// with the middle cut out and, when its crosshair is asked for, hung there as large as it looked on the panel.
     pub fn layers<'a>(
         &'a self,
         hangs: xr::Posef,
         space: &'a xr::Space,
-        aim: Option<(([f32; 4], [f32; 3]), f32)>,
+        aim: Option<(([f32; 4], [f32; 3]), f32, bool)>,
     ) -> Vec<xr::CompositionLayerQuad<'a, G>> {
         let Self { size, at, extent: [wide, high], .. } = *self;
         let part = |[x, y, width, height]: [i32; 4]| {
@@ -211,11 +211,14 @@ impl Panel {
             quad(rect, beside(hangs, right, up), [w * metre[0], h * metre[1]])
         };
         // Only the whole screen's picture has the crosshair in its middle.
-        let Some(((orientation, position), away)) = aim.filter(|_| at == [0.0; 2] && wide > high) else {
+        let Some(((orientation, position), away, crosshair)) = aim.filter(|_| at == [0.0; 2] && wide > high) else {
             return vec![on_panel([0, 0, wide, high])];
         };
         let [around @ .., middle] = cut(wide, high);
         let mut layers: Vec<_> = around.into_iter().map(on_panel).collect();
+        if !crosshair {
+            return layers;
+        }
         let [x, y, z, w] = orientation;
         let pose = xr::Posef {
             orientation: xr::Quaternionf { x, y, z, w },

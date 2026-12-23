@@ -219,7 +219,8 @@ pub(crate) fn shown(rendered: &Rendered, display_ns: i64) -> bool {
     })
 }
 
-pub(crate) fn lead_ms() -> f64 {
+/// How far ahead of now the pictures' poses are asked for, milliseconds.
+pub fn lead_ms() -> f64 {
     lock(&TRACKER).as_ref().map_or(0.0, |t| t.lead.0 as f64 / 1e6)
 }
 

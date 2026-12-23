@@ -74,6 +74,7 @@ pub mod filter;
 pub mod fingers;
 pub mod grip_target;
 pub mod gun_aim;
+pub mod gun_hold;
 pub mod holster;
 #[allow(
     clippy::excessive_precision,
