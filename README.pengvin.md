@@ -1,0 +1,104 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/splash.svg">
+    <img src="assets/logo-light.svg" alt="PengVIn" width="460">
+  </picture>
+</p>
+
+<h1 align="center">PengVIn</h1>
+
+<p align="center">
+  The penguin supremacy
+</p>
+
+## Note
+
+Windows is not and will not be supported. Nvidia support will come later.
+
+
+## Requirements
+
+- Linux with an AVX2-capable CPU.
+- AMD, RDNA 2, 3 or 4. Currently mostly optimized for RDNA4.
+- Git, [Rustup](https://rustup.rs), a C compiler and glslang.
+- Radicle.
+
+## Install
+
+PengVIn's releases are signed by its maintainer and shared over [Radicle](https://radicle.xyz). The installer and the launcher's updates fetch them from there, so you need Radicle even with a Git clone.
+
+Install Radicle:
+
+```sh
+curl -sSf https://radicle.xyz/install | sh
+```
+
+In a new terminal, create your Radicle identity and start its node:
+
+```sh
+rad auth
+rad node start
+```
+
+Then install PengVIn. It builds from source, which takes a while, then opens; from then on it is in your application menu.
+
+```sh
+PATH="$HOME/.radicle/bin:$PATH" rad clone --scope followed --timeout 90s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b PengVIn &&
+  ./PengVIn/install.sh
+```
+
+## Credits
+
+- 2SHY
+- AnitaNothahit
+- Arisechikun
+- Boobaloo
+- Cadyx
+- cbd
+- cerealfordinner
+- Class
+- ClosetPie
+- Communist Austin Ayers
+- d@wgson
+- Dazd
+- deadkid14
+- Dot
+- ę
+- eryk (larp)
+- Exo
+- FLOPPY
+- Florens
+- Freaknd
+- Fufunatorious
+- goldfishdev
+- Hellbound
+- HeroOfOlympus
+- Hufflez
+- igotinfected
+- Keldix
+- Kroete
+- ligmaballs
+- lobomfz
+- LOCKhart
+- luke was here :)
+- Noranumi
+- owlw
+- P@bc
+- post
+- Raptorbk45
+- Rollins
+- sandhu-s
+- Semog
+- SenNerd
+- Smimo
+- tav5c
+- umceko
+- v.v
+- Valak
+- VC12
+- volcie
+- zocram
+
+## Extra credits
+
+my beautiful wife
