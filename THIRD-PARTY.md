@@ -839,3 +839,11 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+### Scripted camera selection
+
+The gameplay and dominant camera director offsets and their comparison in
+`apps/pengvin/src/vr_camera.rs` follow Amusingdock25's
+[larp-roomscale-vr](https://github.com/Amusingdock25/larp-roomscale-vr)
+(`crates/larp-hle/src/vehicle.rs`, `cinematic_camera_active_in`, GPL-3.0).
+The checked reads, frame tagging and presentation are VI-XR's.

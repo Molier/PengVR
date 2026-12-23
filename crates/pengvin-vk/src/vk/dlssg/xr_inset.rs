@@ -21,6 +21,11 @@ pub struct Inset {
 static NEXT: Mutex<Option<Inset>> = Mutex::new(None);
 static FRAMES: Mutex<Vec<(VkImage, Inset)>> = Mutex::new(Vec::new());
 
+/// Uses the same tagged camera as the matching depth copy.
+pub fn theatre(near: f32, far: f32) -> bool {
+    pengvin_xr::head::seen(near, far).is_some_and(|(pose, _)| pose.theatre)
+}
+
 /// Whether the headset is shown a picture an inset could be in.
 pub fn wanted() -> Option<&'static VkContext> {
     let settings = pengvin_loader::settings::settings();

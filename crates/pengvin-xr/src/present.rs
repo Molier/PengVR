@@ -201,6 +201,8 @@ pub enum Content {
     Flat { size: [u32; 2], lost: bool },
     /// A scope's picture of this size: a lens over the last 3D picture, or flat when there is none.
     Lens { size: [u32; 2] },
+    /// A confirmed scripted shot. No grace period for missing depth.
+    Theatre { size: [u32; 2] },
 }
 
 /// What to draw for a frame, into images that are ours until [`Display::finish`].
@@ -734,7 +736,7 @@ impl Display {
         let mut step = Step([tenths(self.came, begun), 0, 0, 0, 0, (period.as_nanos() / 100_000) as i32, 0]);
         let prepared = match (&self.pacer, content) {
             (Some(pacer), Content::Scene { .. }) => pacer.make_room(pacer::PENDING),
-            (Some(pacer), Content::Flat { size: [width, _], .. }) if width > 0 => pacer.make_room(1),
+            (Some(pacer), Content::Flat { size: [width, _], .. } | Content::Theatre { size: [width, _] }) if width > 0 => pacer.make_room(1),
             _ => Ok(()),
         }
         .and_then(|()| self.prepare(&state, content))
@@ -773,7 +775,7 @@ impl Display {
         let source = match content {
             Content::Nothing => return Ok(None),
             Content::Scene { .. } => None,
-            Content::Flat { size, .. } | Content::Lens { size } => Some(size),
+            Content::Flat { size, .. } | Content::Theatre { size } | Content::Lens { size } => Some(size),
         };
         let Some(fixed) = self.locate(state, &self.spaces.head)? else {
             self.counts.invalid += 1;
@@ -798,7 +800,7 @@ impl Display {
         *(if lost { &mut self.counts.lost } else { &mut self.counts.flat }) += 1;
         self.misses = self.misses.saturating_add(1);
         match source {
-            Some(size) if size[0] > 0 && (self.last.is_none() || matches!(content, Content::Lens { .. }) || self.misses > HELD_PRESENTS) => {
+            Some(size) if size[0] > 0 && (self.last.is_none() || matches!(content, Content::Theatre { .. } | Content::Lens { .. }) || self.misses > HELD_PRESENTS) => {
                 self.last = None;
                 self.acquire_quad(size).map(Some)
             }

@@ -281,9 +281,18 @@ impl Resources {
                 return None;
             }
         }
-        let scope = settings.flat_quad && taken.as_ref().is_some_and(|taken| pengvin_xr::head::through_a_lens(taken.values.fov));
+        let theatre = taken.as_ref().is_some_and(|t| t.head.is_some_and(|(pose, _)| pose.theatre));
+        let scope = !theatre && settings.flat_quad && taken.as_ref().is_some_and(|taken| pengvin_xr::head::through_a_lens(taken.values.fov));
         pengvin_xr::head::show_lens(scope);
         let content = match (&taken, settings.late_split) {
+            (Some(t), _) if theatre => {
+                static FIRST: OnceLock<()> = OnceLock::new();
+                if FIRST.set(()).is_ok() {
+                    tracing::info!(?source, depth = ?t.values.render, fov = t.values.fov.to_degrees(), tagged = t.head.unwrap().1,
+                        "vr.theatre: title depth");
+                }
+                Content::Theatre { size: source }
+            }
             // Through a scope: a lens in the world, or on the panel, where its zoom is one.
             (Some(_), _) if scope && settings.vr_play.scope_lens && settings.pacing != Pacing::Refresh => Content::Lens { size: source },
             (Some(_), _) if scope => {

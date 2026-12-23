@@ -185,6 +185,11 @@ pub fn from_black(back: Duration) {
     marks().black = Some((Instant::now(), back));
 }
 
+/// A change to a flat screen ends any fade over the old scene.
+pub fn clear_black() {
+    marks().black = None;
+}
+
 /// Which step of [`BLACK`] covers the view this long after it went black; `None` when it is back.
 fn black_step(since: Duration, back: Duration) -> Option<u32> {
     let left = 1.0 - since.as_secs_f32() / back.as_secs_f32().max(1e-3);
