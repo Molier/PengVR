@@ -12,11 +12,25 @@ pub struct Between {
     shown_ns: i64,
 }
 
-/// The part of a frame's step that one refresh is, the title's two frames being meant for these times.
-fn amount(refresh_ns: i64, before_ns: i64, now_ns: i64) -> Option<f32> {
-    let step = now_ns - before_ns;
-    // Longer than five refreshes apart: a stall, after which the last step says little.
-    (refresh_ns > 0 && step > 0 && step <= 5 * refresh_ns + refresh_ns / 2).then(|| (refresh_ns as f32 / step as f32).min(1.0))
+/// The time between the title's frames, smoothed. The display times a runtime foretells jump about far more than the title's
+/// own steps do (0.66 to 1.79 of the step before, against 1.0 to 1.3), and the motion vectors hold the title's.
+#[derive(Default)]
+pub(super) struct Steps {
+    mean_ns: f32,
+}
+
+impl Steps {
+    /// The part of a frame's step that one refresh is, the title's two newest frames being meant for these times.
+    fn amount(&mut self, refresh_ns: i64, before_ns: i64, now_ns: i64) -> Option<f32> {
+        let step = now_ns - before_ns;
+        // Longer than five refreshes apart: a stall, after which the last step says little.
+        if refresh_ns <= 0 || step <= 0 || step > 5 * refresh_ns + refresh_ns / 2 {
+            self.mean_ns = 0.0;
+            return None;
+        }
+        self.mean_ns = if self.mean_ns > 0.0 { self.mean_ns + (step as f32 - self.mean_ns) / 8.0 } else { step as f32 };
+        Some((refresh_ns as f32 / self.mean_ns).min(1.0))
+    }
 }
 
 #[derive(Default)]
@@ -39,7 +53,7 @@ impl Display {
         if self.pacer.is_some() || self.refresh_ns == i64::MAX || before.epoch != rendered.epoch {
             return Ok(None);
         }
-        let Some(amount) = amount(self.refresh_ns, before.target_ns, rendered.target_ns).filter(|a| *a < 0.75) else { return Ok(None) };
+        let Some(amount) = self.tween_steps.amount(self.refresh_ns, before.target_ns, rendered.target_ns).filter(|a| *a < 0.75) else { return Ok(None) };
         let shown_ns = pair.state.predicted_display_time.as_nanos() + self.refresh_ns;
         let state = xr::FrameState { predicted_display_time: xr::Time::from_nanos(shown_ns), ..pair.state };
         let Some(views) = self.locate(&state, &self.spaces.room)? else { return Ok(None) };
@@ -115,11 +129,17 @@ mod tests {
     fn a_refresh_is_a_part_of_the_titles_step() {
         let ms = |n: f64| (n * 1e6) as i64;
         let near = |got: Option<f32>, want: f32| assert!((got.unwrap() - want).abs() < 1e-3, "{got:?}");
-        near(amount(ms(11.0), ms(100.0), ms(122.0)), 0.5);
-        near(amount(ms(11.0), ms(100.0), ms(133.0)), 1.0 / 3.0);
-        near(amount(ms(11.0), ms(100.0), ms(111.0)), 1.0);
-        assert!(amount(ms(11.0), ms(100.0), ms(100.0)).is_none());
-        assert!(amount(ms(11.0), ms(100.0), ms(400.0)).is_none());
-        assert!(amount(0, ms(100.0), ms(122.0)).is_none());
+        let once = |refresh, before, now| Steps::default().amount(refresh, before, now);
+        near(once(ms(11.0), ms(100.0), ms(122.0)), 0.5);
+        near(once(ms(11.0), ms(100.0), ms(133.0)), 1.0 / 3.0);
+        near(once(ms(11.0), ms(100.0), ms(111.0)), 1.0);
+        assert!(once(ms(11.0), ms(100.0), ms(100.0)).is_none());
+        assert!(once(0, ms(100.0), ms(122.0)).is_none());
+        // One time foretold wrong hardly shows; a stall begins anew.
+        let mut steps = Steps::default();
+        near(steps.amount(ms(11.0), ms(100.0), ms(122.0)), 0.5);
+        near(steps.amount(ms(11.0), ms(122.0), ms(155.0)), 11.0 / 23.375);
+        assert!(steps.amount(ms(11.0), ms(155.0), ms(455.0)).is_none());
+        near(steps.amount(ms(11.0), ms(455.0), ms(488.0)), 1.0 / 3.0);
     }
 }

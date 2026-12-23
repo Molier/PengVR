@@ -310,6 +310,7 @@ pub struct Display {
     /// The pictures between the title's ([`Between`]).
     tween_eyes: Option<[Eye; 2]>,
     tween: between::Counted,
+    tween_steps: between::Steps,
 }
 
 /// A frame for `frame_trace`, tenths of a millisecond: from the frame before to our start, in xrWaitFrame, up to the
@@ -414,6 +415,7 @@ impl Binding {
             test_lens: false,
             tween_eyes: None,
             tween: between::Counted::default(),
+            tween_steps: between::Steps::default(),
         })
     }
 }
