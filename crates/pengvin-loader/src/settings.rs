@@ -105,6 +105,14 @@ pub struct VrPlay {
     pub steady_view: bool,
     /// The character walks after the wearer's own steps in the room.
     pub roomscale: bool,
+    /// Closes the view while the title's camera moves by itself (falls, vaults, seat changes).
+    pub blink: bool,
+    /// Limits how fast stairs and kerbs lift the camera base on foot.
+    pub smooth_steps: bool,
+    /// Detects looking at the back of the left hand like a watch.
+    pub wrist_card: bool,
+    /// Uses calibrated hand-interaction haptic pulse strengths.
+    pub hand_haptics: bool,
     /// Logs where the eyes look (`XR_EXT_eye_gaze_interaction`).
     pub gaze_log: bool,
     /// The gun hand's trigger fires at the weapon's own break.

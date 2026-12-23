@@ -3973,11 +3973,11 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                     push_listed(base, body, key);
                 }
                 let hands = get_sec(items, &SectionKey { hash: H_SEC_VR_HANDS, sort_order: 100 });
-                for key in ["vr.trigger_ready", "vr.aim_pitch_deg", "vr.aim_dot", "vr.two_handed", "vr.arms_calm", "vr.sight", "vr.reload_hand", "vr.holsters", "vr.punch", "vr.vehicle_aim", "vr.steer_deg"] {
+                for key in ["vr.trigger_ready", "vr.aim_pitch_deg", "vr.aim_dot", "vr.two_handed", "vr.arms_calm", "vr.sight", "vr.reload_hand", "vr.holsters", "vr.punch", "vr.wrist_card", "vr.hand_haptics", "vr.vehicle_aim", "vr.steer_deg"] {
                     push_listed(base, hands, key);
                 }
                 let comfort = get_sec(items, &SectionKey { hash: H_SEC_VR_COMFORT, sort_order: 90 });
-                for key in ["vr.steady_view", "vr.roomscale", "vr.turn_snap_deg", "vr.turn_speed_deg", "vr.turn_shade", "vr.walk_by_head", "vr.interface_deg"] {
+                for key in ["vr.steady_view", "vr.roomscale", "vr.blink", "vr.smooth_steps", "vr.turn_snap_deg", "vr.turn_speed_deg", "vr.turn_shade", "vr.walk_by_head", "vr.interface_deg"] {
                     push_listed(base, comfort, key);
                 }
             }
