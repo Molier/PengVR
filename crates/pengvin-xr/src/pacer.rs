@@ -158,7 +158,7 @@ impl Frames {
             let lens = shown.lens.as_ref().filter(|_| scene).zip(overlay::lens_pose());
             if let Some(((chain, extent), at)) = lens {
                 layers.push(overlay::lens(chain, *extent, &spaces.room, at));
-                layers.extend(over.in_scope(&spaces.room, at, overlay::LENS_AWAY));
+                layers.extend(over.in_scope(&spaces.room, at, overlay::lens_away()));
             }
             if scene {
                 layers.extend(over.layers(&spaces.room, &spaces.head, lens.is_none()));

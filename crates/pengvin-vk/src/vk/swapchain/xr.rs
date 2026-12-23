@@ -255,6 +255,8 @@ impl Resources {
             None => (None, false),
         };
         display.eye_scale = settings.eye_scale;
+        static EYES: AtomicU64 = AtomicU64::new(u64::MAX);
+        display.eye_density = if in_turn(settings.eye_compare_s, &EYES, "vr.eye_density: compared") { settings.eye_density } else { 0.0 };
         display.view_deg = settings.view_deg;
         display.test_lens = settings.test_lens;
         display.steady = settings.steady;
@@ -344,7 +346,10 @@ impl Resources {
                 };
                 let known = plate.as_ref().map(|[made, _]| made.view);
                 self.held[slot].extend(plate.into_iter().flatten());
-                let finer = taken.inset.as_ref().filter(|_| in_turn(settings.inset_compare_s)).and_then(|inset| {
+                let finer = taken.inset.as_ref().filter(|_| {
+                    static BOX: AtomicU64 = AtomicU64::new(u64::MAX);
+                    in_turn(settings.inset_compare_s, &BOX, "vr.inset: compared")
+                }).and_then(|inset| {
                     self.finish(ctx, cmd, slot, scene, source, inset)
                         .inspect_err(|error| {
                             static ONCE: OnceLock<()> = OnceLock::new();
@@ -409,7 +414,7 @@ impl Resources {
         let made = self.scratch.is_none();
         if made {
             // Any target fits: a frame in flight may still read the image, so it is never replaced.
-            let size = [pengvin_xr::present::MAX_SIDE; 2];
+            let size = pengvin_xr::present::MAX_EYE;
             self.scratch = Some(OwnImage::new(
                 ctx,
                 size,
@@ -495,15 +500,14 @@ fn copy(ctx: &VkContext, cmd: VkCommandBuffer, from: VkImage, target: &Target) {
 }
 
 /// Whether the inset is shown now: always, or every other `seconds` to compare.
-fn in_turn(seconds: f32) -> bool {
+fn in_turn(seconds: f32, shown: &AtomicU64, what: &str) -> bool {
     if !(seconds > 0.0) {
         return true;
     }
     static START: OnceLock<std::time::Instant> = OnceLock::new();
-    static SHOWN: AtomicU64 = AtomicU64::new(u64::MAX);
     let turn = (START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() / seconds) as u64;
-    if SHOWN.swap(turn, Ordering::Relaxed) != turn {
-        tracing::info!(shown = turn.is_multiple_of(2), "vr.inset: compared");
+    if shown.swap(turn, Ordering::Relaxed) != turn {
+        tracing::info!(shown = turn.is_multiple_of(2), "{what}");
     }
     turn.is_multiple_of(2)
 }

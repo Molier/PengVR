@@ -49,6 +49,8 @@ pub struct Settings {
     pub eye_scale: f32,
     /// How much of the eyes' height is drawn and shown, degrees; 0 is all of it.
     pub view_deg: f32,
+    pub eye_density: f32,
+    pub eye_compare_s: f32,
     /// Tests on a simulated headset: with a Steam Frame's eyes.
     pub test_lens: bool,
     pub pacing: crate::stereo::Pacing,
@@ -75,6 +77,10 @@ pub struct VrPlay {
     pub aim_lock: bool,
     /// A scope's picture is a lens before the eye in the 3D world, not a flat panel.
     pub scope_lens: bool,
+    /// How far away that lens hangs, metres; as wide from the eye at any distance.
+    pub scope_away_m: f32,
+    /// The player's own rounds leave the drawn muzzle along the drawn barrel.
+    pub barrel_rounds: bool,
     /// How often a second the world around that lens is drawn again; 0 only when the head moves.
     pub scope_world_hz: f32,
     pub two_handed: bool,

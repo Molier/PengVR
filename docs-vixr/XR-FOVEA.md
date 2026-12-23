@@ -1,4 +1,4 @@
-# Sharpness in the headset (`[vr] view_deg`, `[vr] inset`)
+# Sharpness in the headset (`[vr] view_deg`, `[vr] eye_density`, `[vr] inset`)
 
 ## A lower view (`view_deg`)
 
@@ -33,6 +33,22 @@ The first and the bold row back to back, twice: detail in an eye's picture x1.3 
 
 `test_lens` gives a simulated headset a Steam Frame's angles and picture sizes, for
 such measurements.
+
+## The eyes' pictures (`eye_density`)
+
+The last picture made here is each eye's own, warped from the finished one and handed to SteamVR. SteamVR asks a size of it (3036 x 3036 for a Steam
+Frame), which with `view_deg` 90 is 22.5 pixels a degree straight ahead. A Steam Frame's panel holds about 27.5, so a size asked for by the
+runtime is a loss that nothing after it makes good. `eye_density` sets the pixels a degree instead: 27.5 by default, which is 4268 x 3180.
+
+- **What a streamed headset gets of it.** SteamVR 2.19 sends four tiles of 1088 x 1088: per eye a wide one, and a sharp one where the eyes look. Read from
+  its compositor's code and shaders: the sharp one is cut from the eye's picture pixel for pixel. So a denser picture arrives as dense, over a
+  smaller part of the view: about 46 degrees at 22.5, 38 at 27.5. Not measured in a headset.
+- **A second layer for the finer part** would gain nothing there: the tile is cut at the main picture's density.
+- It follows the menu at once: the images have room for 27.5, or for what was asked at the start if that is more, and a corner of them is used for less.
+- `eye_compare_s` shows SteamVR's size and this one in turn.
+- **Measured** on a simulated headset, both sizes in turn in one run (two places, two pairs of captures): the detail of 10 to 13 cycles a degree is x1.24 to
+  1.34 as strong in the eye's picture, 7.5 to 10 x1.04 to 1.09. A model of the headset's own last resampling keeps x1.16 to 1.33 and x1.16 to 1.25.
+  It costs 51.8 to 49.9 pairs/s.
 
 ## The finer part (`inset`)
 
@@ -70,6 +86,8 @@ present        inset_post.comp: the finished picture plus the box's extra detail
 | Setting | What |
 |---|---|
 | `view_deg` | how much of the headset's height is drawn and shown; 0 is all |
+| `eye_density` | pixels a degree in the eyes' pictures straight ahead; 0 is the size the runtime asks for |
+| `eye_compare_s` | that size and `eye_density` in turn, seconds each |
 | `inset` | on or off; on by default |
 | `inset_deg` | width of the box, degrees at the middle of the view |
 | `inset_density` | pixels a degree at the middle; at most 3 times what the title draws, whatever is asked |

@@ -65,6 +65,8 @@ groups! {
 // The settings that declare no choices: the steps a list offers, around the console presets' values.
 const FLOAT_STEPS: &[(&str, &[f64])] = &[
     ("vr.view_deg", &[0.0, 78.0, 84.0, 90.0, 96.0, 102.0]),
+    ("vr.eye_density", &[0.0, 20.0, 22.5, 25.0, 27.5, 29.0]),
+    ("vr.eye_compare_s", &[0.0, 2.0, 3.0, 5.0, 8.0]),
     ("vr.inset_deg", &[30.0, 40.0, 50.0, 60.0, 70.0, 80.0]),
     ("vr.inset_density", &[20.0, 24.0, 28.0, 32.0, 36.0, 42.0]),
     ("vr.inset_compare_s", &[0.0, 1.0, 2.0, 3.0, 5.0]),
@@ -74,6 +76,7 @@ const FLOAT_STEPS: &[(&str, &[f64])] = &[
     ("vr.reach", &[0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.35]),
     ("vr.aim_pitch_deg", &[-40.0, -35.0, -30.0, -25.0, -20.0, -15.0, -10.0, -5.0, 0.0, 5.0, 10.0, 15.0, 20.0]),
     ("vr.aim_steady", &[0.0, 1.0, 2.0, 3.0]),
+    ("vr.scope_away_m", &[0.6, 1.0, 2.0, 6.0, 20.0]),
     ("vr.scope_world_hz", &[0.0, 1.0, 3.0, 6.0]),
     ("vr.steer_deg", &[0.0, 60.0, 80.0, 100.0, 120.0, 150.0]),
     ("vr.turn_snap_deg", &[0.0, 15.0, 30.0, 45.0, 60.0, 90.0]),

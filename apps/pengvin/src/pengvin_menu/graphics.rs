@@ -53,6 +53,8 @@ static PAGE: Mutex<Page> = Mutex::new(Page { items: Vec::new(), asked: None });
 /// The rows of the VR tab, in no order of theirs: [`super::page`] places them.
 pub(super) const VR_KEYS: &[&str] = &[
     "vr.view_deg",
+    "vr.eye_density",
+    "vr.eye_compare_s",
     "vr.inset",
     "vr.inset_deg",
     "vr.inset_density",
@@ -68,6 +70,8 @@ pub(super) const VR_KEYS: &[&str] = &[
     "vr.aim_steady",
     "vr.aim_lock",
     "vr.scope_lens",
+    "vr.scope_away_m",
+    "vr.barrel_rounds",
     "vr.scope_world_hz",
     "vr.two_handed",
     "vr.holsters",
@@ -102,6 +106,8 @@ fn vr_live<'a>(s: &'a mut pengvin_loader::settings::Settings, key: &str) -> Opti
     let play = &mut s.vr_play;
     Some(match key.strip_prefix("vr.")? {
         "view_deg" => Number(&mut s.view_deg),
+        "eye_density" => Number(&mut s.eye_density),
+        "eye_compare_s" => Number(&mut s.eye_compare_s),
         "inset" => Switch(&mut s.inset),
         "inset_deg" => Number(&mut s.inset_deg),
         "inset_density" => Number(&mut s.inset_density),
@@ -117,6 +123,8 @@ fn vr_live<'a>(s: &'a mut pengvin_loader::settings::Settings, key: &str) -> Opti
         "aim_steady" => Number(&mut play.aim_steady),
         "aim_lock" => Switch(&mut play.aim_lock),
         "scope_lens" => Switch(&mut play.scope_lens),
+        "scope_away_m" => Number(&mut play.scope_away_m),
+        "barrel_rounds" => Switch(&mut play.barrel_rounds),
         "scope_world_hz" => Number(&mut play.scope_world_hz),
         "two_handed" => Switch(&mut play.two_handed),
         "holsters" => Switch(&mut play.holsters),

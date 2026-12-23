@@ -711,6 +711,22 @@ impl Binding {
         (self.grip.at, self.aimed)
     }
 
+    /// An aiming pose's hold known from before: the turn and the place in `bone`, as [`Self::hold`] gave them.
+    pub fn known(bone: usize, [x, y, z, w, a, b, c]: [f32; 7]) -> Option<Self> {
+        let mut turn = [x, y, z, w];
+        let long = dot4(&turn, &turn).sqrt();
+        quat_norm(&mut turn);
+        let grip = Joint { turn, at: [a, b, c] };
+        let sane = (0.9..1.1).contains(&long) && length(grip.at) < 1.5;
+        sane.then_some(Self { bone, grip, size: [1.0; 3], learnt: LEARN, off: 0, aimed: true, last: grip, frames: DRAWN })
+    }
+
+    /// The hold, once it is the aiming pose's and has been seen for long enough to be kept for another day.
+    pub fn hold(&self) -> Option<[f32; 7]> {
+        let ([x, y, z, w], [a, b, c]) = (self.grip.turn, self.grip.at);
+        (self.aimed && self.learnt >= LEARN).then_some([x, y, z, w, a, b, c])
+    }
+
     /// The skeleton's bone it hangs on.
     pub fn bone(&self) -> usize {
         self.bone
@@ -963,6 +979,15 @@ mod tests {
             b.learn(&moved, false);
         }
         assert!(length(sub(b.grip.at, moved.at)) < 0.01);
+        // Told from before, it is held so at once, and is learnt anew if the title aims it otherwise.
+        assert!(b.hold().is_none());
+        let mut told = Binding::known(34, [0., 0., 0., 1., gun.at[0] + 0.03, gun.at[1], gun.at[2]]).unwrap();
+        let first = told.grip;
+        (0..100).for_each(|_| told.learn(&there, false));
+        assert_eq!(told.grip, first);
+        (0..100).for_each(|_| told.learn(&there, true));
+        assert!(length(sub(told.grip.at, there.at)) < 0.002 && told.hold().is_some());
+        assert!(Binding::known(34, [0.; 7]).is_none() && Binding::known(34, [0., 0., 0., 1., 5., 0., 0.]).is_none());
         // The aiming pose's own place wins at the first aim, and carrying does not take it back.
         for frame in 0..200 {
             b.learn(&there, true);

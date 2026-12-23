@@ -16,6 +16,10 @@ use crate::{G, SessionStateMachine, XrError, frame, host::Binding, input, interf
 
 /// The longest side of any image drawn into: the headset's recommended 3036 fits, and a lower view as wide.
 pub const MAX_SIDE: u32 = 3840;
+/// The widest and the highest an eye's picture gets with `[vr] eye_density`.
+pub const MAX_EYE: [u32; 2] = [4608, MAX_SIDE];
+/// What a Steam Frame's panel holds straight ahead, pixels a degree.
+const PANEL_DENSITY: f32 = 27.5;
 /// `[vr] test_lens`: a Steam Frame's eyes (left, right, up, down; tangents) and the size it asks for, from its runs.
 const TEST_LENS: ([[f32; 4]; 2], u32) = ([[-1.672, 1.208, 1.1767, -1.7258], [-1.208, 1.672, 1.1767, -1.7258]], 3036);
 /// The flat picture without the interface over it, metres wide (62 degrees).
@@ -33,7 +37,9 @@ fn size(width: u32, height: u32) -> [u32; 2] {
 pub(crate) struct Eye {
     pub(crate) chain: Arc<xr::Swapchain<G>>,
     images: Vec<u64>,
+    /// What of the images is drawn and shown; `whole` at most.
     extent: xr::Extent2Di,
+    whole: xr::Extent2Di,
     waited: bool,
 }
 
@@ -68,12 +74,18 @@ impl Eye {
             chain: Arc::new(chain),
             images,
             extent,
+            whole: extent,
             waited: false,
         })
     }
 
     pub(crate) fn size(&self) -> [u32; 2] {
         [self.extent.width as u32, self.extent.height as u32]
+    }
+
+    /// Draws and shows only a corner of the images from now on.
+    fn show_part(&mut self, [width, height]: [u32; 2]) {
+        self.extent = xr::Extent2Di { width: self.whole.width.min(width as i32), height: self.whole.height.min(height as i32) };
     }
 
     /// `tangents`, `turn` and `ipd_mm` as in [`Target`]. `queue` when another thread ends the frames.
@@ -211,6 +223,8 @@ enum Layer {
 struct Even {
     /// Refreshes a pair, smoothed.
     mean: f32,
+    /// Milliseconds a pair, really, smoothed.
+    gap_ms: f32,
 }
 
 impl Even {
@@ -219,8 +233,21 @@ impl Even {
     }
 
     /// Whether a pair one refresh after the last should wait for the next. Not for a title that nearly keeps the full rate.
-    fn holds(&self, refreshes: usize) -> bool {
-        refreshes == 1 && self.mean > 1.5
+    /// `early` is [`Self::early`]'s.
+    fn holds(&self, refreshes: usize, early: bool) -> bool {
+        (refreshes == 1 || early) && self.mean > 1.5
+    }
+
+    /// A runtime that finds the title behind returns from its wait at once, and may still name a time two refreshes on: a
+    /// title a little faster than two refreshes then runs free, 50 pairs a second on a 90 Hz display (seen on a simulated
+    /// headset). The last pair shown once more takes the refresh that is missing, and the wait is a wait again. Only
+    /// where the title keeps it up: a single early pair makes up for a late one. `gap`: since the pair before.
+    fn early(&mut self, gap: std::time::Duration, refresh_ns: i64) -> bool {
+        let gap = gap.as_secs_f32() * 1e3;
+        self.gap_ms += (gap.min(100.0) - self.gap_ms) / 16.0;
+        let two = refresh_ns as f32 * 2e-6;
+        // The refresh is unknown until the runtime has named it.
+        two < 100.0 && gap < two - 1.5 && self.gap_ms < two - 1.0
     }
 }
 
@@ -268,6 +295,8 @@ struct Heads {
 pub struct Display {
     /// Swapchains for as many pairs as the card may be drawing at once, and the one in use.
     eyes: Vec<[Eye; 2]>,
+    /// All of the headset's eyes, tangents, as they were when the images were made.
+    whole: [[f32; 4]; 2],
     set: usize,
     quad: Option<Eye>,
     /// The last projection sent, whose images the runtime still has.
@@ -296,10 +325,14 @@ pub struct Display {
     /// `[vr] steady`: see [`Even`].
     pub steady: bool,
     even: Even,
+    /// When the runtime let the last pair begin.
+    paired: Instant,
     steps: Vec<Step>,
     came: Instant,
     /// Of the size the runtime asks for; read when the eyes' images are made.
     pub eye_scale: f32,
+    /// `[vr] eye_density`: pixels a degree straight ahead; 0 is what the runtime asks for.
+    pub eye_density: f32,
     /// `[vr] view_deg`: how much of the eyes' height is shown; 0 is all.
     pub view_deg: f32,
     /// `[vr] test_lens`: see [`TEST_LENS`].
@@ -379,6 +412,7 @@ impl Binding {
         leave::opened();
         Ok(Display {
             eyes: Vec::new(),
+            whole: [[-1.0, 1.0, 1.0, -1.0]; 2],
             set: 0,
             quad: None,
             last: None,
@@ -401,9 +435,11 @@ impl Binding {
             trace: false,
             steady: false,
             even: Even::default(),
+            paired: Instant::now(),
             steps: Vec::new(),
             came: Instant::now(),
             eye_scale: 1.0,
+            eye_density: 0.0,
             view_deg: 0.0,
             test_lens: false,
         })
@@ -463,6 +499,24 @@ impl Display {
         vixr_core::stereo::camera::trimmed(eyes, head::aspect(), self.view_deg)
     }
 
+    /// The eyes' pictures at `density` pixels a degree straight ahead; 0 is as fine as the runtime asks for.
+    fn eye_sizes(&self, density: f32) -> [[u32; 2]; 2] {
+        let scale = if self.eye_scale.is_finite() { self.eye_scale.clamp(0.5, 1.0) } else { 1.0 };
+        let shown = self.trimmed(self.whole);
+        [0, 1].map(|i| {
+            let c = &self.configs[i];
+            let (asked, most) = if self.test_lens {
+                ([TEST_LENS.1; 2], MAX_EYE)
+            } else {
+                (size(c.recommended_image_rect_width, c.recommended_image_rect_height),
+                    [MAX_EYE[0].min(c.max_image_rect_width), MAX_EYE[1].min(c.max_image_rect_height)])
+            };
+            let full = vixr_core::stereo::camera::trimmed_size(asked, self.whole[i], shown[i], MAX_SIDE.min(most[0]).min(most[1]));
+            let full = vixr_core::stereo::camera::dense_size(full, shown[i], density, most);
+            if scale < 1.0 { full.map(|n| (n as f32 * scale / 4.0).round() as u32 * 4) } else { full }
+        })
+    }
+
     fn acquire(
         &mut self,
         state: &xr::FrameState,
@@ -473,20 +527,13 @@ impl Display {
         let sets = if self.pacer.is_some() { pacer::PENDING } else { 1 };
         while self.eyes.len() < sets {
             let format = swapchain_format(&self.session)?;
-            let scale = if self.eye_scale.is_finite() { self.eye_scale.clamp(0.5, 1.0) } else { 1.0 };
-            let part = |n: u32| (n as f32 * scale / 4.0).round() as u32 * 4;
             let (_, whole) = views::locate(&self.session, state.predicted_display_time, &self.spaces.head)?;
             let whole: [xr::View; 2] = whole.try_into().map_err(|_| XrError::Unsupported("not two views"))?;
-            let whole = if self.test_lens { TEST_LENS.0 } else { whole.map(|v| tangents(v.fov)) };
-            let shown = self.trimmed(whole);
-            let [left, right] = [0, 1].map(|i| {
-                let c = &self.configs[i];
-                let full = if self.test_lens { [TEST_LENS.1; 2] } else { size(c.recommended_image_rect_width, c.recommended_image_rect_height) };
-                let most = if self.test_lens { MAX_SIDE } else { MAX_SIDE.min(c.max_image_rect_width).min(c.max_image_rect_height) };
-                let full = vixr_core::stereo::camera::trimmed_size(full, whole[i], shown[i], most);
-                if scale < 1.0 { full.map(part) } else { full }
-            });
-            tracing::info!(?whole, ?shown, ?left, ?right, "vr.openxr: the eyes, tangents, and their pictures");
+            self.whole = if self.test_lens { TEST_LENS.0 } else { whole.map(|v| tangents(v.fov)) };
+            // Room for the menu to go up to the panel's density without a new start.
+            let [left, right] = self.eye_sizes(self.eye_density.max(PANEL_DENSITY));
+            let shown = self.eye_sizes(self.eye_density);
+            tracing::info!(whole = ?self.whole, shown = ?self.trimmed(self.whole), ?left, ?right, ?shown, "vr.openxr: the eyes, tangents, and their pictures");
             self.eyes.push([
                 Eye::new(&self.session, format, left)?,
                 Eye::new(&self.session, format, right)?,
@@ -526,7 +573,10 @@ impl Display {
         let ipd = ipd_mm(&views);
         let queue = self.pacer.as_ref().map(|p| &p.host.queue);
         self.set = (self.set + 1) % self.eyes.len();
+        let parts = self.eye_sizes(self.eye_density);
         let [left, right] = &mut self.eyes[self.set];
+        left.show_part(parts[0]);
+        right.show_part(parts[1]);
         Ok((
             Work::Eyes([
                 left.acquire(tangents(views[0].fov), turns[0], ipd, queue)?,
@@ -598,7 +648,8 @@ impl Display {
         let start = Instant::now();
         let mut state = frame::wait(&mut self.frames.as_mut().expect("asked for above").waiter)?;
         let since = state.predicted_display_time.as_nanos() - self.shown_ns;
-        if self.steady && state.should_render && matches!(content, Content::Scene { .. }) && self.even.holds(step(since, self.refresh_ns) + 1)
+        let early = self.even.early(self.paired.elapsed(), self.refresh_ns);
+        if self.steady && state.should_render && matches!(content, Content::Scene { .. }) && self.even.holds(step(since, self.refresh_ns) + 1, early)
             && let Some((views, local)) = self.last.take()
         {
             let _queue = lock();
@@ -608,6 +659,7 @@ impl Display {
             self.counts.evened += 1;
             state = frame::wait(&mut self.frames.as_mut().expect("asked for above").waiter)?;
         }
+        self.paired = Instant::now();
         let frames = self.frames.as_mut().expect("asked for above");
         let mut step = Step([tenths(self.came, start), tenths(start, Instant::now()), 0, 0, 0,
             (state.predicted_display_period.as_nanos() / 100_000) as i32, 0]);
@@ -969,9 +1021,15 @@ mod tests {
     fn pairs_are_held_even_only_at_about_half_rate() {
         let mut even = Even::default();
         (0..60).for_each(|n| even.shown(if n % 6 == 0 { 1 } else { 2 }));
-        assert!(even.holds(1) && !even.holds(2));
+        assert!(even.holds(1, false) && !even.holds(2, false) && even.holds(2, true));
+        let refresh = 11_111_111;
+        let mut of = |us: &[u64]| (0..96).map(|n| even.early(std::time::Duration::from_micros(us[n % us.len()]), refresh)).skip(64).filter(|&e| e).count();
+        assert_eq!(of(&[19_700]), 32, "a title that runs free");
+        assert_eq!(of(&[22_200]), 0);
+        assert_eq!(of(&[19_000, 28_000]), 0, "one behind, now and then early");
+        assert!(!even.early(std::time::Duration::ZERO, i64::MAX));
         (0..60).for_each(|_| even.shown(1));
-        assert!(!even.holds(1));
+        assert!(!even.holds(1, false) && !even.holds(2, true));
     }
 
     #[test]

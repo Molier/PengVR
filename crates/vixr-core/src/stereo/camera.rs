@@ -223,6 +223,20 @@ pub fn trimmed_size(size: [u32; 2], eye: [f32; 4], trimmed: [f32; 4], most: u32)
     whole.map(|n| ((n * fits / 4.0).round() as u32 * 4).max(4))
 }
 
+/// An eye's picture of `eye` (tangents) made to hold `density` pixels a degree straight ahead, no larger than `most`
+/// and as fine both ways as it was; 0 leaves the size alone. SteamVR cuts the sharp part of a streamed headset's video
+/// from the eye's picture pixel for pixel, so this is what the headset gets where the eyes look.
+pub fn dense_size(size: [u32; 2], eye: [f32; 4], density: f32, most: [u32; 2]) -> [u32; 2] {
+    let [left, right, up, down] = eye;
+    let has = (size[0] as f32 / (right - left)).to_radians();
+    if !(density > 0.0 && density.is_finite() && has > 0.0 && has.is_finite() && up > down) {
+        return size;
+    }
+    let fits = (most[0] as f32 / size[0] as f32).min(most[1] as f32 / size[1] as f32);
+    let times = (density / has).clamp(0.5, 2.0).min(fits);
+    size.map(|n| ((n as f32 * times / 4.0).round() as u32 * 4).max(4))
+}
+
 /// The head's orientation for a camera pitched up from it by `pitch_deg`.
 pub fn pitched(head: [f32; 4], pitch_deg: f32) -> [f32; 4] {
     let (sin, cos) = (pitch_deg.to_radians() * 0.5).sin_cos();
@@ -281,6 +295,22 @@ mod tests {
         assert!((fine[0] / fine[1] - 1.0).abs() < 0.01 && fine[0] > 1.2 * 3036.0 / 2.88, "{size:?}");
         assert_eq!(trimmed_size([3036; 2], FRAME[0], FRAME[0], 3840), [3036; 2]);
         assert!(trimmed_size([3036; 2], FRAME[0], eyes[0], 3072)[0] <= 3072);
+    }
+
+    #[test]
+    fn an_eye_is_made_as_dense_as_asked() {
+        let eyes = trimmed(FRAME, 1.5, 90.0);
+        let size = trimmed_size([3036; 2], FRAME[0], eyes[0], 3840);
+        let density = |s: [u32; 2]| (s[0] as f32 / (eyes[0][1] - eyes[0][0])).to_radians();
+        assert!((density(size) - 22.6).abs() < 0.3, "{size:?}");
+        assert_eq!(dense_size(size, eyes[0], 0.0, [4608, 3840]), size);
+        let dense = dense_size(size, eyes[0], 27.5, [4608, 3840]);
+        assert!((density(dense) - 27.5).abs() < 0.05, "{dense:?}");
+        let ratio = |s: [u32; 2]| s[0] as f32 / s[1] as f32;
+        assert!((ratio(dense) / ratio(size) - 1.0).abs() < 0.003);
+        let capped = dense_size(size, eyes[0], 60.0, [4608, 3840]);
+        assert!(capped[0] <= 4608 && capped[1] <= 3840 && capped[0] > 4500, "{capped:?}");
+        assert_eq!(dense_size(size, eyes[0], f32::NAN, [4608, 3840]), size);
     }
 
     #[test]
