@@ -55,7 +55,9 @@ const uint KNOWN = 2u;
 const uint DEPTH = 4u;
 const uint MIRROR = 8u;
 const uint SBS = 16u;
-const uint LENS = 32u;
+const uint EDGE = 32u; // the picture ends inside the eye's: over a soft edge
+const float EDGE_SHARE = 0.025; // of the picture's height
+const uint LENS = 64u;
 const float STEP = 1.0;
 const int SLIVER = 3;
 const float SPREAD = 0.75;
@@ -562,6 +564,7 @@ void main() {
     vec2 ray = vec2(p) + 0.5;
     // Source pixels an output pixel spans.
     vec2 span = vec2(1.0);
+    float light = 1.0;
     float sigma = pc.sigma;
     if (pc.transfer != 0u) {
         vec3 seen = look(ray);
@@ -569,6 +572,10 @@ void main() {
         if (any(lessThan(ray, vec2(0.0))) || any(greaterThanEqual(ray, source))) {
             imageStore(dst, p, vec4(0.0, 0.0, 0.0, 1.0));
             return;
+        }
+        if ((pc.mark & EDGE) != 0u) {
+            vec2 deep = min(ray, source - ray) / (EDGE_SHARE * source.y);
+            light = smoothstep(0.0, 1.0, deep.x) * smoothstep(0.0, 1.0, deep.y);
         }
         vec2 dx = (vec2(pc.to_source[0].x, pc.to_source[1].x) - ray * pc.to_source[2].x) / seen.z;
         vec2 dy = (vec2(pc.to_source[0].y, pc.to_source[1].y) - ray * pc.to_source[2].y) / seen.z;
@@ -620,7 +627,7 @@ void main() {
         }
     }
     if (pc.transfer != 0u) {
-        c = vec4(linear_colour(c.rgb), 1.0);
+        c = vec4(light * linear_colour(c.rgb), 1.0);
     }
     if ((pc.mark & DEPTH) != 0u) {
         float shift = shifts(texelFetch(depth, clamp(ivec2(floor(vec2(parts[parts[1].weight > parts[0].weight ? 1 : 0].place, from.y))), ivec2(0), ivec2(DEPTH_SIZE) - 1), 0).xxxx).x;

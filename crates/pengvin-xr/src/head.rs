@@ -243,6 +243,11 @@ pub fn set_source(size: [u32; 2]) {
     lock(&SCREEN).source = Some(size);
 }
 
+/// The title picture's aspect; 3:2, our launcher's, until one was seen.
+pub(crate) fn aspect() -> f32 {
+    screen().map_or(1.5, |(_, aspect)| aspect)
+}
+
 /// Both eyes' tangents (left, right, up, down; signed) and the title picture's aspect, once the headset gave them.
 pub fn screen() -> Option<([[f32; 4]; 2], f32)> {
     let screen = *lock(&SCREEN);

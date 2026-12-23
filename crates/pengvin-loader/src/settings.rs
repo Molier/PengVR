@@ -66,6 +66,10 @@ pub struct Settings {
     /// The eyes' pictures only where the lenses show them, and their size against what the runtime asks for.
     pub lens_mask: bool,
     pub eye_scale: f32,
+    /// How much of the eyes' height is drawn and shown, degrees; 0 is all of it.
+    pub view_deg: f32,
+    /// Tests on a simulated headset: with a Steam Frame's eyes.
+    pub test_lens: bool,
     pub pacing: crate::stereo::Pacing,
     /// `[vr] steady`: an even number of refreshes per pair where the title makes about half the rate.
     pub steady: bool,

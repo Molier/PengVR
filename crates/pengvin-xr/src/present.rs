@@ -14,8 +14,10 @@ use crate::head::{self, Pose, Rendered};
 use crate::pacer::{self, Backdrop, Frames, Host, Pacer, QueueLock, Shown, Spaces};
 use crate::{G, SessionStateMachine, XrError, frame, host::Binding, input, interface, leave, overlay, session, swapchain, views};
 
-/// The longest side of any image drawn into: the headset's recommended 3036 fits.
-pub const MAX_SIDE: u32 = 3072;
+/// The longest side of any image drawn into: the headset's recommended 3036 fits, and a lower view as wide.
+pub const MAX_SIDE: u32 = 3840;
+/// `[vr] test_lens`: a Steam Frame's eyes (left, right, up, down; tangents) and the size it asks for, from its runs.
+const TEST_LENS: ([[f32; 4]; 2], u32) = ([[-1.672, 1.208, 1.1767, -1.7258], [-1.208, 1.672, 1.1767, -1.7258]], 3036);
 /// The flat picture without the interface over it, metres wide (62 degrees).
 const QUAD_WIDE: f32 = 2.4;
 /// Presents without a 3D frame that still show the last one, so that a lone miss is no flash of the quad.
@@ -298,6 +300,10 @@ pub struct Display {
     came: Instant,
     /// Of the size the runtime asks for; read when the eyes' images are made.
     pub eye_scale: f32,
+    /// `[vr] view_deg`: how much of the eyes' height is shown; 0 is all.
+    pub view_deg: f32,
+    /// `[vr] test_lens`: see [`TEST_LENS`].
+    pub test_lens: bool,
 }
 
 /// A frame for `frame_trace`, tenths of a millisecond: from the frame before to our start, in xrWaitFrame, up to the
@@ -398,6 +404,8 @@ impl Binding {
             steps: Vec::new(),
             came: Instant::now(),
             eye_scale: 1.0,
+            view_deg: 0.0,
+            test_lens: false,
         })
     }
 }
@@ -439,7 +447,20 @@ impl Display {
         let valid = flags.contains(
             xr::ViewStateFlags::ORIENTATION_VALID | xr::ViewStateFlags::POSITION_VALID,
         );
-        Ok(views.try_into().ok().filter(|_| valid))
+        let views: Option<[xr::View; 2]> = views.try_into().ok().filter(|_| valid);
+        let Some(mut views) = views else { return Ok(None) };
+        let shown = self.trimmed(views.map(|v| tangents(v.fov)));
+        for (view, eye) in views.iter_mut().zip(shown) {
+            let [angle_left, angle_right, angle_up, angle_down] = eye.map(f32::atan);
+            view.fov = xr::Fovf { angle_left, angle_right, angle_up, angle_down };
+        }
+        Ok(Some(views))
+    }
+
+    /// What is shown of the headset's eyes.
+    fn trimmed(&self, eyes: [[f32; 4]; 2]) -> [[f32; 4]; 2] {
+        let eyes = if self.test_lens { TEST_LENS.0 } else { eyes };
+        vixr_core::stereo::camera::trimmed(eyes, head::aspect(), self.view_deg)
     }
 
     fn acquire(
@@ -454,10 +475,18 @@ impl Display {
             let format = swapchain_format(&self.session)?;
             let scale = if self.eye_scale.is_finite() { self.eye_scale.clamp(0.5, 1.0) } else { 1.0 };
             let part = |n: u32| (n as f32 * scale / 4.0).round() as u32 * 4;
-            let [left, right] = self.configs.map(|c| {
-                let full = size(c.recommended_image_rect_width, c.recommended_image_rect_height);
+            let (_, whole) = views::locate(&self.session, state.predicted_display_time, &self.spaces.head)?;
+            let whole: [xr::View; 2] = whole.try_into().map_err(|_| XrError::Unsupported("not two views"))?;
+            let whole = if self.test_lens { TEST_LENS.0 } else { whole.map(|v| tangents(v.fov)) };
+            let shown = self.trimmed(whole);
+            let [left, right] = [0, 1].map(|i| {
+                let c = &self.configs[i];
+                let full = if self.test_lens { [TEST_LENS.1; 2] } else { size(c.recommended_image_rect_width, c.recommended_image_rect_height) };
+                let most = if self.test_lens { MAX_SIDE } else { MAX_SIDE.min(c.max_image_rect_width).min(c.max_image_rect_height) };
+                let full = vixr_core::stereo::camera::trimmed_size(full, whole[i], shown[i], most);
                 if scale < 1.0 { full.map(part) } else { full }
             });
+            tracing::info!(?whole, ?shown, ?left, ?right, "vr.openxr: the eyes, tangents, and their pictures");
             self.eyes.push([
                 Eye::new(&self.session, format, left)?,
                 Eye::new(&self.session, format, right)?,
@@ -923,8 +952,9 @@ mod tests {
     fn cap_preserves_aspect_and_small_views() {
         assert_eq!(size(3036, 3036), [3036, 3036]);
         assert_eq!(size(1500, 1200), [1500, 1200]);
-        assert_eq!(size(4800, 6000), [2457, 3072]);
-        assert_eq!(size(3840, 2560), [3072, 2048]);
+        assert_eq!(size(4800, 6000), [3072, 3840]);
+        assert_eq!(size(3840, 2560), [3840, 2560]);
+        assert_eq!(size(7680, 5120), [3840, 2560]);
     }
 
     #[test]

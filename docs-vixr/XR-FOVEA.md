@@ -1,4 +1,23 @@
-# The finer middle (`[vr] inset`)
+# Sharpness in the headset (`[vr] view_deg`, `[vr] inset`)
+
+## A lower view (`view_deg`)
+
+The title draws one flat picture of the whole view, and a flat picture spends most of its pixels at its edges: the wider the view, the
+fewer are left for the middle. `view_deg` shows less of the headset's height (90 of about 110 degrees by default). The title draws as
+many pixels as before, so all of them lie closer; the eyes' pictures keep their number of pixels too and get finer with them.
+
+Pixels a degree in the middle, output 3840x2560 with FSR 4 "performance":
+
+| `view_deg` | drawn | upscaled | finer part, at most | the eye's picture holds |
+|---|---|---|---|---|
+| 0 (111.6 degrees drawn) | 7.6 | 15.2 | 22.8 | 18.3 |
+| 90 | 11.2 | 22.3 | 33.5 | 22.5 |
+
+It costs no frame rate and no memory (measured, one run each: 44.5 and 45.9 pairs/s). The price is the view: about 10 degrees above and 10
+below are dark, with a soft edge, and 3 at the outer sides. `test_lens` gives a simulated headset a Steam Frame's angles and picture sizes, for
+such measurements.
+
+## The finer part (`inset`)
 
 The headset's view is one wide picture. Spread over about 110 degrees of height, the upscaled picture has fewer pixels a
 degree than the eyes' pictures hold, and the title draws half of those. `inset` upscales one part of it a second time,
@@ -22,8 +41,8 @@ present        inset_post.comp: the finished picture plus the box's extra detail
 - **Where the post is no function of a place's own colour** (depth of field, motion blur) the slope goes to nothing and the
   finished picture stays as it was.
 - **The eyes.** `inset_gaze` moves the box with `XR_EXT_eye_gaze_interaction`, through the filter of `vixr_core::fovea::gaze`: held
-  through a blink, back to the middle when it is lost. No gaze from a worn headset has been seen by this code yet: the default is
-  off. `gaze_log` writes what the runtime tells.
+  through a blink, back to the middle when it is lost. Seen working in a worn Steam Frame: a look every frame, 3 to 8 ms old when it is
+  used, the box moved 2 to 4 times a second. On by default. `gaze_log` writes what the runtime tells.
 - **Measured in the title** (RX 9070 XT, 3840x2560 performance, head still, one run each): 49.2 pairs/s without it and 49.1 with it, 0.36 GiB
   more memory. The finest detail in the middle of an eye's picture is 1.5 to 2 times as strong, and no edge of the box is seen. It is still
   softer than flat play at 4K, which draws about 25 pixels a degree where this view draws 7.6.
@@ -33,11 +52,12 @@ present        inset_post.comp: the finished picture plus the box's extra detail
 
 | Setting | What |
 |---|---|
+| `view_deg` | how much of the headset's height is drawn and shown; 0 is all |
 | `inset` | on or off; on by default |
 | `inset_deg` | width of the box, degrees at the middle of the view |
-| `inset_density` | pixels a degree at the middle; at most 3 times what the title draws |
+| `inset_density` | pixels a degree at the middle; at most 3 times what the title draws, whatever is asked |
 | `inset_blend_deg` | the soft edge |
-| `inset_gaze` | follow the eyes |
+| `inset_gaze` | follow the eyes; on by default |
 | `inset_compare_s` | with and without it in turn, for a look at the difference |
 
 Log lines: `vr.inset: an upscaler for the box` (the densities), `vr.inset: per second` (moves, resets, the gaze's age),

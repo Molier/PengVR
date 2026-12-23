@@ -764,6 +764,10 @@ From cyberpunk-vr-port at `f5a2684` (MIT License, Copyright (c) 2026 dariulone),
 vectors and the jump that starts its history anew (`compute_crop_step`), and the crop's field of view. The local linear fit of
 `inset_post.comp` is the method of He, Sun and Tang, "Guided Image Filtering" (2010), written anew.
 
+Showing less of the headset's view so that the same pixels lie closer (`[vr] view_deg`, `crates/vixr-core/src/stereo/camera.rs`) is the
+field of view override of OpenXR-Toolkit (MIT License, Copyright (c) 2021-2022 Matthieu Bucchianeri, Jean-Luc Dupiot - Reality XP), `XR_APILAYER_MBUCCHIA_toolkit/layer.cpp`.
+Nothing is copied.
+
 ## VI-XR comfort ports
 
 From Amusingdock25's larp-roomscale-vr (<https://github.com/Amusingdock25/larp-roomscale-vr>, commit `e5931b8`,

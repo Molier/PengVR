@@ -35,7 +35,9 @@ const DEPTH: u32 = 4;
 const KNOWN: u32 = 2;
 const MIRROR: u32 = 8;
 const SBS: u32 = 16;
-const LENS: u32 = 32;
+/// Set for the headset when `[vr] view_deg` leaves some of the eyes dark.
+const EDGE: u32 = 32;
+const LENS: u32 = 64;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -369,6 +371,9 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     let plate = warp.eye.and_then(|eye| eye.plate);
     if plate.is_some() {
         push.mark |= KNOWN;
+    }
+    if warp.eye.is_some() && pengvin_loader::settings::settings().view_deg > 0.0 {
+        push.mark |= EDGE;
     }
     if warp.target.lens {
         push.mark |= LENS;

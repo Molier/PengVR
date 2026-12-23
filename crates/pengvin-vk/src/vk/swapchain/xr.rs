@@ -250,6 +250,8 @@ impl Resources {
             None => (None, false),
         };
         display.eye_scale = settings.eye_scale;
+        display.view_deg = settings.view_deg;
+        display.test_lens = settings.test_lens;
         display.steady = settings.steady;
         display.trace = settings.vr_trace;
         if settings.pacing == Pacing::Refresh {
