@@ -9,6 +9,7 @@
 //! - `dump`: program ids as in `skip`. The next draw that uses one writes its code as the card's machine code,
 //!   `program-ID-STAGE-wave32|wave64.bin`, once each; then `dump` is removed.
 //! - `views` (a number of presents, empty for 3): where each draw and dispatch takes its view from, see `view_census`.
+//! - `twice`: draws go out as a wide and a narrow view side by side, see `view_twice`.
 //!
 //! Off (no folder), a draw reads one atomic.
 
@@ -201,6 +202,7 @@ fn watch(dir: &Path) {
             census = None;
         }
         read_skip(&skip);
+        super::list::view_twice::read(&dir.join("twice"));
         write_programs(dir);
         if let Some(asked) = request(dir, "views")
             && let Err(why) = super::view_census::record(dir, &asked)

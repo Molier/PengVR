@@ -135,6 +135,7 @@ mod mesh_stream;
 mod materials;
 mod grids;
 pub mod view_census;
+pub(super) mod view_twice;
 mod template;
 pub(crate) mod deferred;
 pub(super) mod stock;
@@ -3355,7 +3356,7 @@ impl CommandList {
                 .and_then(|held| held.bound.timed_pixel)
                 .and_then(|program| super::dispatch_time::draw(vk, self.cmd, self.kind, program))
         } else { None };
-        self.emit_call(vk, self.cmd, call, programs, None);
+        if !self.emit_twice(vk, self.cmd, mesh, call, programs) { self.emit_call(vk, self.cmd, call, programs, None); }
         if let Some(mark) = mark { super::dispatch_time::end(vk, self.cmd, mark); }
     }
 

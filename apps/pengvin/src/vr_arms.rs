@@ -756,6 +756,7 @@ fn note_palette(players: bool, out: usize, made: usize) {
         return;
     }
     use pengvin_gpu::d3d12x::view_census::reference;
+    reference("body", || bytes::<64>(pointer(BASE.load(Ordering::Acquire) + PLAYER_SLOT)? + BODY_AT).map(|b| b.to_vec()));
     reference("palette-holder", || bytes::<256>(out).map(|b| b.to_vec()));
     reference("palette-made", || bytes::<256>(made).map(|b| b.to_vec()));
     for at in [0, 8, 16, 24] {
