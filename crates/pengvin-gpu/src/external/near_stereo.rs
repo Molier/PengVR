@@ -43,7 +43,7 @@ pub(super) fn pack(u: &Upscale) {
         return;
     }
     static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
-    let near = near_eyes::drawn(crate::frame::current()).and_then(|layer| {
+    let near = near_eyes::drawn().and_then(|layer| {
         let mut pool = POOL.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
         record(u, &layer, &mut pool)
             .inspect_err(|error| {

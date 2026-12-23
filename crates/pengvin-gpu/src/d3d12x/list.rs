@@ -1504,6 +1504,8 @@ pub(crate) struct CommandList {
     /// First-person draws of the pass being recorded, for `vr.near_stereo`.
     near: Vec<near_eyes::NearDraw>,
     near_replay: u8,
+    /// This recording's number among those that drew near things; 0: not yet one.
+    near_recording: u64,
 }
 
 const _: () = assert!(offset_of!(CommandList, put) == 0x18);
@@ -1839,6 +1841,7 @@ impl CommandList {
         self.c2_pass = None;
         self.read_depth = None;
         self.near.clear();
+        self.near_recording = 0;
         self.twin_same = None;
         self.targets = pipeline::Targets::default();
         self.reset_api_state();
@@ -4303,6 +4306,7 @@ impl CommandList {
             aside: Default::default(),
             near: Vec::new(),
             near_replay: 0,
+            near_recording: 0,
         })
     }
 }

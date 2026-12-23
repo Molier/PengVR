@@ -49,16 +49,21 @@ pub(crate) struct Layer {
     pub near: f32,
     /// How far each eye was from the middle.
     pub half: f32,
-    frame: u64,
+    /// The list recording it was last drawn by: another one starts it anew.
+    recording: u64,
+    /// Drawn and not yet taken by an upscaling.
+    new: bool,
 }
 
 pub(crate) fn eyes_are(half: f32) {
     HALF.store(half.to_bits(), Relaxed);
 }
 
-/// The layer, where this frame drew one.
-pub(crate) fn drawn(frame: u64) -> Option<Layer> {
-    LAYER.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|layer| layer.frame == frame)
+/// The layer, where one was drawn since the last upscaling: the title's lists go to the card in the order it records them in.
+pub(crate) fn drawn() -> Option<Layer> {
+    let mut layer = LAYER.lock().unwrap_or_else(|e| e.into_inner());
+    let layer = layer.as_mut()?;
+    std::mem::take(&mut layer.new).then(|| layer.clone())
 }
 
 pub(crate) fn wanted() -> bool {
@@ -230,13 +235,16 @@ impl CommandList {
         if plans.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
+        static RECORDINGS: AtomicU64 = AtomicU64::new(0);
+        if self.near_recording == 0 {
+            self.near_recording = RECORDINGS.fetch_add(1, Relaxed) + 1;
+        }
         let made = {
             let mut layer = LAYER.lock().unwrap_or_else(|e| e.into_inner());
             if !layer.as_ref().is_some_and(|l| l.size == size) {
                 let made = OwnImage::new(vk.ctx, [VIEWS * size[0], size[1]], VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, "XR near things' depth");
                 match made {
-                    Ok(image) => *layer = Some(Layer { image: Arc::new(image), size, near: plane, half, frame: u64::MAX }),
+                    Ok(image) => *layer = Some(Layer { image: Arc::new(image), size, near: plane, half, recording: 0, new: false }),
                     Err(error) => {
                         warn_once!(format!("vr.near_stereo: no depth image: {error}"));
                         return;
@@ -244,8 +252,8 @@ impl CommandList {
                 }
             }
             let layer = layer.as_mut().unwrap();
-            let first = std::mem::replace(&mut layer.frame, frame) != frame;
-            (layer.near, layer.half) = (plane, half);
+            let first = std::mem::replace(&mut layer.recording, self.near_recording) != self.near_recording;
+            (layer.near, layer.half, layer.new) = (plane, half, true);
             (layer.clone(), first)
         };
         let (layer, first) = made;
