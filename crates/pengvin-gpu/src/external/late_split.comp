@@ -653,6 +653,9 @@ void main() {
             }
             vec2 deep = to_end / (EDGE_SHARE * float(OUT_SIZE.y));
             light = smoothstep(0.0, 1.0, deep.x) * smoothstep(0.0, 1.0, deep.y);
+            // Made up, so it goes dark with the distance: no hard end, and no second arm in plain sight.
+            vec2 past = max(max(-straight, straight - source), vec2(0.0)) / (FILL_SHARE * source);
+            light *= 1.0 - smoothstep(0.0, 1.0, max(past.x, past.y));
         } else if ((pc.mark & EDGE) != 0u) {
             vec2 deep = min(ray, source - ray) / (EDGE_SHARE * source.y);
             light = smoothstep(0.0, 1.0, deep.x) * smoothstep(0.0, 1.0, deep.y);
