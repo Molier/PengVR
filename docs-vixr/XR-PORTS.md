@@ -20,11 +20,11 @@ What `VI-XR` took from other mods rather than wrote again: where from, which set
 | A round kicks the drawn gun, by the kind of gun | `arms` | numbers from Half-Life: Alyx; the round from jokinclown1/gta6-vr-mod `hk_fireinfo` | `apps/pengvin/src/vr_shots.rs` | unit tests; seen in the title on a simulated headset |
 | The own body stands under the wearer's head, its neck behind the eyes when they look down | `arms_calm` | jokinclown1/gta6-vr-mod `bs20_neck`, `bs20_obj` | `vixr-core/comfort/own_body.rs`, `apps/pengvin/src/vr_arms.rs` | unit tests; seen in the title on a simulated headset |
 | Sleeves go with the drawn arm | `arms_calm` | jokinclown1/gta6-vr-mod `cl71_learn` | `vixr-core/motion/sleeves.rs` | unit test; seen in the title on a simulated headset |
-| The player's rounds leave the drawn muzzle along the drawn barrel, and no aim assist bends them | `barrel_rounds` | jokinclown1/gta6-vr-mod `bs88_shot`, `bs90_start`, `ab21_install` | `apps/pengvin/src/vr_shots.rs` | unit tests |
-| How long a gun's turn and place are smoothed, by its class | `aim_steady` | times read in Titanfall 2 VR (closed; numbers only) | `vixr-core/motion/gun_hold.rs` | unit tests |
-| Aiming by an eye behind the sights: how far beside, behind and turned away | `sight` | the same | `vixr-core/interact/ads.rs` | unit tests |
-| The index finger lies along the gun off the trigger and closes with it | `arms` | angles from Half-Life: Alyx; the rule from vilaherba-design/gta6-vr `fingers.rs` | `vixr-core/motion/trigger_finger.rs` | unit tests |
-| A gun's aimed hold is kept from run to run | `arms` | ours | `apps/pengvin/src/vr_grips.rs` | unit tests |
+| The player's rounds leave the drawn muzzle along the drawn barrel, and no aim assist bends them | `barrel_rounds` | jokinclown1/gta6-vr-mod `bs88_shot`, `bs90_start`, `ab21_install` | `apps/pengvin/src/vr_shots.rs` | unit tests; seen in the title on a simulated headset: aimed 0.0 to 0.36 degrees off the drawn barrel, right and left-handed; the assist left out not met yet (nobody near) |
+| How long a gun's turn and place are smoothed, by its class | `aim_steady` | times read in Titanfall 2 VR (closed; numbers only) | `vixr-core/motion/gun_hold.rs` | unit tests; seen in the title on a simulated headset |
+| Aiming by an eye behind the sights: how far beside, behind and turned away | `sight` | the same | `vixr-core/interact/ads.rs` | unit tests; seen in the title on a simulated headset |
+| The index finger lies along the gun off the trigger and closes with it | `arms` | angles from Half-Life: Alyx; the rule from vilaherba-design/gta6-vr `fingers.rs` | `vixr-core/motion/trigger_finger.rs` | unit tests; seen in the title on a simulated headset |
+| A gun's aimed hold is kept from run to run | `arms` | ours | `apps/pengvin/src/vr_grips.rs` | unit tests; seen in the title on a simulated headset |
 | No reload that was not asked for | `reload_hand` | jokinclown1/gta6-vr-mod `hk_rt` | `apps/pengvin/src/vr_shots.rs` | seen in the title on a simulated headset |
 
 ## Gunplay
