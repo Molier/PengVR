@@ -5,7 +5,7 @@
 // `vr/shoot.rs smooth_dir` (GPL-3.0). Where the off hand takes hold and lets go: `two_hand_grip.rs`. Written anew.
 //! The gun in the hand as it is aimed and drawn: one pose for both, steadied, and turned by the other hand.
 
-use super::filter::{FILTER_PRESETS, OneEuroPoseFilter, OneEuroQuatFilter, slerp_quat};
+use super::filter::{FILTER_PRESETS, OneEuroPoseFilter, slerp_quat};
 use super::qmath::{dot3, quat_conj, quat_from_to, quat_mul, quat_norm, quat_rotate_vec, quat_scale};
 use super::xr::{Quat, Vec3};
 
@@ -34,7 +34,7 @@ pub struct Asked {
     pub zoom: f32,
     /// The other hand turns this gun: a long one. A pistol it only steadies.
     pub long: bool,
-    /// The wearer holds their breath: the strongest steadying.
+    /// The wearer holds their breath: as steady as with both hands.
     pub focus: bool,
 }
 
@@ -109,7 +109,6 @@ pub struct GunHold {
     other: OtherHand,
     steer: f32,
     filter: OneEuroPoseFilter,
-    focus: OneEuroQuatFilter,
 }
 
 impl GunHold {
@@ -143,11 +142,11 @@ impl GunHold {
 
         let mut preset = FILTER_PRESETS[asked.level.min(FILTER_PRESETS.len() - 1)];
         let zoom = asked.zoom.clamp(1.0, 12.0);
-        preset.ang_cutoff /= zoom * if self.other.on { 2.0 } else { 1.0 };
+        // The donor's own filter for a held breath (0.2 Hz) is 0.8 s behind a slow pan, and its button is also the title's aim.
+        preset.ang_cutoff /= zoom * if self.other.on || asked.focus { 2.0 } else { 1.0 };
         preset.ang_beta /= zoom.sqrt();
         let [x, y, z] = hands.gun.position;
         let (at, q) = self.filter.step(Vec3 { x, y, z }, quat(q), dt, preset);
-        let q = self.focus.step(q, asked.focus, dt);
         Pose { position: [at.x, at.y, at.z], orientation: [q.x, q.y, q.z, q.w] }
     }
 
@@ -333,5 +332,28 @@ mod tests {
         }
         let p = hold.step(9.0, Hands { gun: gun(50.0, 0.0), other: None }, None, PLAY);
         assert!((yaw(&p) - 50.0).abs() < 1e-2);
+    }
+
+    /// How far the aim is behind a hand that turns `speed` degrees a second, degrees, once it has settled.
+    fn behind(asked: Asked, speed: f32) -> f32 {
+        let mut hold = GunHold::new();
+        let mut off = 0.0;
+        for i in 0..88 {
+            let at = |t: f32| Hands { gun: gun(speed * t - 45.0, 0.0), other: None };
+            let t = i as f32 * DT;
+            off = speed * t - 45.0 - yaw(&hold.step(t, at(t), Some(at(t + 0.049)), asked));
+        }
+        off
+    }
+
+    #[test]
+    fn a_pan_is_followed_closely() {
+        let scope = Asked { zoom: 3.2, ..PLAY };
+        for (asked, late_s) in [(PLAY, 0.06), (scope, 0.16), (Asked { focus: true, ..scope }, 0.3)] {
+            for speed in [1.0, 2.0, 5.0, 10.0, 30.0] {
+                let off = behind(asked, speed);
+                assert!(off.abs() < late_s * speed, "{off} at {speed} with {asked:?}");
+            }
+        }
     }
 }
