@@ -10,9 +10,10 @@ classes  matrix   a view matrix or ray basis is in a buffer the shader is given
          raster   a draw into the main view with none found (needs only a viewport)
          LOST     works on the picture, no source found: what the kill criterion counts
          world    no picture of the drawn size, no view: shared by both views"""
-import argparse, json, os, re, sys
+import argparse, json, multiprocessing, os, pickle, re, sys
 from collections import Counter, defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import view_census
 from view_census import BUF, IMG, cameras, classify, read
 
 def programs(path):
@@ -24,29 +25,42 @@ def programs(path):
 def sized(d, size):
     return any(d[0] > 32 and abs(size[0] / d[0] - k) < 0.02 * k and abs(size[1] / d[1] - k) < 0.02 * k for k in (1, 2, 4, 8, 16))
 
+def fresh(): return dict(n=0, phases=Counter(), tags=Counter(), where=Counter(), targets=Counter(), kind=Counter(), screen=0, main=0)
+
+def capture(job):
+    """One capture's calls by program, kept beside it: the slow part."""
+    path, size = job; kept = f"{path[:-4]}.{size[0]}x{size[1]}.pickle"
+    if os.path.exists(kept) and os.path.getmtime(kept) > max(os.path.getmtime(path), os.path.getmtime(view_census.__file__)): return pickle.load(open(kept, "rb"))
+    blob, refs, calls, _ = read(path); cams = cameras(blob, refs); known, rows = {}, {}
+    for present, m in calls:
+        kind, _, _, _, phase, ps, rest = m.groups(); ids = tuple(re.findall(r"-(\w{8})", ps)); r = rows.setdefault((kind, ids), fresh())
+        r["n"] += 1; r["phases"][phase] += 1; tags = set()
+        for how, param, off, _, _, _, at, n in BUF.findall(rest):
+            if not at: continue
+            key = (int(at), int(n))
+            if key not in known: known[key] = classify(blob[key[0]:key[0] + key[1]], cams, size)
+            for t, where in known[key].items():
+                t += "?" if how == "u" else ""; tags.add(t)
+                first = next(iter(where.values()))[0] if isinstance(where, dict) else min(where); r["where"][f"{t}:{how}{param}+{off or 0}@{first:#x}"] += 1
+        for t in tags: r["tags"][t] += 1
+        targets = re.findall(r" (?:rt\d|ds)=\w+:(\d+)x(\d+):(\d+)", rest); r["targets"][" ".join(f"{w}x{h}/{f}" for w, h, f in targets)] += 1
+        r["main"] += any(sized((int(w), int(h)), size) for w, h, _ in targets); r["kind"][re.search(r"call=(\w+)", rest)[1]] += 1
+        pictures = [((int(w1, 16) >> 30 | (int(w2, 16) & 0xFFF) << 2) + 1, (int(w2, 16) >> 14 & 0x3FFF) + 1) for _, _, _, _, w1, w2, _ in IMG.findall(rest)]
+        r["screen"] += any(sized(d, size) for d in pictures)
+    out = rows, programs(path), max((p for p, _ in calls), default=0) + 1
+    pickle.dump(out, open(kept, "wb")); return out
+
 def main():
     a = argparse.ArgumentParser(); a.add_argument("views", nargs="+"); a.add_argument("--gpu", required=True); a.add_argument("--size", required=True)
     a.add_argument("--phases"); a.add_argument("--out", default="."); a = a.parse_args(); size = tuple(map(int, a.size.split("x")))
     names = dict(l.rstrip("\n").split("\t") for l in open(a.phases)) if a.phases else {}
-    rows = defaultdict(lambda: dict(n=0, phases=Counter(), tags=Counter(), where=Counter(), targets=Counter(), kind=Counter(), screen=0, main=0, inputs=Counter()))
-    prog, frames = {}, 0
-    for path in a.views:
-        blob, refs, calls, _ = read(path); prog.update(programs(path)); cams = cameras(blob, refs); known = {}; frames += max((p for p, _ in calls), default=0) + 1
-        for present, m in calls:
-            kind, _, _, _, phase, ps, rest = m.groups(); ids = tuple(re.findall(r"-(\w{8})", ps)); r = rows[(kind, ids)]
-            r["n"] += 1; r["phases"][phase] += 1; r["ps"] = ps.strip(","); tags = set()
-            for how, param, off, _, _, _, at, n in BUF.findall(rest):
-                if not at: continue
-                key = (int(at), int(n))
-                if key not in known: known[key] = classify(blob[key[0]:key[0] + key[1]], cams, size)
-                for t, where in known[key].items():
-                    t += "?" if how == "u" else ""; tags.add(t)
-                    first = next(iter(where.values()))[0] if isinstance(where, dict) else min(where); r["where"][f"{t}:{how}{param}+{off or 0}@{first:#x}"] += 1
-            for t in tags: r["tags"][t] += 1
-            targets = re.findall(r" (?:rt\d|ds)=\w+:(\d+)x(\d+):(\d+)", rest); r["targets"][" ".join(f"{w}x{h}/{f}" for w, h, f in targets)] += 1
-            r["main"] += any(sized((int(w), int(h)), size) for w, h, _ in targets); r["kind"][re.search(r"call=(\w+)", rest)[1]] += 1
-            pictures = [((int(w1, 16) >> 30 | (int(w2, 16) & 0xFFF) << 2) + 1, (int(w2, 16) >> 14 & 0x3FFF) + 1) for _, _, _, _, w1, w2, _ in IMG.findall(rest)]
-            r["screen"] += any(sized(d, size) for d in pictures)
+    rows, prog, frames = {}, {}, 0
+    with multiprocessing.Pool(3) as pool:
+        for some, ids, presents in pool.map(capture, [(v, size) for v in a.views]):
+            prog.update(ids); frames += presents
+            for k, r in some.items():
+                into = rows.setdefault(k, fresh())
+                for f, v in r.items(): into[f] += v
     gpu = json.load(open(a.gpu)); byhash = defaultdict(list)
     for k in rows: byhash[frozenset(prog.get(i, i) for i in k[1])].append(k)
     table, lost = [], []
@@ -54,7 +68,7 @@ def main():
         label, ms = row["shader"], row["ms_a_frame"]; hashes = frozenset(re.findall(r"\b[0-9a-f]{16}\b", label)) or frozenset(re.findall(r"\b[0-9a-f]{8}\b", label))
         keys = byhash.get(hashes, []); 
         if not keys: table.append((ms, "unmatched", label, None)); continue
-        r = dict(n=0, phases=Counter(), tags=Counter(), where=Counter(), targets=Counter(), kind=Counter(), screen=0, main=0)
+        r = fresh()
         for k in keys:
             for f, v in rows[k].items():
                 if f in r: r[f] += v

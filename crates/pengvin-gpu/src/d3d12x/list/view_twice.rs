@@ -6,6 +6,7 @@
 //! Compute passes are left as they are, so what is lit from these targets is wrong: this measures what the draws cost.
 //!
 //! The file: `split zoom phase phase ...` (`0.33 1.6 65 66 67`); without phases every phase; empty or gone: off.
+//! `geometry` among the phases: only draws with a depth target and no colour target or three and more (depth prepass, G-buffer).
 //! `wide` instead of the zoom draws the left part only, for what the second set of draws adds.
 
 use std::sync::RwLock;
@@ -18,6 +19,7 @@ pub(crate) struct Plan {
     split: f32,
     zoom: Option<f32>,
     phases: Vec<u32>,
+    geometry: bool,
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -31,7 +33,8 @@ pub(crate) fn parse(text: &str) -> Option<Plan> {
         "wide" => None,
         z => Some(z.parse().ok().filter(|z| (0.25..=8.0).contains(z))?),
     };
-    Some(Plan { split, zoom, phases: words.filter_map(|w| w.parse().ok()).collect() })
+    let words: Vec<&str> = words.collect();
+    Some(Plan { split, zoom, geometry: words.contains(&"geometry"), phases: words.iter().filter_map(|w| w.parse().ok()).collect() })
 }
 
 /// The file as it reads now; a change is logged with what the last plan doubled.
@@ -89,6 +92,10 @@ impl CommandList {
             if !plan.phases.is_empty() && !plan.phases.contains(&phase) {
                 return false;
             }
+            let colors = self.rtvs[..self.rtv_count].iter().flatten().count();
+            if plan.geometry && (self.dsv.is_none() || matches!(colors, 1 | 2)) {
+                return false;
+            }
             views(plan, size, v, s)
         };
         for &(port, rect) in &made.0[..made.1] {
@@ -113,8 +120,9 @@ mod tests {
 
     #[test]
     fn a_plan_reads_its_split_zoom_and_phases() {
-        assert_eq!(parse("0.33 1.6 65 66"), Some(Plan { split: 0.33, zoom: Some(1.6), phases: vec![65, 66] }));
-        assert_eq!(parse("0.5 wide"), Some(Plan { split: 0.5, zoom: None, phases: vec![] }));
+        assert_eq!(parse("0.33 1.6 65 66"), Some(Plan { split: 0.33, zoom: Some(1.6), phases: vec![65, 66], geometry: false }));
+        assert_eq!(parse("0.5 wide"), Some(Plan { split: 0.5, zoom: None, phases: vec![], geometry: false }));
+        assert!(parse("0.5 2 geometry").unwrap().geometry);
         assert_eq!(parse(""), None);
         assert_eq!(parse("2 1"), None);
     }

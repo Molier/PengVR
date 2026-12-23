@@ -1,9 +1,10 @@
 //! `dev.draw_probe`, file `near`: finds the draws of the player's gun and body while recording them. A test.
 //!
 //! A draw is near when a buffer it is given holds, in its first bytes, a matrix whose three directions are those the
-//! title gave the held thing or the player's body in one of the last few calls (`apps/pengvin/src/vr_arms.rs`).
+//! title gave the held thing or the player's body in one of the last few calls (`apps/pengvin/src/vr_arms.rs`), or when
+//! its instance (table 1, first buffer, +0x30) names a place in the bone buffer that holds one of the player's palettes.
 //! `hide`: those draws are left out, so the picture shows what the rule takes. `again`: they are drawn a second time in
-//! place, for what the other eye's own near layer would cost. A second word, `gun` or `body`, follows that one only.
+//! place, for what the other eye's own near layer would cost. A second word, `gun`, `body` or `palette`, follows that one only.
 //! Empty or gone: off.
 
 use std::sync::RwLock;
@@ -23,6 +24,7 @@ type Rows = [[f32; 3]; 3];
 static MODE: AtomicU8 = AtomicU8::new(OFF);
 static ONLY: RwLock<String> = RwLock::new(String::new());
 static THINGS: RwLock<Vec<Rows>> = RwLock::new(Vec::new());
+static PALETTES: RwLock<Vec<[u8; 48]>> = RwLock::new(Vec::new());
 static NEAR: AtomicU64 = AtomicU64::new(0);
 static SEEN: AtomicU64 = AtomicU64::new(0);
 
@@ -44,6 +46,7 @@ pub(crate) fn read(path: &std::path::Path) {
     if MODE.load(Relaxed) != mode || *held != only {
         tracing::info!(mode, only, near_before = NEAR.swap(0, Relaxed), draws_before = SEEN.swap(0, Relaxed), "dev.draw_probe: near draws");
         THINGS.write().unwrap_or_else(|e| e.into_inner()).clear();
+        PALETTES.write().unwrap_or_else(|e| e.into_inner()).clear();
         only.clone_into(&mut held);
         MODE.store(mode, Relaxed);
     }
@@ -57,7 +60,7 @@ pub(super) fn active() -> bool {
 pub(super) fn wants(name: &str) -> bool {
     active() && {
         let only = ONLY.read().unwrap_or_else(|e| e.into_inner());
-        if only.is_empty() { matches!(name, "gun" | "body") } else { *only == name }
+        if only.is_empty() { matches!(name, "gun" | "body" | "palette") } else { *only == name }
     }
 }
 
@@ -77,7 +80,18 @@ fn rows(bytes: &[u8]) -> Option<Rows> {
     Some(out)
 }
 
-pub(super) fn follow(bytes: &[u8]) {
+pub(super) fn follow(name: &str, bytes: &[u8]) {
+    if name == "palette" {
+        let Some(first) = bytes.first_chunk::<48>().filter(|b| b[..12] != [0; 12]) else { return };
+        let mut held = PALETTES.write().unwrap_or_else(|e| e.into_inner());
+        if !held.contains(first) {
+            if held.len() == 4 * KEPT {
+                held.remove(0);
+            }
+            held.push(*first);
+        }
+        return;
+    }
     let Some(thing) = rows(bytes) else { return };
     let mut things = THINGS.write().unwrap_or_else(|e| e.into_inner());
     if !things.contains(&thing) {
@@ -105,38 +119,56 @@ impl CommandList {
         let Some(layout) = &self.graphics_layout else { return 1 };
         let things = THINGS.read().unwrap_or_else(|e| e.into_inner()).clone();
         SEEN.fetch_add(1, Relaxed);
-        let holds_one = |at: u64, len: usize| {
-            let mut raw = [0; SCANNED];
-            let len = len.min(SCANNED) & !15;
-            len >= 48 && crumbs::peek(at, &mut raw[..len]) && holds(&raw[..len], &things)
-        };
-        let near = !things.is_empty() && layout.params.iter().enumerate().filter(|&(param, _)| param_set(self.graphics.given, param)).any(|(_, slot)| {
+        // (table, slot, base, bytes) of every buffer the draw is given
+        let mut buffers: Vec<(usize, u32, u64, u64)> = Vec::new();
+        for (param, slot) in layout.params.iter().enumerate().filter(|&(param, _)| param_set(self.graphics.given, param)) {
             let at = root_word(slot.location, true);
             let words = self.graphics_user.get(at..(at + slot.dwords.max(1) as usize).min(self.graphics_user.len())).unwrap_or_default();
             match (slot.kind, words) {
                 (0, &[table, ..]) if table != 0 => {
-                    let RootLocation::UserSgpr(sgpr) = slot.location else { return false };
-                    let Some(known) = pso.table_offsets(sgpr as u8) else { return false };
-                    known.words.iter().any(|&offset| {
+                    let RootLocation::UserSgpr(sgpr) = slot.location else { continue };
+                    let Some(known) = pso.table_offsets(sgpr as u8) else { continue };
+                    for &offset in &known.words {
                         let mut row = [0; 32];
                         if !crumbs::peek(u64::from(table) + u64::from(offset), &mut row) {
-                            return false;
+                            continue;
                         }
                         let w: [u32; 8] = std::array::from_fn(|k| u32::from_le_bytes(row[4 * k..4 * k + 4].try_into().unwrap()));
-                        let base = u64::from(w[0]) | u64::from(w[1] & 0xffff) << 32;
-                        let stride = u64::from(w[1] >> 16 & 0x3fff);
-                        w != [0; 8] && matches!(held(&w), Held::Buffer) && holds_one(base, (u64::from(w[2]) * stride.max(1)).min(SCANNED as u64) as usize)
-                    })
+                        if w != [0; 8] && matches!(held(&w), Held::Buffer) {
+                            let stride = u64::from(w[1] >> 16 & 0x3fff);
+                            buffers.push((param, offset, u64::from(w[0]) | u64::from(w[1] & 0xffff) << 32, u64::from(w[2]) * stride.max(1)));
+                        }
+                    }
                 }
-                (2..=4, &[lo, hi, ..]) => holds_one(u64::from(hi) << 32 | u64::from(lo), SCANNED),
-                _ => false,
+                (2..=4, &[lo, hi, ..]) => buffers.push((param, u32::MAX, u64::from(hi) << 32 | u64::from(lo), SCANNED as u64)),
+                _ => {}
             }
+        }
+        let turned = !things.is_empty() && buffers.iter().any(|&(_, _, base, bytes)| {
+            let mut raw = [0; SCANNED];
+            let len = bytes.min(SCANNED as u64) as usize & !15;
+            len >= 48 && crumbs::peek(base, &mut raw[..len]) && holds(&raw[..len], &things)
         });
+        let near = turned || self.near_bones(&buffers);
         if !near {
             return 1;
         }
         NEAR.fetch_add(1, Relaxed);
         if MODE.load(Relaxed) == HIDE { 0 } else { 2 }
+    }
+
+    fn near_bones(&self, buffers: &[(usize, u32, u64, u64)]) -> bool {
+        let palettes = PALETTES.read().unwrap_or_else(|e| e.into_inner());
+        let Some(&(_, _, instance, _)) = buffers.iter().find(|b| (b.0, b.1) == (1, 0)).filter(|_| !palettes.is_empty()) else { return false };
+        let mut word = [0; 4];
+        if !crumbs::peek(instance + 0x30, &mut word) {
+            return false;
+        }
+        let at = u64::from(u32::from_le_bytes(word)) * 48;
+        at != 0 && buffers.iter().filter(|&&(param, _, _, bytes)| param == 0 && bytes >= at + 48).any(|&(_, _, base, _)| {
+            let mut first = [0; 48];
+            crumbs::peek(base + at, &mut first) && palettes.contains(&first)
+        })
     }
 }
 

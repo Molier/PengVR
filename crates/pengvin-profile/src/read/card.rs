@@ -220,6 +220,8 @@ impl Card {
         }
         let shaders = table("shaders");
         let code = recording.facts.get("shaders").map_or(0, |def| def.code);
+        // Two programs can share a name; tools that join these rows with a census of the calls need the hash too.
+        let hashes = std::env::var_os("PENGVIN_PROFILE_HASHES").is_some();
         for i in 0..shaders.len() {
             let get = |name: &str| recording.column("shaders", &shaders, name)[i];
             let id = get("id");
@@ -229,6 +231,7 @@ impl Card {
                 .entity_name(code, id)
                 .or_else(|| recording.program_name(hash).map(str::to_owned))
                 .unwrap_or_else(|| if hash != 0 { format!("{stage} {hash:016x}") } else { format!("{stage} {id:08x}") });
+            let name = if hashes && hash != 0 { format!("{name}#{hash:016x}") } else { name };
             card.shaders.insert(id, Shader { hash: get("hash"), stage, name });
         }
         let passes = table("passes");

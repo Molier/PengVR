@@ -176,7 +176,7 @@ pub fn reference(name: &'static str, bytes: impl FnOnce() -> Option<Vec<u8>>) {
     }
     let Some(bytes) = bytes() else { return };
     if followed {
-        super::view_near::follow(&bytes);
+        super::view_near::follow(name, &bytes);
     }
     if !logged {
         return;
