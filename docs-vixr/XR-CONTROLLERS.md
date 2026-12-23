@@ -58,7 +58,7 @@ All need `controllers = true`. Without them the controllers work as [XR-INPUT.md
 | Setting | Default | What |
 |---|---|---|
 | `arms` | false | the player's own arms and the gun are drawn at the controllers: `XR-ARMS.md` |
-| `vehicle_aim` | false | aims from a vehicle's seat as on foot, in first person: the view is the car's heading with the head on top, the gun follows the hand while one is out and the hand is not on the wheel. In a seat the title's look counts from the car, not from north; nothing is led until its camera has shown that. The right stick does not look around then |
+| `vehicle_aim` | false | aims from a vehicle's seat as on foot, in first person: the view is the car's heading with the head on top, the gun follows the hand while right bumper shoots and for 2 s after, and the head otherwise. In a seat the title's look counts from the car, not from north; nothing is led until its camera has shown that. The right stick does not look around then |
 | `steer_deg` | 90 | in a vehicle, both grips take hold of a wheel in the air; turned this far (15 to 180) it is at full lock. One hand may let go; the stick wins when pushed. Do not bind the grips in a vehicle then |
 | `kneel` | false | going down 30 cm presses crouch, coming up to 20 cm presses it again; the title's own drop is taken out of the view, so it goes down as far as the head |
 | `sight` | true | the gun held before an eye (the eye within 5.5 cm of the line of its sights, 5 to 125 cm behind the hand) presses the title's aim until it leaves; a scope's view is a round lens in the 3D world (`scope_lens`; off: the flat panel) |

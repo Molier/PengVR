@@ -1459,7 +1459,7 @@ pengvin_core::section! {
         #[help = "In first person on foot, the player's own arms and the gun are drawn where the controllers are. Reloads and other hand animations are then not seen. Needs controllers, and aim = hand or head. With left_handed the character's right arm holds the gun at the left controller."]
         pub arms: bool = false,
         #[title = "Aim from vehicles"]
-        #[help = "In first person in a vehicle, aim works as on foot: the view stays with the head and the car, the gun follows the hand while one is out. The right stick then does not look around. Needs aim = hand or head."]
+        #[help = "In first person in a vehicle, aim works as on foot: the view stays with the head and the car, the gun follows the hand while you shoot. The right stick then does not look around. Needs aim = hand or head."]
         pub vehicle_aim: bool = false,
         #[title = "Steer by hand (degrees)"]
         #[help = "In a vehicle, gripping with both hands takes hold of a wheel in the air and turning them steers; this many degrees are full lock, 15 to 180. 0 leaves steering to the left stick, which always wins when pushed."]

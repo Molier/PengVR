@@ -15,7 +15,7 @@ Everything is off by default. What was measured is under [Checked](#checked).
 | `turn_speed_deg` | 120 | smooth turning at full stick, degrees a second |
 | `turn_shade` | 0 | how dark the edge gets while turning smoothly, 0 to 1 |
 | `walk_by_head` | true | left stick ahead walks where the head looks, not where the gun points |
-| `aim_dot` | false | a small dot where the title aims, in place of its crosshair; a third as large while the title aims, less by its zoom, and gone as an eye comes to the sights |
+| `aim_dot` | false | a small dot where the title aims, in place of its crosshair; a third as large once the gun is up or the title aims, less by its zoom, and gone as an eye comes to the sights |
 | `aim_steady` | 1 | takes the tremor out of the gun hand, 0 to 3 |
 | `aim_lock` | true | steadier the more the title zooms |
 | `scope_lens` | true | a scope's picture is a lens in the 3D world |

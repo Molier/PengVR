@@ -156,6 +156,8 @@ struct Pad {
     to_sights: [f32; 3],
     /// Which eyes are behind the glass a pistol's red-dot sight has.
     glass: [bool; 2],
+    /// When the title's right shoulder button was sent last: in a vehicle it shoots.
+    shot_at: Option<Instant>,
     /// When the title's reload button was sent last.
     reload_at: Option<Instant>,
     aims_since: Option<Instant>,
@@ -343,8 +345,9 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
             hand_p: hands[gun].map(|hand| hand.grip.position),
         });
         let ready = if seated {
-            // The trigger is the car's; a hand on the wheel does not aim.
-            armed && !s.pad.wheel_held
+            // The trigger is the car's; the hand aims while the title's button to shoot from a car is used, and a hand
+            // on the wheel or in the lap does not turn the title's look, which is the head's then.
+            armed && !s.pad.wheel_held && s.pad.shot_at.is_some_and(|at| at.elapsed() < SHOOTS)
         } else if play.trigger_ready && s.feels {
             s.ready.is_some_and(|at| at.elapsed() < READY)
         } else {
@@ -712,6 +715,9 @@ pub fn pad() -> Option<ControllerState> {
         }
         if shaped.buttons & button::X != 0 {
             s.pad.reload_at = Some(Instant::now());
+        }
+        if shaped.buttons & button::RIGHT_SHOULDER != 0 {
+            s.pad.shot_at = Some(Instant::now());
         }
         s.pad.last_move_stick = shaped.sticks[0];
         s.pad.last_turn_x = if shaped.turn.abs() > shaped.sticks[1][0].abs() { shaped.turn } else { shaped.sticks[1][0] };
@@ -1083,16 +1089,20 @@ fn ways(there: &[Target]) -> Vec<[i32; 3]> {
     there.iter().map(way).collect()
 }
 
+/// How long after a shot from a vehicle the hand still aims there.
+const SHOOTS: Duration = Duration::from_secs(2);
+
 /// How large the mark is, 1 at the hip. While the title aims it is a third of that, less again by the zoom, or it would
-/// cover the sights; and it goes as the eye comes to them (`beside_cm` from their line).
+/// cover the sights; so it is, button or not, once the gun is up (`beside_cm`: the eye from the sights' line), and it goes
+/// as the eye comes to them.
 fn mark_size(aims: bool, zoom: f32, beside_cm: f32) -> f32 {
     const GONE: f32 = 5.5;
-    const WHOLE: f32 = 15.0;
-    if !aims {
-        return 1.0;
-    }
-    let near = if beside_cm.is_finite() { ((beside_cm - GONE) / (WHOLE - GONE)).clamp(0.0, 1.0) } else { 1.0 };
-    near / 3.0 / zoom.max(1.0)
+    const UP: f32 = 20.0;
+    const HIP: f32 = 35.0;
+    let share = |from: f32, to: f32| if beside_cm.is_finite() { ((beside_cm - from) / (to - from)).clamp(0.0, 1.0) } else { 1.0 };
+    let up = share(GONE, UP) / 3.0;
+    let size = if aims { up } else { up + share(UP, HIP) * (1.0 - up) };
+    size / zoom.max(1.0)
 }
 
 /// Whether first person is to be asked for again: play came back from a gap (a save loaded, a scene) in another view than
@@ -1185,7 +1195,10 @@ mod tests {
 
     #[test]
     fn the_mark_never_covers_the_sights() {
-        assert_eq!(mark_size(false, 1.0, 0.0), 1.0);
+        assert_eq!([f32::INFINITY, 60.0, 0.0].map(|beside| mark_size(false, 1.0, beside)), [1.0, 1.0, 0.0]);
+        // The gun up without the button, as worn: 10.5 to 15 cm beside.
+        assert!(0.52 * mark_size(false, 1.0, 15.0) < 0.12 && mark_size(false, 1.0, 15.0) == mark_size(true, 1.0, 15.0));
+        assert!((20..35).all(|cm| mark_size(false, 1.0, cm as f32) < mark_size(false, 1.0, cm as f32 + 1.0)));
         // 0.52 degrees at the hip; aimed and zoomed 1.4 times, under 0.13.
         assert!(0.52 * mark_size(true, 1.4, f32::INFINITY) < 0.13);
         assert!(mark_size(true, 1.4, 9.0) < mark_size(true, 1.4, 14.0));
