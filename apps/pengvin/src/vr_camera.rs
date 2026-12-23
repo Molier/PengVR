@@ -314,9 +314,15 @@ fn apply(frame: &mut Frame) {
                 true => head::beside(step_m(s)),
                 false => 0.0,
             };
+            let drawn = looks(sample.rendered.head.orientation);
+            // Along the head's right, not that of a camera turned to the eyes: the eye would jump from view to view.
+            let rows = frame.rows;
+            if let Some((turn, _)) = &turn {
+                frame.rows = vixr_core::fovea::gazecam::turned(&rows, drawn, turn.wide_drawn);
+            }
             beside(frame, aside_m);
+            frame.rows = rows;
             if frame.near.is_finite() && frame.near > 0.0 {
-                let drawn = looks(sample.rendered.head.orientation);
                 let camera = Some((frame.rows, frame.position));
                 frame.near = head::stamp(frame.near, head::Rendered { drawn, camera, aside_m, turn: turn.map(|(turn, _)| turn), ..sample.rendered });
             }

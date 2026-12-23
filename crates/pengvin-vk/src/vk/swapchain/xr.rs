@@ -337,7 +337,9 @@ impl Resources {
                 return None;
             }
         }
-        let scope = settings.flat_quad && taken.as_ref().is_some_and(|taken| pengvin_xr::head::through_a_lens(taken.values.fov));
+        // A view of the gaze camera is as narrow as a weak lens and never one.
+        let turns = taken.as_ref().and_then(|taken| taken.head).is_some_and(|(rendered, _)| rendered.turn.is_some());
+        let scope = settings.flat_quad && !turns && taken.as_ref().is_some_and(|taken| pengvin_xr::head::through_a_lens(taken.values.fov));
         pengvin_xr::head::show_lens(scope);
         let content = match (&taken, settings.late_split) {
             // Through a scope: a lens in the world, or on the panel, where its zoom is one.
