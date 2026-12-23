@@ -26,8 +26,9 @@ What `VI-XR` took from other mods rather than wrote again: where from, which set
 
 Iron sights do not zoom the headset's view: a picture that grows while the head stays still makes people sick, and the
 donor's testers asked for it to go. A scope does, on the flat panel: in the eyes its picture would be a window as small as
-its angle, which magnifies nothing. With `scope_lens` it is a round lens 40 degrees across on the line of aim instead: three
-of four frames are the scope's, the fourth is the world around it. That needs `pacing = "title"`. The title draws no
+its angle, which magnifies nothing. With `scope_lens` it is a round lens 40 degrees across on the line of aim instead.
+The world around it is drawn again `scope_world_hz` times a second and when the head moves, for a change of view costs the
+title about 50 ms; between, the runtime keeps it in its place. That needs `pacing = "title"`. The title draws no
 crosshair in a scope, so our dot is in its middle. Two hands on a pistol make its kick smaller.
 
 There is one mark at a time: with `aim_dot` a small dot in place of the title's crosshair, without it the crosshair; none

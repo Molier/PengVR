@@ -1238,8 +1238,11 @@ pengvin_core::section! {
         #[help = "The more the title zooms, the steadier the aim. With the gun at an eye, the other hand's trigger held is a held breath."]
         pub aim_lock: bool = true,
         #[title = "Scope as a lens"]
-        #[help = "Looking through a scope, its picture is a round lens on the line of aim and the world stays 3D around it, at a quarter of the pictures. Off: the picture on the flat panel. Needs pacing by the title."]
+        #[help = "Looking through a scope, its picture is a round lens on the line of aim and the world stays 3D around it. Off: the picture on the flat panel. Needs pacing by the title."]
         pub scope_lens: bool = true,
+        #[title = "World around the scope (a second)"]
+        #[help = "How often the world around the lens is drawn again; between, it stands still. More makes the lens itself less smooth. 0: only when the head moves."]
+        pub scope_world_hz: f32 = 3.0,
         #[title = "Two-handed guns"]
         #[help = "Gripping with the other hand along the barrel aims the gun along both hands."]
         pub two_handed: bool = false,
@@ -2290,6 +2293,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             aim_steady: s.vr.aim_steady,
             aim_lock: s.vr.aim_lock,
             scope_lens: s.vr.scope_lens,
+            scope_world_hz: s.vr.scope_world_hz,
             two_handed: s.vr.two_handed,
             holsters: s.vr.holsters,
             wheel_by_hand: s.vr.wheel_by_hand,

@@ -314,9 +314,8 @@ fn apply(frame: &mut Frame) {
     let through = SCOPE.load(Ordering::Relaxed);
     if s.vr_play.sight && title.vfov > 0.0 && (title.vfov < SCOPE_DEG || through) {
         // Its zoom is the title's own: without a head on the camera the picture goes on the flat panel or in the lens.
-        // Around a lens the world goes on: every fourth frame stays the headset's.
-        static TURN: AtomicU32 = AtomicU32::new(0);
-        let around = s.vr_play.scope_lens && s.pacing == Pacing::Title && TURN.fetch_add(1, Ordering::Relaxed) % 4 == 0;
+        // Around a lens the world goes on: now and then a frame stays the headset's.
+        let around = s.vr_play.scope_lens && s.pacing == Pacing::Title && sample.as_ref().is_some_and(|sample| world_due(&sample.recentred, s.vr_play.scope_world_hz));
         let world = std::mem::replace(frame, title);
         let own = f32::from_bits(OWN_VFOV.load(Ordering::Relaxed));
         // Ours is the wider one; a lens the title gives no play camera leaves an old `own`.
@@ -347,6 +346,25 @@ fn apply(frame: &mut Frame) {
         held_up_down = ?held, head_yaw = yaw, head_pitch = pitch, head_roll = roll,
         head_at = ?at.map(|at| at.position), title_forward = ?title.rows[1], forward = ?frame.rows[1],
         near = frame.near, body_deg = ?faces().map(f32::to_degrees), in_vehicle = vixr_play::in_vehicle(), "vr.camera: per second");
+}
+
+/// Whether the world around a scope's lens is to be drawn again: `hz` times a second, and sooner when the head has moved
+/// from where it was drawn. Each time costs the title about 50 ms (a cut to another view and back), so not by turns.
+fn world_due(head: &head::Pose, hz: f32) -> bool {
+    static DRAWN: Mutex<Option<(Instant, head::Pose)>> = Mutex::new(None);
+    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let due = drawn.as_ref().is_none_or(|(at, was)| {
+        let since = at.elapsed().as_secs_f32();
+        let same: f32 = was.orientation.iter().zip(head.orientation).map(|(a, b)| a * b).sum();
+        let went: f32 = was.position.iter().zip(head.position).map(|(a, b)| (a - b) * (a - b)).sum();
+        // 6 degrees, 4 cm.
+        let moved = same.abs() < 0.99863 || went > 0.0016;
+        hz > 0.0 && since * hz >= 1.0 || moved && since > 0.12
+    });
+    if due {
+        *drawn = Some((Instant::now(), *head));
+    }
+    due
 }
 
 /// Where a scope's picture looked last, and when.

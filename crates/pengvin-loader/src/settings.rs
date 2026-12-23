@@ -90,6 +90,8 @@ pub struct VrPlay {
     pub aim_lock: bool,
     /// A scope's picture is a lens before the eye in the 3D world, not a flat panel.
     pub scope_lens: bool,
+    /// How often a second the world around that lens is drawn again; 0 only when the head moves.
+    pub scope_world_hz: f32,
     pub two_handed: bool,
     pub holsters: bool,
     pub wheel_by_hand: bool,
