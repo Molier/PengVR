@@ -8,7 +8,7 @@ Run it with [the staged plan](RUN-PLAN-CAMERA.md). The present path is in [XR-PR
 | Setting | Default | What |
 |---|---|---|
 | `camera_fov` | `title` | `eyes`: every title camera draws as wide as both eyes see. `whole`: all they see, see [XR-QUALITY.md](XR-QUALITY.md) |
-| `camera_margin_deg` | 3 | degrees drawn beyond that on each side |
+| `camera_margin_deg` | 0 | degrees drawn beyond that, and beyond `view_deg`, on each side |
 | `head_pose` | `off` | `rotation`, or `full` with position. Needs `late_split = "sbs"` |
 | `camera_base` | `level` | what the head is added to: heading, `pitch` (heading and pitch), `full` (roll too) |
 | `flat_quad` | false | frames without a 3D picture, and those through a scope (`sight`), show as a flat screen. Needs `late_split = "sbs"` |

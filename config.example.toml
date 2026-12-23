@@ -51,6 +51,12 @@
 # look_beside_mm = 42            # with late_split_holes = "remember" and head_pose: the title's camera steps this far right and left in turn, to see behind near things while standing still; default: 0, off
 # eye_density = 27.5            # with openxr: pixels a degree in the eyes' pictures straight ahead; SteamVR streams the part looked at from them pixel for pixel; 0: the size the headset asks for; default: 27.5
 # eye_compare_s = 5              # shows the size the headset asks for and eye_density in turn, seconds each; default: 0, always eye_density
+# eye_outer = false              # the eyes' pictures stay as dense outside the sharp box; else half as dense there, which gives the card time; default: true
+# eye_outer_compare_s = 5        # shows both in turn, seconds each; default: 0
+# edge_fill = false              # black where the head turned past what was drawn; else the picture's edge mirrored; default: true
+# clean_colour = false           # leaves broken values in the picture the upscaler gets; else they are replaced and counted in the log; default: true
+# spark_limit = 4                # with clean_colour: a single pixel is held to so many times its brightest neighbour; default: 0, off
+# picture_compare_s = 5          # shows edge_fill and clean_colour on and off in turn, seconds each; default: 0
 # view_deg = 90                  # with openxr: how much of the headset's height is drawn, degrees; the same pixels over less, so all of it is sharper; 0: all of it; default: 90
 # test_lens = true               # tests without a headset only: the eyes of a Steam Frame, whatever the runtime says; default: false
 # inset = false                  # with openxr, late_split = "sbs" and AMD's upscaler a part of the view is upscaled a second time, finer than the rest; default: true
@@ -62,7 +68,7 @@
 # late_split_ipd_mm = 63         # eye distance in millimetres, 0 for the headset's own with openxr; default: 63
 # late_split_max_px = 96         # largest per-eye shift searched, output pixels (max 256); default: 96
 # camera_fov = "eyes"            # with openxr: "title" (its own), "eyes" (as wide as both eyes see), "whole" (all both eyes see; use a 3:2 output and head_pose) or "lens" (all the lenses show; an output like 3072x2560 and head_pose); default: "title"
-# camera_margin_deg = 3          # degrees drawn beyond the eyes' width on each side; default: 3
+# camera_margin_deg = 1          # degrees drawn beyond what is shown on each side, at the cost of sharpness; default: 0
 # head_pose = "rotation"         # with late_split = "sbs": "off" (picture fixed to the head), "rotation" or "full" (position too); default: "off"
 # camera_base = "pitch"          # the head is added to the title camera's heading ("level"), heading and pitch ("pitch") or all ("full"); default: "level"
 # flat_quad = true               # shows menus and loading screens in the headset as a flat screen; default: false

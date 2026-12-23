@@ -50,6 +50,16 @@ runtime is a loss that nothing after it makes good. `eye_density` sets the pixel
   1.34 as strong in the eye's picture, 7.5 to 10 x1.04 to 1.09. A model of the headset's own last resampling keeps x1.16 to 1.33 and x1.16 to 1.25.
   It costs 51.8 to 49.9 pairs/s.
 
+- **Half as dense outside the box (`eye_outer`).** The wide tile of the video holds about 10 pixels a degree and the title's picture there about 18, so
+  outside the sharp box and a little round it one ray of the warp makes four pixels. In the headset's sharp tile nothing changes as long as the box follows the eyes.
+- **The picture's edge (`edge_fill`).** The title's camera is pitched to the middle of the eyes' height and the head turns while a frame is made, so one side of the
+  eye's picture can end short of the view. There the picture is shown mirrored, up to a quarter of its size; the soft dark edge stays with the eye.
+
+## Before the upscaler (`clean_colour`)
+
+A small pass gives every upscaler a copy of the title's colour without values that are no number, infinite or negative, and logs once a second how many a
+frame there were. With `spark_limit` a single pixel far brighter than all eight round it is held to so many times the brightest of them.
+
 ## The finer part (`inset`)
 
 The headset's view is one wide picture. Spread over about 110 degrees of height, the upscaled picture has fewer pixels a
@@ -88,6 +98,10 @@ present        inset_post.comp: the finished picture plus the box's extra detail
 | `view_deg` | how much of the headset's height is drawn and shown; 0 is all |
 | `eye_density` | pixels a degree in the eyes' pictures straight ahead; 0 is the size the runtime asks for |
 | `eye_compare_s` | that size and `eye_density` in turn, seconds each |
+| `eye_outer` | half that density outside the box; `eye_outer_compare_s` shows both in turn |
+| `edge_fill` | the picture's edge mirrored where nothing was drawn, in place of black |
+| `clean_colour`, `spark_limit` | broken values and lone sparks taken out before the upscaler |
+| `picture_compare_s` | with and without the last two rows in turn |
 | `inset` | on or off; on by default |
 | `inset_deg` | width of the box, degrees at the middle of the view |
 | `inset_density` | pixels a degree at the middle; at most 3 times what the title draws, whatever is asked |
