@@ -319,6 +319,7 @@ impl Resources {
         let shown = settings.vr_play.interface_deg;
         let over = planes[1..].iter().find(|p| shown > 0.0 && p.space == Space::Srgb);
         let picture = over.map(|p| Picture {
+            sampled: p.image.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT != 0,
             size: [p.image.desc.width, p.image.desc.height],
             format: p.image.format_info.vk_format as u32,
             wide_deg: shown,
@@ -407,7 +408,7 @@ impl Resources {
                     depth: taken.depth.view, values: taken.values, sign, aside_m: 0.0, plate: None, finer: None,
                 });
                 self.draw(ctx, cmd, &[(left, at(-1.0)), (right, at(1.0))], |target, eye, output| {
-                    record(Warp { cmd, scene, ui: over.copied(), eye, output, target })
+                    record(Warp { cmd, scene, ui: over.copied().filter(|_| interface.is_none()), eye, output, target })
                 })
             }
             (Work::Eyes(_) | Work::StereoScreen(_), None) => Err("eyes without a 3D picture".to_owned()),

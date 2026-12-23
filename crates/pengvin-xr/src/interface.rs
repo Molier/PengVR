@@ -22,6 +22,8 @@ pub(crate) const AWAY: f32 = 2.0;
 /// The interface of this present: its size, its Vulkan format, and how wide to show it, degrees.
 #[derive(Clone, Copy, Debug)]
 pub struct Picture {
+    /// The presenter can sample this plane when composing a flat picture.
+    pub sampled: bool,
     pub size: [u32; 2],
     pub format: u32,
     pub wide_deg: f32,
@@ -267,7 +269,7 @@ mod tests {
 
     #[test]
     fn a_placed_picture_keeps_its_corner_of_the_screen() {
-        let picture = Picture { size: [10, 10], format: 37, wide_deg: 90.0, placement: [0.0, 0.0, 0.5, 0.5], aspect: 2.0 };
+        let picture = Picture { sampled: true, size: [10, 10], format: 37, wide_deg: 90.0, placement: [0.0, 0.0, 0.5, 0.5], aspect: 2.0 };
         let (size, at) = on_panel(&picture);
         for (got, want) in size.iter().chain(&at).zip([2.0, 1.0, -1.0, 0.5]) {
             assert!((got - want).abs() < 1e-5, "{size:?} {at:?}");

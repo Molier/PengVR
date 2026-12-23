@@ -849,16 +849,24 @@ impl Display {
         picture: Option<interface::Picture>,
     ) -> Result<Option<(Work, Layer, Option<Target>)>, XrError> {
         let Some((work, layer)) = made else { return Ok(None) };
-        // The title interface is already composited into the flat picture.
-        let Some(picture) = picture.filter(|_| !matches!(layer, Layer::Quad { panel: true, .. })) else {
+        let Some(mut picture) = picture else {
             self.interface.hide();
             return Ok(Some((work, layer, None)));
         };
+        if let Layer::Quad { panel: true, wide, .. } = &layer {
+            if picture.sampled {
+                // Already composited into the flat picture.
+                self.interface.hide();
+                return Ok(Some((work, layer, None)));
+            }
+            // A transfer-only title UI must still be copied as a separate layer.
+            picture.wide_deg = 2.0 * (wide / (2.0 * interface::AWAY)).atan().to_degrees();
+        }
         let queue = self.pacer.as_ref().map(|p| &p.host.queue);
         let target = self.interface.acquire(&self.session, &picture, self.set, queue)?;
         let layer = match layer {
             // The flat picture is the interface's background: both hang in the same place.
-            Layer::Quad { height, .. } if target.is_some() => {
+            Layer::Quad { height, panel: false, .. } if target.is_some() => {
                 let wide = interface::metres(picture.wide_deg);
                 Layer::Quad { wide, height: height * wide / QUAD_WIDE, panel: true, stereo: false }
             }
