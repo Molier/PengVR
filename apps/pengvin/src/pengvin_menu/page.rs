@@ -119,6 +119,8 @@ menu_text! {
     H_SEC_VR_PICTURE = 0x5056_01a3, c"PICTURE";
     H_OPT_VR_CALIBRATE = 0x5056_06a0, c"Calibrate";
     H_DESC_VR_CALIBRATE = 0x5056_06a1, c"Select, then stand straight with both arms stretched out to the sides. After four ticks a long buzz means it is done: the floor and your reach then match the character's.";
+    H_OPT_VR_GUN_FIT = 0x5056_06a4, c"Fit the gun to my hand";
+    H_DESC_VR_GUN_FIT = 0x5056_06a5, c"Select, close your eyes and aim an imagined gun straight ahead, level, as feels natural. Hold still after four ticks; a long buzz means it is done: the gun then points where your hand does.";
     H_OPT_VR_RECENTRE = 0x5056_06a2, c"Recentre";
     H_DESC_VR_RECENTRE = 0x5056_06a3, c"Makes where you look and stand now the middle. Holding the menu button does the same.";
     pub(super) H_EXIT_TITLE = 0x5056_0801, c"EXIT GAME";
@@ -641,7 +643,7 @@ fn live_text() -> u32 {
         | (u32::from(draft::display_changed() || draft::picked_lod_scale()) << 4)
         | (u32::from(vsync.wayland_mailbox) << 6)
         | (fixed_hz << 7)
-        | (vixr_play::calibrate::said().len() as u32) << 24
+        | ((vixr_play::calibrate::said().len() + vixr_play::calibrate::said_gun().len()) as u32) << 24
 }
 
 unsafe extern "win64" fn hk_settings_update(app: usize) {
@@ -714,8 +716,8 @@ pub(super) fn refresh_soon() {
 }
 
 fn described(hash: u32) -> Option<*const u8> {
-    if hash == H_DESC_VR_CALIBRATE {
-        let said = vixr_play::calibrate::said();
+    if hash == H_DESC_VR_CALIBRATE || hash == H_DESC_VR_GUN_FIT {
+        let said = if hash == H_DESC_VR_GUN_FIT { vixr_play::calibrate::said_gun() } else { vixr_play::calibrate::said() };
         let help = std::str::from_utf8(built_in(hash)?.strip_suffix(b"\0")?).ok()?;
         return (!said.is_empty()).then(|| intern(&format!("{help}\n{said}")).as_ptr());
     }

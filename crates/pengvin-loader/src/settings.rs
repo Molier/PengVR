@@ -38,6 +38,8 @@ pub struct Settings {
     pub head_pose: crate::stereo::HeadPose,
     pub camera_base: crate::stereo::CameraBase,
     pub flat_quad: bool,
+    pub flat_depth: bool,
+    pub flat_deg: f32,
     /// Metres the eyes are above where the title puts them.
     pub height_m: f32,
     /// Above 1 the world seems larger; 0 is 1.
@@ -73,6 +75,9 @@ pub struct VrPlay {
     pub turn_speed_deg: f32,
     pub walk_by_head: bool,
     pub aim_pitch_deg: f32,
+    pub aim_yaw_deg: f32,
+    pub aim_help: f32,
+    pub aim_help_all: bool,
     pub aim_dot: bool,
     /// How strongly the aim is steadied, 0 to 3; and more the more the title enlarges what is aimed at.
     pub aim_steady: f32,

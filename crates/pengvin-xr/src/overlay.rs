@@ -24,13 +24,17 @@ const CHARGE: usize = BATTERY + 1;
 /// Then black, from nearly clear on the left to whole on the right, in steps.
 const BLACK: usize = CHARGE + 1;
 const STEPS: u32 = 16;
-const CELLS: u32 = BLACK as u32 + 1;
+/// Then the red dot of a sight's glass.
+const RED: usize = BLACK + 1;
+const CELLS: u32 = RED as u32 + 1;
 /// A battery on the panel: metres wide, how high by its width, and the share of its width and height the charge fills.
 const BATTERY_WIDE: f32 = 0.10;
 const BATTERY_HIGH: f32 = 0.45;
 const CHARGE_IN: [f32; 2] = [0.76, 0.56];
 /// The dot's cell is this wide seen from the eye, radians.
 const DOT_WIDE: f32 = 0.009;
+/// The red dot's, whose light is 0.15 degrees wide in it: real ones have 2 to 6 minutes, and the panel 25 pixels a degree.
+const RED_WIDE: f32 = 0.0065;
 /// The edge's layer: metres ahead, and wide enough for every headset's view.
 const EDGE_AWAY: f32 = 1.0;
 const EDGE_WIDE: f32 = 5.0;
@@ -72,6 +76,22 @@ static MARKS: Mutex<Marks> = Mutex::new(Marks {
     batteries: [None; 2],
     black: None,
 });
+
+/// The dot's size, 1 whole, as f32 bits.
+static DOT_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// How large the dot is from now on, of its whole size; a scope's own keeps that.
+pub fn dot_size(share: f32) {
+    DOT_SIZE.store(share.clamp(0.0, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Which eyes are behind the glass of a red-dot sight, left 1 and right 2.
+static GLASS: AtomicU32 = AtomicU32::new(0);
+
+/// The eyes (left, right) that see the red dot of the gun's sight from now on, where the title aims.
+pub fn glass([left, right]: [bool; 2]) {
+    GLASS.store(u32::from(left) | u32::from(right) << 1, Ordering::Relaxed);
+}
 
 fn marks() -> std::sync::MutexGuard<'static, Marks> {
     MARKS.lock().unwrap_or_else(|e| e.into_inner())
@@ -185,6 +205,11 @@ pub fn from_black(back: Duration) {
     marks().black = Some((Instant::now(), back));
 }
 
+/// A change to a flat screen ends any fade over the old scene.
+pub fn clear_black() {
+    marks().black = None;
+}
+
 /// Which step of [`BLACK`] covers the view this long after it went black; `None` when it is back.
 fn black_step(since: Duration, back: Duration) -> Option<u32> {
     let left = 1.0 - since.as_secs_f32() / back.as_secs_f32().max(1e-3);
@@ -218,6 +243,10 @@ fn texel(cell: usize, x: f32, y: f32) -> (f32, f32) {
             (0.0, if body { 0.6 } else { 0.0 })
         };
     }
+    if cell == RED {
+        let light = inside(0.40, 0.10);
+        return (light, light);
+    }
     if cell == CHARGE {
         return (0.8, 1.0);
     }
@@ -228,15 +257,18 @@ fn texel(cell: usize, x: f32, y: f32) -> (f32, f32) {
     (0.0, 1.0 - inside(HOLES[cell - 1], 0.16))
 }
 
-fn picture() -> Vec<u8> {
+/// `blue_first`: the order of the channels.
+fn picture(blue_first: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity((CELL * CELL * CELLS * 4) as usize);
     let at = |i: u32| (i as f32 + 0.5) / CELL as f32 * 2.0 - 1.0;
     for y in 0..CELL {
         for x in 0..CELL * CELLS {
             let (light, cover) = texel((x / CELL) as usize, at(x % CELL), at(y));
-            // sRGB; grey needs no channel order.
+            // sRGB.
             let grey = (light.powf(1.0 / 2.2) * 255.0).round() as u8;
-            out.extend([grey, grey, grey, (cover * 255.0).round() as u8]);
+            let other = if (x / CELL) as usize == RED { grey / 6 } else { grey };
+            let [first, last] = if blue_first { [other, grey] } else { [grey, other] };
+            out.extend([first, other, last, (cover * 255.0).round() as u8]);
         }
     }
     out
@@ -260,6 +292,7 @@ impl Overlay {
     /// `host`'s handles are live and nothing else uses its queue meanwhile.
     pub unsafe fn new(session: &xr::Session<G>, host: &Host, format: u32) -> Result<Self, XrError> {
         let (width, height) = (CELL * CELLS, CELL);
+        let blue_first = matches!(vk::Format::from_raw(format as i32), vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM);
         let usage = xr::SwapchainUsageFlags::TRANSFER_DST | xr::SwapchainUsageFlags::COLOR_ATTACHMENT
             | xr::SwapchainUsageFlags::SAMPLED;
         let mut chain = swapchain::create_single_eye(session, format, width, height, usage)?;
@@ -267,7 +300,7 @@ impl Overlay {
         let index = chain.acquire_image().map_err(|r| XrError::from_call("xrAcquireSwapchainImage", r))?;
         chain.wait_image(xr::Duration::INFINITE).map_err(|r| XrError::from_call("xrWaitSwapchainImage", r))?;
         // SAFETY: by contract; the image is ours between the wait and the release.
-        let filled = unsafe { fill(host, vk::Image::from_raw(images[index as usize]), width, height, &picture()) };
+        let filled = unsafe { fill(host, vk::Image::from_raw(images[index as usize]), width, height, &picture(blue_first)) };
         chain.release_image().map_err(|r| XrError::from_call("xrReleaseSwapchainImage", r))?;
         filled.map_err(|r| XrError::VulkanSide { call: "overlay upload", vk_result: r.as_raw() })?;
         Ok(Self { chain })
@@ -315,10 +348,11 @@ impl Overlay {
 
     /// The layers to go over the title's picture now; the dot only `with_dot`, a lens has its own.
     pub fn layers<'a>(&'a self, local: &'a xr::Space, view: &'a xr::Space, with_dot: bool) -> Vec<xr::CompositionLayerQuad<'a, G>> {
-        let (dot, edge, black) = {
+        let (dot, red, edge, black) = {
             let marks = marks();
             let black = marks.black.and_then(|(at, back)| black_step(at.elapsed(), back));
-            (marks.dot.filter(|dot| with_dot && dot.mark == Mark::Dot && dot.at.elapsed() < STALE), marks.edge, black)
+            let dot = marks.dot.filter(|dot| with_dot && dot.at.elapsed() < STALE);
+            (dot.filter(|dot| dot.mark == Mark::Dot), dot, marks.edge, black)
         };
         let mut layers = Vec::new();
         if edge > 0.05 {
@@ -331,7 +365,16 @@ impl Overlay {
             ));
         }
         if let (Some(dot), Some(center)) = (dot, head::center()) {
-            layers.push(self.quad(0, local, dot_pose(&dot, &center), [dot.away * DOT_WIDE; 2]));
+            layers.push(self.quad(0, local, dot_pose(&dot, &center), [dot.away * DOT_WIDE * f32::from_bits(DOT_SIZE.load(std::sync::atomic::Ordering::Relaxed)); 2]));
+        }
+        let eye = match GLASS.load(Ordering::Relaxed) {
+            0 => None,
+            1 => Some(xr::EyeVisibility::LEFT),
+            2 => Some(xr::EyeVisibility::RIGHT),
+            _ => Some(xr::EyeVisibility::BOTH),
+        };
+        if let (Some(dot), Some(center), Some(eye)) = (red, head::center(), eye) {
+            layers.push(self.quad(RED, local, dot_pose(&dot, &center), [dot.away * RED_WIDE; 2]).eye_visibility(eye));
         }
         if let Some(step) = black {
             // The middle of the step's column: filtering reaches no neighbour.
@@ -516,7 +559,11 @@ mod tests {
                 (0.0, (0.0, 1.0))
             );
         }
-        assert_eq!(picture().len(), (CELL * CELLS * CELL * 4) as usize);
+        let [blue_first, red_first] = [true, false].map(picture);
+        assert_eq!(blue_first.len(), (CELL * CELLS * CELL * 4) as usize);
+        let middle = |cell: usize| ((CELL / 2 * CELL * CELLS + cell as u32 * CELL + CELL / 2) * 4) as usize;
+        assert_eq!((&blue_first[middle(RED)..][..4], &red_first[middle(RED)..][..4]), (&[42, 42, 255, 255][..], &[255, 42, 42, 255][..]));
+        assert_eq!(blue_first[middle(0)..][..4], [255; 4]);
     }
 
     #[test]

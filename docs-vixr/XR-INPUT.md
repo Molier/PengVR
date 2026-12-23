@@ -15,7 +15,7 @@ Everything is off by default. What was measured is under [Checked](#checked).
 | `turn_speed_deg` | 120 | smooth turning at full stick, degrees a second |
 | `turn_shade` | 0 | how dark the edge gets while turning smoothly, 0 to 1 |
 | `walk_by_head` | true | left stick ahead walks where the head looks, not where the gun points |
-| `aim_dot` | false | a small dot where the title aims, in place of its crosshair; none with the gun at an eye |
+| `aim_dot` | false | a small dot where the title aims, in place of its crosshair; a third as large while the title aims, less by its zoom, and gone as an eye comes to the sights |
 | `aim_steady` | 1 | takes the tremor out of the gun hand, 0 to 3 |
 | `aim_lock` | true | steadier the more the title zooms |
 | `scope_lens` | true | a scope's picture is a lens in the 3D world |
@@ -23,6 +23,9 @@ Everything is off by default. What was measured is under [Checked](#checked).
 | `barrel_rounds` | true | the player's rounds leave the drawn gun along its barrel |
 | `scope_world_hz` | 3 | how often that world is drawn again; 0 only when the head moves |
 | `aim_pitch_deg` | 0 | tilts the gun against the controller |
+| `aim_yaw_deg` | 0 | turns it sideways, positive to the left; "Fit the gun to my hand" in the VR tab measures both |
+| `aim_help` | 0.5 | how much slower than the hand the gun goes near someone who fights the player, 0 to 0.9; never more than 1.5 degrees off the hand |
+| `aim_help_all` | false | also near people who do not |
 | `two_handed` | true | gripping with the other hand turns a long gun and steadies a pistol |
 | `wheel_by_hand` | false | with a wheel open, the gun hand moved 10 cm points at a slot |
 | `holsters` | false | gripping at hip or shoulder: short takes the gun out or away, held opens the wheel |

@@ -110,6 +110,15 @@ impl Blink {
 
     /// Call once a frame; returns [`Self::fade`].
     pub fn observe(&mut self, s: &BlinkSample, dt: f32) -> f32 {
+        // The title drops the vehicle flag while a menu is open. Neither that
+        // change nor restoring it on return is a change of seat.
+        if !s.in_play || s.scripted {
+            *self = Self {
+                quiet: if s.in_play { AFTER_SCRIPTED_S } else { AFTER_LOAD_S },
+                ..Self::default()
+            };
+            return 0.0;
+        }
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.expect = (self.expect - dt).max(0.0);
         self.seat_hold = (self.seat_hold - dt).max(0.0);
@@ -147,19 +156,10 @@ impl Blink {
                 self.rates = [0.0; 4];
             }
         }
-        // A scripted camera is shown calmly on its own screen: whatever was closed opens.
-        if s.scripted {
-            self.quiet = self.quiet.max(AFTER_SCRIPTED_S);
-            (self.closed_for, self.seat_hold, self.covering_seat) = (None, 0.0, false);
-            why = false;
-        }
         if s.held {
             self.quiet = self.quiet.max(AFTER_HELD_S);
         }
-        if !s.in_play {
-            self.quiet = self.quiet.max(AFTER_LOAD_S);
-        }
-        let watch = !s.scripted && !s.held && self.quiet <= 0.0 && (!s.in_vehicle || expecting) && s.in_play;
+        let watch = !s.held && self.quiet <= 0.0 && (!s.in_vehicle || expecting);
         let right_rest = s.turn_stick_x.abs() < STICK_REST && !s.snapping;
         let left_rest = s.move_stick[0].hypot(s.move_stick[1]) < STICK_REST;
         let (yaw_line, pitch_line, speed_line) = if expecting { EXPECT } else { (YAW_DPS, PITCH_DPS, REST_MPS) };
@@ -278,6 +278,19 @@ mod tests {
         assert_eq!(b.fade(), 0.0);
         drive(&mut b, 2.0);
         assert_eq!(b.fade(), 0.0);
+    }
+
+    #[test]
+    fn a_menu_is_not_getting_out_and_back_into_a_car() {
+        let driving = BlinkSample { in_vehicle: true, ..standing() };
+        let mut b = settled(&driving);
+        assert_eq!(b.observe(&BlinkSample::default(), DT), 0.0);
+        assert_eq!(b.observe(&driving, DT), 0.0);
+        assert!(!b.closed());
+        b.observe(&standing(), DT);
+        assert!(b.closed());
+        assert_eq!(b.observe(&BlinkSample { scripted: true, ..standing() }, DT), 0.0);
+        assert!(!b.closed());
     }
 
     #[test]

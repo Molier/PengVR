@@ -77,6 +77,9 @@ impl Second {
             return Err("the motion vectors are the output's size".into());
         }
         let f = |i: usize| f32::from_bits(settings[i]);
+        if xr_inset::theatre(f(5), f(6)) {
+            return Ok(None);
+        }
         let (render, picture, fov_y) = (title.render_size, title.upscale_size, f(7));
         let wanted = pengvin_loader::settings::settings();
         // A scene's narrow lens is fine as it is. The context stays for the picture after it: making one takes a frame.

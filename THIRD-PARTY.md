@@ -760,6 +760,10 @@ nothing else of that game, no code, text or asset, is here. That finger's rule, 
 vilaherba-design's gta6-vr, `vivr/src/fingers.rs` (GPL-3.0), written anew.
 How long each class of gun is smoothed (`crates/vixr-core/src/motion/gun_hold.rs`) and when an eye counts as behind the
 sights (`crates/vixr-core/src/interact/ads.rs`) are numbers of CircuitLord's Titanfall 2 VR, a closed mod: no code, text or file of it is here.
+How the gun sticks a little to people (`crates/vixr-core/src/motion/aim_help.rs`) goes by the rules and numbers of Valve's
+source-sdk-2013 (<https://github.com/ValveSoftware/source-sdk-2013>, commit `20709ee`, SOURCE 1 SDK LICENSE),
+`src/game/server/player.cpp` (`GetAutoaimScore`, `AutoaimDeflection`, `autoaim_max_dist`, `autoaim_max_deflect`) and `baseentity.cpp`
+(`GetAutoAimRadius`): behaviour and numbers, no code of it is copied.
 
 ## VI-XR background plate (`crates/pengvin-gpu/src/external/plate.comp`, `crates/vixr-core/src/stereo/plate.rs`)
 
@@ -839,3 +843,11 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+### Scripted camera selection
+
+The gameplay and dominant camera director offsets and their comparison in
+`apps/pengvin/src/vr_camera.rs` follow Amusingdock25's
+[larp-roomscale-vr](https://github.com/Amusingdock25/larp-roomscale-vr)
+(`crates/larp-hle/src/vehicle.rs`, `cinematic_camera_active_in`, GPL-3.0).
+The checked reads, frame tagging and presentation are VI-XR's.

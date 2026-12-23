@@ -10,6 +10,8 @@ use pengvin_loader::settings;
 use pengvin_xr::input::{self, LEFT, RIGHT};
 use pengvin_xr::head;
 use vixr_core::comfort::body::{self, Body, Fitted, Why};
+use vixr_core::motion::aim_help;
+use vixr_core::stereo::orient::qrot;
 
 const WAIT: Duration = Duration::from_secs(4);
 const MEASURE: Duration = Duration::from_secs(1);
@@ -28,6 +30,22 @@ struct Run {
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
 static CHARACTER: Mutex<Body> = Mutex::new(Body { eyes: 0.0, arm: 0.0 });
 static KEEP: OnceLock<fn(Fitted)> = OnceLock::new();
+static KEEP_GUN: OnceLock<fn([f32; 2])> = OnceLock::new();
+
+/// `[vr] aim_pitch_deg` and `aim_yaw_deg` from how the wearer holds a gun with the eyes closed.
+#[derive(Default)]
+struct Gun {
+    asked: Option<Instant>,
+    ticks: u64,
+    holds: Vec<[f32; 2]>,
+    said: String,
+}
+
+static GUN: Mutex<Option<Gun>> = Mutex::new(None);
+
+fn gun<R>(with: impl FnOnce(&mut Gun) -> R) -> R {
+    with(GUN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+}
 
 fn run<R>(with: impl FnOnce(&mut Run) -> R) -> R {
     with(RUN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
@@ -50,6 +68,91 @@ pub fn character(eyes: Option<f32>, arm: Option<f32>) {
     }
 }
 
+/// As [`keep`], for the gun's pitch and yaw in the hand.
+pub fn keep_gun(with: fn([f32; 2])) {
+    let _ = KEEP_GUN.set(with);
+}
+
+pub fn start_gun() {
+    tracing::info!("vr.calibrate: the gun's hold asked for");
+    gun(|g| *g = Gun { asked: Some(Instant::now()), said: "Close your eyes and aim straight ahead.".into(), ..Gun::default() });
+}
+
+pub fn said_gun() -> String {
+    gun(|g| g.said.clone())
+}
+
+/// The mean of the holds, when the hand was still and the hold a natural one.
+fn natural(holds: &[[f32; 2]]) -> Result<[f32; 2], &'static str> {
+    if holds.len() < 5 {
+        return Err("The gun hand's controller must be awake and in sight, and point ahead.");
+    }
+    let mean: [f32; 2] = std::array::from_fn(|i| holds.iter().map(|h| h[i]).sum::<f32>() / holds.len() as f32);
+    if holds.iter().any(|h| (h[0] - mean[0]).hypot(h[1] - mean[1]) > 6.0) {
+        return Err("Hold still after the last tick.");
+    }
+    Ok(mean.map(|deg| (deg * 2.0).round() / 2.0))
+}
+
+fn tick_gun() {
+    let Some((since, tick)) = gun(|g| {
+        let since = g.asked?.elapsed();
+        let tick = since.as_secs() > g.ticks && since < WAIT;
+        g.ticks = since.as_secs();
+        Some((since, tick))
+    }) else {
+        return;
+    };
+    let play = settings::settings().vr_play;
+    let side = if play.left_handed { LEFT } else { RIGHT };
+    if tick {
+        input::pulse(side, 0.3, 120.0, Duration::from_millis(40));
+    }
+    if since < WAIT {
+        return;
+    }
+    if since < WAIT + MEASURE {
+        if let Some(seen) = head::sample(true)
+            && let Some(hand) = input::hands_at(&seen)[side]
+        {
+            // Straight ahead is level, where the face points, and as high as the eyes; the gun is a little lower.
+            const AWAY: f32 = 10.0;
+            let ahead = qrot(seen.recentred.orientation, [0.0, 0.0, -1.0]);
+            let level = ahead[0].hypot(ahead[2]);
+            if level > 0.3 {
+                let eyes = seen.recentred.position;
+                let mark = [eyes[0] + ahead[0] / level * AWAY, eyes[1], eyes[2] + ahead[2] / level * AWAY];
+                let way = std::array::from_fn(|i| mark[i] - hand.grip.position[i]);
+                if let Some(hold) = aim_help::hold_of(hand.aim.orientation, way) {
+                    gun(|g| g.holds.push(hold));
+                }
+            }
+        }
+        return;
+    }
+    let holds = gun(|g| {
+        g.asked = None;
+        std::mem::take(&mut g.holds)
+    });
+    let found = natural(&holds);
+    tracing::info!(count = holds.len(), ?found, was = ?[play.aim_pitch_deg, play.aim_yaw_deg], "vr.calibrate: the gun's hold");
+    let said = match found {
+        Ok([pitch, yaw]) => {
+            settings::change(|s| (s.vr_play.aim_pitch_deg, s.vr_play.aim_yaw_deg) = (pitch, yaw));
+            if let Some(keep) = KEEP_GUN.get() {
+                keep([pitch, yaw]);
+            }
+            input::pulse(side, 0.8, 180.0, Duration::from_millis(350));
+            format!("Done. The gun is turned {pitch:.1} degrees up and {yaw:.1} to the left in your hand.")
+        }
+        Err(why) => {
+            input::pulse(side, 0.5, 50.0, Duration::from_millis(120));
+            format!("Not measured. {why}")
+        }
+    };
+    gun(|g| g.said = said);
+}
+
 pub fn start() {
     let character = *CHARACTER.lock().unwrap_or_else(|e| e.into_inner());
     tracing::info!(?character, "vr.calibrate: asked for");
@@ -69,6 +172,7 @@ fn both(level: f32, hz: f32, ms: u64) {
 
 /// Once an input poll, menus included.
 pub(crate) fn tick() {
+    tick_gun();
     let Some((since, tick)) = run(|r| {
         let since = r.asked?.elapsed();
         let tick = since.as_secs() > r.ticks && since < WAIT;
@@ -133,4 +237,16 @@ pub(crate) fn tick() {
         }
     };
     run(|r| r.said = said);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_still_hand_gives_its_hold_in_half_degrees_and_a_moving_one_none() {
+        assert_eq!(natural(&[[-14.8, 2.1], [-15.2, 1.9], [-15.0, 2.0], [-15.1, 2.0], [-14.9, 2.0]]), Ok([-15.0, 2.0]));
+        assert!(natural(&[[-15.0, 2.0]; 4]).is_err());
+        assert!(natural(&[[-25.0, 2.0], [-5.0, 2.0], [-15.0, 2.0], [-15.0, 2.0], [-15.0, 2.0]]).is_err());
+    }
 }

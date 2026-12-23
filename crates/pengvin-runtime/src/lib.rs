@@ -9,4 +9,5 @@ pub mod flight_check;
 mod geometry_probe;
 pub mod presence;
 mod vehicle_seat;
+pub mod vr_people;
 pub use route::tour::{TourPad, tour_pad, tour_stick};

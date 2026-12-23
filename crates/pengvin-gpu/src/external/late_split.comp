@@ -58,7 +58,9 @@ const uint SBS = 16u;
 const uint EDGE = 32u; // the picture ends inside the eye's: over a soft edge
 const float EDGE_SHARE = 0.025; // of the picture's height
 const uint LENS = 64u;
-const uint NEAR = 128u; // the depth is near_pack.comp's: near things apart (x, y, z), and the rest without them (w)
+const uint PANEL_UI = 128u;
+const uint UI_SRGB_VIEW = 256u;
+const uint NEAR = 512u; // the depth is near_pack.comp's: near things apart (x, y, z), and the rest without them (w)
 const float STEP = 1.0;
 const int SLIVER = 3;
 const float SPREAD = 0.75;
@@ -635,7 +637,39 @@ void find_reach(vec2 scale, bool again) {
     }
 }
 
+// Match the SDR presenter's premultiplied blend in display encoding.
+// "plate" holds the title UI for a screen, never a depth history.
+vec3 encode_srgb(vec3 c) {
+    return mix(1.055 * pow(max(c, vec3(0)), vec3(1.0 / 2.4)) - 0.055, 12.92 * c, lessThanEqual(c, vec3(0.0031308)));
+}
+
+vec4 screen_colour(ivec2 p, vec3 colour_in) {
+    vec3 base = linear_colour(colour_in);
+    if ((pc.mark & PANEL_UI) == 0u) return vec4(base, 1.0);
+    vec2 uv = ((vec2(p) + 0.5) / vec2(OUT_SIZE) - pc.box_at) * pc.box_scale;
+    if (any(lessThan(uv, vec2(0))) || any(greaterThanEqual(uv, vec2(1)))) return vec4(base, 1.0);
+    ivec2 size = textureSize(plate, 0);
+    vec2 at = uv * vec2(size);
+    vec4 ui = all(equal(size, ivec2(OUT_SIZE))) && all(equal(pc.box_scale, vec2(1)))
+        ? texelFetch(plate, ivec2(at), 0) : resample(plate, ivec2(0), size, at);
+    vec3 encoded = (pc.mark & UI_SRGB_VIEW) != 0u ? encode_srgb(ui.rgb) : ui.rgb;
+    vec3 combined = encoded + (1.0 - ui.a) * (pc.transfer == 1u ? colour_in : encode_srgb(base));
+    return vec4(mix(pow((combined + 0.055) / 1.055, vec3(2.4)), combined / 12.92,
+                    lessThanEqual(combined, vec3(0.04045))), 1.0);
+}
+
 void main() {
+    // Uniform branch before workgroup barriers. Native flat pictures need
+    // one exact read per plane, no depth gathers or reconstruction filter.
+    if (pc.max_px == 0u && pc.transfer != 0u && (pc.mark & LENS) == 0u) {
+        ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+        if (all(lessThan(pos, ivec2(OUT_SIZE)))) {
+            vec4 source = all(equal(SOURCE_SIZE, OUT_SIZE)) ? texel(pos)
+                : resample(colour, ORIGIN, ivec2(SOURCE_SIZE), (vec2(pos) + 0.5) * vec2(SOURCE_SIZE) / vec2(OUT_SIZE));
+            imageStore(dst, pos, screen_colour(pos, source.rgb));
+        }
+        return;
+    }
     if (gl_LocalInvocationIndex == 0u) {
         reach = 0u;
         least_shift = 0xffffffffu;
@@ -740,7 +774,7 @@ void main() {
     }
     c = mix(c, near, near_cover);
     if (pc.transfer != 0u) {
-        c = vec4(light * linear_colour(c.rgb), 1.0);
+        c = (pc.mark & PANEL_UI) != 0u ? screen_colour(p, c.rgb) : vec4(light * linear_colour(c.rgb), 1.0);
     }
     if ((pc.mark & DEPTH) != 0u) {
         float shift = shifts(texelFetch(depth, clamp(ivec2(floor(vec2(parts[parts[1].weight > parts[0].weight ? 1 : 0].place, from.y))), ivec2(0), ivec2(DEPTH_SIZE) - 1), 0).xxxx).x;
