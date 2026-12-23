@@ -49,7 +49,7 @@
 # late_split_holes = "remember"  # "fill" (background beside a hole), "remember" (what earlier frames showed there; with openxr and head_pose), "mark" (magenta, for counting holes) or "mark_unknown"; default: "fill"
 # late_split_fill = "mirror"     # what is made up where nothing is known: "smear" (the background beside it drawn out along the rows) or "mirror" (continued with its own detail); default: "smear"
 # look_beside_mm = 42            # with late_split_holes = "remember" and head_pose: the title's camera steps this far right and left in turn, to see behind near things while standing still; default: 0, off
-# eye_density = 27.5            # with openxr: pixels a degree in the eyes' pictures straight ahead; SteamVR streams the part looked at from them pixel for pixel; 0: the size the headset asks for; default: 0
+# eye_density = 27.5            # with openxr: pixels a degree in the eyes' pictures straight ahead; SteamVR streams the part looked at from them pixel for pixel; 0: the size the headset asks for; default: 27.5
 # eye_compare_s = 5              # shows the size the headset asks for and eye_density in turn, seconds each; default: 0, always eye_density
 # view_deg = 90                  # with openxr: how much of the headset's height is drawn, degrees; the same pixels over less, so all of it is sharper; 0: all of it; default: 90
 # test_lens = true               # tests without a headset only: the eyes of a Steam Frame, whatever the runtime says; default: false

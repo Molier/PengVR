@@ -37,9 +37,9 @@ use vixr_core::comfort::idle_keepalive::{IdleKeepalive, KeepaliveConfig, Sample 
 use vixr_core::comfort::scale::Fit;
 use vixr_core::comfort::turn::vignette_amount;
 pub use vixr_core::interact::bindings::{self, Bindings};
-use vixr_core::interact::ads::{self, AdsState, SightType};
+use vixr_core::interact::ads::{self, EyeGate};
 use vixr_core::interact::bindings::{Binder, CONTROLS, LEFT_GRIP, LEFT_TRIGGER, Latch, Mode};
-use vixr_core::interact::gesture::{Crouch, Magazine, Swing};
+use vixr_core::interact::gesture::{Crouch, Magazine, Swing, over_the_shoulder};
 use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_S};
 use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
 use vixr_core::motion::gun_hold::{self, GunHold, Shake};
@@ -100,6 +100,12 @@ struct State {
     long: bool,
     /// How many times larger than play the title draws what is aimed at.
     zoom: f32,
+    /// And the way up from it.
+    bore_up: [f32; 3],
+    /// A finger rests on the gun hand's trigger.
+    touched: bool,
+    /// The drawn gun's barrel: when, the head it is told from, the muzzle from that, the way.
+    bore: Option<(Instant, [f32; 3], [f32; 3], [f32; 3])>,
     /// Whether the gun hand is seen to hold something; `armed` also says yes to empty hands.
     holds: Option<bool>,
     motors: [f32; 2],
@@ -140,8 +146,10 @@ struct Pad {
     swings: [Swing; 2],
     magazine: Magazine,
     /// The gun is at an eye.
-    sights: AdsState,
+    sights: EyeGate,
     sights_at: f32,
+    /// How far the eye is beside the sights' line and behind the hand (cm), and off the barrel's way (degrees); for the log.
+    to_sights: [f32; 3],
     /// When the title's reload button was sent last.
     reload_at: Option<Instant>,
     aims_since: Option<Instant>,
@@ -404,10 +412,12 @@ pub fn aiming() -> bool {
     state(|s| s.pad.sights.active || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD))
 }
 
-/// Whether it has been made to for long enough to stand so.
+/// Whether it has been made to for long enough to stand so. By its aim button: a gun's trigger half pulled does not make
+/// the character take the gun as it aims it.
 pub fn stands_aiming() -> bool {
-    let aims = aiming();
+    let Some(play) = asked() else { return false };
     state(|s| {
+        let aims = s.pad.sights.active || s.triggers[sides(&play).1] > LT_AIM_THRESHOLD;
         let since = if aims { s.pad.aims_since.get_or_insert_with(Instant::now).elapsed() } else { Default::default() };
         if !aims {
             s.pad.aims_since = None;
@@ -429,6 +439,16 @@ pub fn holds(held: Option<bool>) {
 /// Whether the title was sent its reload button within `lately`: by the wearer's own or a magazine put in.
 pub fn reload_asked(lately: std::time::Duration) -> bool {
     state(|s| s.pad.reload_at.is_some_and(|at| at.elapsed() < lately))
+}
+
+/// The gun hand's trigger finger: whether it is on the trigger, and how far that is pulled. On it where the controllers
+/// do not feel fingers.
+pub fn trigger_finger() -> (bool, f32) {
+    let Some(play) = asked() else { return (true, 0.0) };
+    state(|s| {
+        let pull = s.triggers[sides(&play).0];
+        (!s.feels || s.touched || pull > 0.02, pull)
+    })
 }
 
 /// Whether the other hand's grip is held for the gun, and not for a magazine.
@@ -459,6 +479,12 @@ pub fn gun() -> Option<Hand> {
 /// The title aims what is in the hand with the other hand well ahead on it.
 pub fn long_gun(long: bool) {
     state(|s| s.long = long);
+}
+
+/// The drawn gun's barrel: `from` its muzzle to `head` (the room's metres, from the recentred origin) `way` along it and `up`
+/// from it, in the room's axes and the title's metres.
+pub fn bore(head: [f32; 3], from: [f32; 3], way: [f32; 3], up: [f32; 3]) {
+    state(|s| (s.bore, s.bore_up) = (Some((Instant::now(), head, from, way)), up));
 }
 
 /// The title gave its play camera this vertical view angle (degrees), before ours went over it.
@@ -519,7 +545,13 @@ pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
             };
             // The same direction and place, in the room's metres.
             let fit = fit();
-            overlay::aim([wrap(camera[0] - body), camera[1]], fit.into_room(s.eye), overlay::reach().unwrap_or(AIM_DIST_M) * fit.world_scale, mark);
+            let reach = overlay::reach().unwrap_or(AIM_DIST_M);
+            let line = s.bore.filter(|(at, ..)| at.elapsed() < LIVE && play.barrel_rounds && s.zoom < 1.5);
+            match line.and_then(|(_, head, from, way)| Some((head, steer::angles(steer::along(from, way, reach)?)?))) {
+                // Where the rounds go: they leave the drawn muzzle, and the title's own aim meets their line at one distance only.
+                Some((head, look)) => overlay::aim(look, head, reach * fit.world_scale, mark),
+                None => overlay::aim([wrap(camera[0] - body), camera[1]], fit.into_room(s.eye), reach * fit.world_scale, mark),
+            }
         } else {
             overlay::no_aim();
         }
@@ -553,13 +585,15 @@ pub fn pad() -> Option<ControllerState> {
         [None; 2]
     };
     let shown = |level: &f32| mode == Mode::Menu || mode == Mode::Wheel || *level < LOW;
+    overlay::set_lens_away(play.scope_away_m);
     overlay::batteries(batteries.map(|b| b.map(|b| b.level).filter(shown)));
     let (shaped, motors, both) = state(|s| {
         let (gun, _) = sides(&play);
         s.triggers = raw.triggers;
         s.grips = std::array::from_fn(|i| s.pad.grips[i].step(raw.squeezes[i]));
         s.feels = raw.feels;
-        if raw.touches & (button::LEFT_TRIGGER << gun) != 0 || raw.triggers[gun] > 0.05 {
+        s.touched = raw.touches & (button::LEFT_TRIGGER << gun) != 0;
+        if s.touched || raw.triggers[gun] > 0.05 {
             s.ready = Some(Instant::now());
         }
         let pulled = s.pulls(&play, &raw, gun);
@@ -847,7 +881,12 @@ impl State {
             (std::array::from_fn(|i| other.grip.position[i] - gun.grip.position[i]), turn([0.0, 0.0, -1.0]), turn([0.0, -1.0, 0.0]))
         });
         let had = self.pad.magazine.in_hand();
-        if self.pad.magazine.step(pair, self.grips[other], now) {
+        let over = hands[other].zip(head).is_some_and(|(hand, head)| {
+            let [x, y, z] = std::array::from_fn(|i| hand.grip.position[i] - head[i]);
+            let out = if other == RIGHT { 1.0 } else { -1.0 };
+            over_the_shoulder([(x * c - z * s) * out, y, -x * s - z * c])
+        });
+        if self.pad.magazine.step(pair, over, self.grips[other], now) {
             tracing::info!("vr.play: a magazine goes in");
             if play.hand_haptics {
                 self.pad.hand_feel.send(true, other, Cue::Pull, 0.0, 0.0, 160.0, now);
@@ -883,17 +922,30 @@ impl State {
             let trim = play.aim_pitch_deg.to_radians() * 0.5;
             let q = qmul(hand.aim.orientation, [trim.sin(), 0.0, 0.0, trim.cos()]);
             let eyes = (head.position, qrot(head.orientation, [1.0, 0.0, 0.0]));
-            ads::eye_to_sights(eyes, 0.064, usual, hand.aim.position, qrot(q, [0.0, 0.0, -1.0]), qrot(q, [0.0, 1.0, 0.0]))
+            let (ahead, looks) = (qrot(q, [0.0, 0.0, -1.0]), qrot(head.orientation, [0.0, 0.0, -1.0]));
+            let facing = (0..3).map(|i| ahead[i] * looks[i]).sum::<f32>().clamp(-1.0, 1.0).acos().to_degrees();
+            let up = qrot(q, [0.0, 1.0, 0.0]);
+            let drawn = self.bore.filter(|(at, ..)| at.elapsed() < LIVE).map(|(_, head, from, way)| {
+                // Beside the hand on the drawn barrel's line, and up to the sights.
+                let muzzle = fit().into_room(from);
+                let muzzle: [f32; 3] = std::array::from_fn(|i| head[i] + muzzle[i]);
+                let back = (0..3).map(|i| (hand.aim.position[i] - muzzle[i]) * way[i]).sum::<f32>();
+                let over = ads::SIGHTS_OVER_BORE_M[usize::from(self.long)];
+                (std::array::from_fn(|i| muzzle[i] + way[i] * back + self.bore_up[i] * over), way)
+            });
+            let (sights, ahead) = drawn.unwrap_or_else(|| (std::array::from_fn(|i| hand.aim.position[i] + up[i] * ads::SIGHTS_OVER_M), ahead));
+            Some((ads::eye_to_sights(eyes, 0.064, usual, sights, ahead)?, facing))
         });
         let was = self.pad.sights.active;
-        let (beside, behind, side) = at.unwrap_or((f32::INFINITY, f32::INFINITY, 0.0));
-        let kind = if at.is_some() { SightType::Iron } else { SightType::None };
-        let at_eye = self.pad.sights.update(beside, behind, kind, dt);
+        let ((beside, behind, side), facing) = at.unwrap_or(((f32::INFINITY, f32::INFINITY, 0.0), 180.0));
+        self.pad.to_sights = [beside * 100.0, behind * 100.0, facing];
+        let keeps = if self.zoom > 1.5 { ads::RELEASE_HOLD_S } else { 0.0 };
+        let at_eye = self.pad.sights.step(at.map(|_| (beside, behind, facing)), keeps, dt);
         if at_eye && !was && self.pad.eye_share <= 0.0 {
             self.pad.eye_side = side;
         }
         if at_eye != was {
-            tracing::info!(at_eye, beside, behind, side, "vr.play: the gun at the eye");
+            tracing::info!(at_eye, beside, behind, facing, side, "vr.play: the gun at the eye");
         }
         at_eye
     }
@@ -1007,14 +1059,14 @@ fn report() {
             let stats = std::mem::replace(&mut s.stats, Stats { since: Some(Instant::now()), ..Stats::default() });
             s.stats.asked = stats.asked;
             let ready = s.ready.is_some_and(|at| at.elapsed() < READY);
-            (stats, s.steer, s.look, s.head_yaw, s.armed, ready, s.grips)
+            (stats, s.steer, s.look, s.head_yaw, s.armed, ready, s.grips, s.pad.to_sights)
         })
     }) else {
         return;
     };
-    let (stats, steer, look, head_yaw, armed, ready, grips) = line;
+    let (stats, steer, look, head_yaw, armed, ready, grips, sights) = line;
     let deg = |a: [f32; 2]| a.map(f32::to_degrees);
-    tracing::info!(looks = stats.looks, nudges = stats.nudges, led = stats.led, locked = stats.locked, lead = ?steer.lead(), armed, ready, ?grips,
+    tracing::info!(looks = stats.looks, nudges = stats.nudges, led = stats.led, locked = stats.locked, lead = ?steer.lead(), armed, ready, ?grips, ?sights,
         first_person = ?first_person::shown(), vehicle = turn::in_vehicle(), body_deg = ?steer.base().map(f32::to_degrees),
         head_yaw_deg = head_yaw.to_degrees(), hand_deg = ?stats.hand.map(deg), look_deg = ?deg(look),
         camera_deg = ?deg(stats.camera), miss_deg = stats.miss / stats.led.max(1) as f32, miss_max_deg = stats.miss_max,
