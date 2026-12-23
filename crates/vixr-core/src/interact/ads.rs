@@ -208,9 +208,10 @@ impl EyeGate {
 /// How far the sights of a held gun are over the line of the controller, metres: a guess for all guns, for want of the
 /// drawn one's barrel.
 pub const SIGHTS_OVER_M: f32 = 0.06;
-/// How far they are over the barrel's line: a pistol's, a long gun's. Measured on one of each in the title, by the height at
-/// which front and rear sight line up.
-pub const SIGHTS_OVER_BORE_M: [f32; 2] = [0.013, 0.068];
+/// How far they are over the barrel's line: a pistol's iron ones and its red-dot sight's glass, a long gun's. The iron ones
+/// measured on one of each in the title, by the height at which front and rear sight line up; the glass by its middle
+/// in the picture.
+pub const SIGHTS_OVER_BORE_M: [[f32; 2]; 2] = [[0.013, 0.048], [0.068; 2]];
 
 /// By how much nearer the other eye has to be than the usual one, metres: a gun raised between them is meant for that.
 /// In an owner's log 3 of 16 raises went to the other eye, each a step of the picture to the side.
@@ -235,6 +236,21 @@ pub fn eye_to_sights(head: ([f32; 3], [f32; 3]), ipd_m: f32, usual: f32, sights:
             let far = |(beside, _, side): &(f32, f32, f32)| beside + if side * usual < 0.0 { OTHER_EYE_M } else { 0.0 };
             far(a).total_cmp(&far(b))
         })
+}
+
+/// How far from the middle of a red-dot sight's glass an eye still sees the dot, metres: the dot stands far away on the
+/// sight's line, so an eye sees it where that line, moved to the eye, goes through the glass. Half the glass.
+pub const GLASS_M: f32 = 0.011;
+
+/// Which eyes (left, right) are behind the glass whose middle is `glass`, on a gun that points `ahead`; `head` and
+/// `ipd_m` as for [`eye_to_sights`].
+pub fn behind_glass((between, right): ([f32; 3], [f32; 3]), ipd_m: f32, glass: [f32; 3], ahead: [f32; 3]) -> [bool; 2] {
+    let dot = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+    [-0.5, 0.5].map(|side| {
+        let to: [f32; 3] = std::array::from_fn(|i| glass[i] - between[i] - right[i] * side * ipd_m);
+        let behind = dot(to, ahead);
+        behind > 0.0 && dot(to, to) - behind * behind < GLASS_M * GLASS_M
+    })
 }
 
 /// Choose which eye to use for scope rendering.
@@ -651,5 +667,15 @@ mod tests {
             3.0,
             1e-6
         ));
+    }
+
+    #[test]
+    fn only_an_eye_behind_the_glass_sees_its_dot() {
+        let head = ([0.0; 3], [1.0, 0.0, 0.0]);
+        let ahead = [0.0, 0.0, -1.0];
+        let at = |x: f32, y: f32| behind_glass(head, 0.064, [x, y, -0.5], ahead);
+        assert_eq!((at(0.032, 0.0), at(-0.032, 0.0), at(0.0, 0.0)), ([false, true], [true, false], [false, false]));
+        assert_eq!((at(0.032, 0.010), at(0.032, 0.012)), ([false, true], [false, false]));
+        assert_eq!(behind_glass(head, 0.064, [0.032, 0.0, 0.5], ahead), [false, false]);
     }
 }

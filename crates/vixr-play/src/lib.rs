@@ -154,6 +154,8 @@ struct Pad {
     sights_at: f32,
     /// How far the eye is beside the sights' line and behind the hand (cm), and off the barrel's way (degrees); for the log.
     to_sights: [f32; 3],
+    /// Which eyes are behind the glass a pistol's red-dot sight has.
+    glass: [bool; 2],
     /// When the title's reload button was sent last.
     reload_at: Option<Instant>,
     aims_since: Option<Instant>,
@@ -588,8 +590,10 @@ pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
             let aims = s.triggers[sides(&play).1] > LT_AIM_THRESHOLD;
             let size = mark_size(aims, s.zoom, s.pad.to_sights[0]);
             overlay::dot_size(size);
+            // An eye behind a red-dot sight's glass sees that sight's own dot there, which the title does not draw.
+            overlay::glass(if s.holds.unwrap_or(s.armed) && s.zoom < 1.5 { s.pad.glass } else { [false; 2] });
             let mark = match () {
-                () if size <= 0.0 || s.pad.sights.active || !s.holds.unwrap_or(s.armed) => overlay::Mark::Sights,
+                () if size <= 0.0 || s.pad.sights.active || s.pad.glass != [false; 2] || !s.holds.unwrap_or(s.armed) => overlay::Mark::Sights,
                 () if play.aim_dot => overlay::Mark::Dot,
                 () => overlay::Mark::Title,
             };
@@ -984,6 +988,7 @@ impl State {
             0.0 => sides(play).0 as f32 - 0.5,
             side => side,
         };
+        let mut glass = [false; 2];
         let at = hand.zip(head).filter(|_| held).and_then(|(hand, head)| {
             let trim = play.aim_pitch_deg.to_radians() * 0.5;
             let q = qmul(hand.aim.orientation, [trim.sin(), 0.0, 0.0, trim.cos()]);
@@ -996,14 +1001,17 @@ impl State {
                 let muzzle = fit().into_room(from);
                 let muzzle: [f32; 3] = std::array::from_fn(|i| head[i] + muzzle[i]);
                 let back = (0..3).map(|i| (hand.aim.position[i] - muzzle[i]) * way[i]).sum::<f32>();
-                let over = ads::SIGHTS_OVER_BORE_M[usize::from(self.long)];
-                (std::array::from_fn(|i| muzzle[i] + way[i] * back + self.bore_up[i] * over), way)
+                // The iron ones or an optic's glass, whichever the eye is behind.
+                (ads::SIGHTS_OVER_BORE_M[usize::from(self.long)].map(|over| std::array::from_fn(|i| muzzle[i] + way[i] * back + self.bore_up[i] * over)), way)
             });
-            let (sights, ahead) = drawn.unwrap_or_else(|| (std::array::from_fn(|i| hand.aim.position[i] + up[i] * ads::SIGHTS_OVER_M), ahead));
-            Some((ads::eye_to_sights(eyes, 0.064, usual, sights, ahead)?, facing))
+            let (sights, ahead) = drawn.unwrap_or_else(|| ([std::array::from_fn(|i| hand.aim.position[i] + up[i] * ads::SIGHTS_OVER_M); 2], ahead));
+            let seen = sights.into_iter().filter_map(|sights| ads::eye_to_sights(eyes, 0.064, usual, sights, ahead));
+            glass = if self.long { [false; 2] } else { ads::behind_glass(eyes, 0.064, sights[1], ahead) };
+            Some((seen.min_by(|a, b| a.0.total_cmp(&b.0))?, facing))
         });
         let was = self.pad.sights.active;
         let ((beside, behind, side), facing) = at.unwrap_or(((f32::INFINITY, f32::INFINITY, 0.0), 180.0));
+        self.pad.glass = if self.bore.is_some_and(|(at, ..)| at.elapsed() < LIVE) { glass } else { [false; 2] };
         self.pad.to_sights = [beside * 100.0, behind * 100.0, facing];
         let keeps = if self.zoom > 1.5 { ads::RELEASE_HOLD_S } else { 0.0 };
         let at_eye = self.pad.sights.step(at.map(|_| (beside, behind, facing)), keeps, dt);
@@ -1066,6 +1074,15 @@ impl State {
         }
         motors
     }
+}
+
+/// Where people are for the log: yaw and pitch from the head in whole degrees, and metres.
+fn ways(there: &[Target]) -> Vec<[i32; 3]> {
+    let way = |t: &Target| {
+        let [x, y, z] = t.at;
+        [(-x).atan2(-z).to_degrees(), y.atan2(x.hypot(z)).to_degrees(), x.hypot(y).hypot(z)].map(|v| v.round() as i32)
+    };
+    there.iter().map(way).collect()
 }
 
 /// How large the mark is, 1 at the hip. While the title aims it is a third of that, less again by the zoom, or it would
@@ -1153,8 +1170,8 @@ fn report() {
         wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed),
         "vr.play: per second");
     if let Some([now, ahead, held]) = stats.shake.degrees() {
-        let (help_deg, help_on) = state(|s| (s.help.degrees(), s.help.on.is_some()));
-        tracing::info!(now, ahead, held, help_deg, help_on, lead_ms = head::lead_ms(), zoom = state(|s| s.zoom), long = state(|s| s.long), "vr.aim: shake of the gun hand per second, degrees");
+        let (help_deg, help_on, there) = state(|s| (s.help.degrees(), s.help.on.is_some(), s.people.as_ref().map_or_else(Vec::new, |(_, there)| ways(there))));
+        tracing::info!(now, ahead, held, help_deg, help_on, ?there, lead_ms = head::lead_ms(), zoom = state(|s| s.zoom), long = state(|s| s.long), "vr.aim: shake of the gun hand per second, degrees");
     }
     if !stats.aims.is_empty() {
         tracing::info!(aims = ?stats.aims, "vr.aim: trace");
