@@ -4,33 +4,37 @@ use std::path::{Path, PathBuf};
 use pengvin_gui::Theme;
 use serde::{Deserialize, Serialize};
 
-use crate::install::Channel;
+use crate::install::{Channel, UpdateSource};
 use crate::run::failure::{At, Failure};
 
 #[derive(Serialize, Deserialize)]
+#[serde(default)]
 struct Stored {
-    #[serde(default = "yes")]
     notify_updates: bool,
-    #[serde(default)]
     update_channel: Channel,
-    #[serde(default)]
     theme: String,
-    #[serde(default)]
     profile: Option<String>,
     /// The card Play last ran on, as `vendor:device` in hex.
-    #[serde(default)]
     gpu: Option<String>,
-    #[serde(default)]
-    experiments_seen: bool,
-    #[serde(default)]
+    evidence_seen: u64,
+    report_states: std::collections::BTreeMap<String, String>,
     fluxer_dismissed: bool,
     /// Off until it has been tried: updates remove cargo's earlier builds of PengVIn's crates
     /// before building (`install.sh --clean-builds`). Set only by editing gui.json for now.
-    #[serde(default)]
     clean_builds: bool,
-    /// The graphics card warning last dismissed: a different one shows again.
+    /// The card experiments run on, as `vendor:device` in hex; none means they take turns on every card.
     #[serde(default)]
+    lab_gpu: Option<String>,
+    /// The graphics card warning last dismissed: a different one shows again.
     card_dismissed: Option<String>,
+    /// Falling snow over the Christmas theme.
+    snow: bool,
+    /// The title's splash screen in the Christmas look while the launcher has it.
+    christmas_splash: bool,
+    /// The last year the Christmas theme turned itself on, on December 25.
+    christmas_year: i32,
+    /// Where updates come from.
+    update_source: UpdateSource,
 }
 
 impl Default for Stored {
@@ -41,16 +45,18 @@ impl Default for Stored {
             theme: String::new(),
             profile: None,
             gpu: None,
-            experiments_seen: false,
+            evidence_seen: 0,
+            report_states: std::collections::BTreeMap::new(),
             fluxer_dismissed: false,
             clean_builds: false,
             card_dismissed: None,
+            lab_gpu: None,
+            snow: true,
+            christmas_splash: true,
+            christmas_year: 0,
+            update_source: UpdateSource::default(),
         }
     }
-}
-
-fn yes() -> bool {
-    true
 }
 
 pub fn file() -> PathBuf {
@@ -97,12 +103,28 @@ impl Preferences {
         self.update(|stored| stored.gpu = Some(gpu))
     }
 
-    pub fn experiments_seen(&self) -> bool {
-        self.stored.experiments_seen
+    pub fn lab_gpu(&self) -> Option<String> {
+        self.stored.lab_gpu.clone()
     }
 
-    pub fn mark_experiments_seen(&mut self) -> Result<(), Failure> {
-        self.update(|stored| stored.experiments_seen = true)
+    pub fn set_lab_gpu(&mut self, gpu: Option<String>) -> Result<(), Failure> {
+        self.update(|stored| stored.lab_gpu = gpu)
+    }
+
+    pub fn evidence_seen(&self) -> u64 {
+        self.stored.evidence_seen
+    }
+
+    pub fn set_evidence_seen(&mut self, seen: u64) -> Result<(), Failure> {
+        self.update(|stored| stored.evidence_seen = stored.evidence_seen.max(seen))
+    }
+
+    pub fn report_states(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.stored.report_states
+    }
+
+    pub fn set_report_states(&mut self, states: std::collections::BTreeMap<String, String>) -> Result<(), Failure> {
+        self.update(|stored| stored.report_states = states)
     }
 
     pub fn fluxer_dismissed(&self) -> bool {
@@ -133,6 +155,14 @@ impl Preferences {
         self.stored.update_channel
     }
 
+    pub fn update_source(&self) -> &UpdateSource {
+        &self.stored.update_source
+    }
+
+    pub fn set_update_source(&mut self, source: UpdateSource) -> Result<(), Failure> {
+        self.update(|stored| stored.update_source = source)
+    }
+
     pub fn set_update_channel(&mut self, channel: Channel) -> Result<(), Failure> {
         self.update(|stored| stored.update_channel = channel)
     }
@@ -141,7 +171,8 @@ impl Preferences {
         match self.stored.theme.as_str() {
             "light" => Theme::Light,
             "dark" => Theme::Dark,
-            _ => Theme::Original,
+            "original" => Theme::Original,
+            _ => Theme::Christmas,
         }
     }
 
@@ -153,9 +184,48 @@ impl Preferences {
         let name = match theme {
             Theme::Light => "light",
             Theme::Dark => "dark",
+            Theme::Christmas => "christmas",
             Theme::Original => "original",
         };
         self.update(|stored| stored.theme = name.to_owned())
+    }
+
+    pub fn snow(&self) -> bool {
+        self.stored.snow
+    }
+
+    pub fn set_snow(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.snow = on)
+    }
+
+    /// Whether the title's splash screen shows the Christmas logo: with the Christmas theme, unless turned off.
+    pub fn christmas_splash(&self) -> bool {
+        self.theme() == Theme::Christmas && self.stored.christmas_splash
+    }
+
+    pub fn set_christmas_splash(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.christmas_splash = on)
+    }
+
+    /// On December 25 (`today` as year, month, day), puts on the Christmas theme once that year; the player can change
+    /// it back and it stays changed. Whether it did.
+    /// Whether `christmas_day` would turn the theme on today, as this window last read the file.
+    pub fn christmas_due(&self, (year, month, day): (i32, u32, u32)) -> bool {
+        (month, day) == (12, 25) && self.stored.christmas_year != year
+    }
+
+    pub fn christmas_day(&mut self, (year, month, day): (i32, u32, u32)) -> Result<bool, Failure> {
+        if !self.christmas_due((year, month, day)) {
+            return Ok(false);
+        }
+        // Another launcher window may have done it already: then the theme the player has now stays.
+        self.update(|stored| {
+            if stored.christmas_year != year {
+                stored.christmas_year = year;
+                stored.theme = "christmas".to_owned();
+            }
+        })?;
+        Ok(true)
     }
 
     /// One change, made to what the file holds now rather than to what this window read before, so a change from
@@ -200,12 +270,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theme_pref_round_trips_and_defaults_to_original() {
+    fn older_preferences_keep_their_choices_when_new_warnings_are_dismissed() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("gui.json");
 
         let mut preferences = Preferences::load_from(file.clone()).unwrap();
-        assert_eq!(preferences.theme(), Theme::Original, "no file");
+        assert_eq!(preferences.theme(), Theme::Christmas, "no file");
         preferences.set_notify_updates(false).unwrap();
         preferences.set_theme(Theme::Light).unwrap();
         let reloaded = Preferences::load_from(file.clone()).unwrap();
@@ -216,9 +286,18 @@ mod tests {
         );
 
         std::fs::write(&file, r#"{"notify_updates": false, "theme": "neon"}"#).unwrap();
-        let unknown = Preferences::load_from(file).unwrap();
-        assert_eq!(unknown.theme(), Theme::Original, "unknown value");
+        let mut unknown = Preferences::load_from(file.clone()).unwrap();
+        assert_eq!(unknown.theme(), Theme::Christmas, "unknown value");
         assert!(!unknown.notify_updates());
+        assert!(!unknown.fluxer_dismissed());
+        assert_eq!(unknown.card_dismissed(), None);
+        unknown.dismiss_card("PCIe").unwrap();
+        unknown.dismiss_fluxer().unwrap();
+        unknown.dismiss_card("ReBAR").unwrap();
+        let saved = Preferences::load_from(file).unwrap();
+        assert!(saved.fluxer_dismissed());
+        assert_eq!(saved.card_dismissed(), Some("ReBAR"));
+        assert!(!saved.notify_updates());
     }
 
     #[test]
@@ -258,37 +337,25 @@ mod tests {
     }
 
     #[test]
-    fn fluxer_dismissal_defaults_false_for_legacy_file_and_persists() {
+    fn christmas_day_puts_the_theme_on_once_a_year_and_a_later_pick_stays() {
         let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("gui.json");
-        std::fs::write(&file, r#"{"notify_updates": false, "theme": "dark"}"#).unwrap();
-
-        let mut preferences = Preferences::load_from(file.clone()).unwrap();
-        assert!(!preferences.fluxer_dismissed(), "absent field defaults to false");
-
-        preferences.dismiss_fluxer().unwrap();
-        assert!(preferences.fluxer_dismissed());
-
-        let reloaded = Preferences::load_from(file).unwrap();
-        assert!(reloaded.fluxer_dismissed());
-        assert_eq!(reloaded.theme(), Theme::Dark, "dismissing Fluxer keeps other preferences");
-        assert!(!reloaded.notify_updates());
-    }
-
-    #[test]
-    fn card_dismissal_keeps_the_warning_dismissed_and_persists() {
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("gui.json");
-        std::fs::write(&file, r#"{"theme": "dark"}"#).unwrap();
-
-        let mut preferences = Preferences::load_from(file.clone()).unwrap();
-        assert_eq!(preferences.card_dismissed(), None, "absent field: nothing dismissed");
-
-        preferences.dismiss_card("Resizable BAR is off").unwrap();
-        preferences.dismiss_card("The card runs on PCIe x8 of x16").unwrap();
-
-        let reloaded = Preferences::load_from(file).unwrap();
-        assert_eq!(reloaded.card_dismissed(), Some("The card runs on PCIe x8 of x16"), "the last one dismissed replaces the first");
-        assert_eq!(reloaded.theme(), Theme::Dark, "dismissing the card warning keeps other preferences");
+        let mut preferences = Preferences::fresh(folder.path().join("gui.json"));
+        preferences.set_theme(Theme::Original).unwrap();
+        assert!(!preferences.christmas_day((2026, 12, 24)).unwrap(), "not yet");
+        assert_eq!(preferences.theme(), Theme::Original);
+        assert!(preferences.christmas_day((2026, 12, 25)).unwrap());
+        assert_eq!(preferences.theme(), Theme::Christmas);
+        preferences.set_theme(Theme::Dark).unwrap();
+        assert!(!preferences.christmas_day((2026, 12, 25)).unwrap(), "only once");
+        assert_eq!(preferences.theme(), Theme::Dark, "the player's pick stays");
+        assert!(preferences.christmas_day((2027, 12, 25)).unwrap(), "again next year");
+        assert!(preferences.snow(), "snow on by default");
+        preferences.set_theme(Theme::Christmas).unwrap();
+        assert!(preferences.christmas_splash(), "the splash follows the theme by default");
+        preferences.set_christmas_splash(false).unwrap();
+        assert!(!preferences.christmas_splash());
+        preferences.set_christmas_splash(true).unwrap();
+        preferences.set_theme(Theme::Dark).unwrap();
+        assert!(!preferences.christmas_splash(), "only with the Christmas theme");
     }
 }

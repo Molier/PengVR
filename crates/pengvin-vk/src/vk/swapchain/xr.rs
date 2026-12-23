@@ -509,27 +509,15 @@ fn in_turn(seconds: f32) -> bool {
 }
 
 impl Frame {
-    pub(super) fn add_wait(
-        &self,
-        waits: &mut Vec<VkSemaphoreSubmitInfo>,
-        window: VkSemaphoreSubmitInfo,
-    ) {
+    pub(super) fn add_wait(&self, waits: &mut Waits) {
         if let Some(ready) = self.ready {
-            wait_for_depth(waits, window, ready);
+            wait_for_depth(waits, ready);
         }
     }
 
-    pub(super) fn add_signal(&self, signals: &mut Vec<VkSemaphoreSubmitInfo>, window: VkSemaphoreSubmitInfo) {
+    pub(super) fn add_signal(&self, signals: &mut Signals) {
         if let Some((clock, _)) = DONE.get().filter(|_| self.point > 0) {
-            if signals.is_empty() {
-                signals.push(window);
-            }
-            signals.push(VkSemaphoreSubmitInfo {
-                semaphore: *clock,
-                value: self.point,
-                stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                ..window
-            });
+            signals.push(VkSemaphoreSubmitInfo::point(*clock, self.point));
         }
     }
 
@@ -555,25 +543,15 @@ impl Drop for Frame {
     }
 }
 
-fn wait_for_depth(
-    waits: &mut Vec<VkSemaphoreSubmitInfo>,
-    window: VkSemaphoreSubmitInfo,
-    ready: (VkSemaphore, u64),
-) {
-    if waits.is_empty() {
-        waits.push(window);
-    }
-    let (semaphore, value) = ready;
+type Waits = smallvec::SmallVec<[VkSemaphoreSubmitInfo; 4]>;
+type Signals = smallvec::SmallVec<[VkSemaphoreSubmitInfo; 2]>;
+
+fn wait_for_depth(waits: &mut Waits, (semaphore, value): (VkSemaphore, u64)) {
     if let Some(wait) = waits.iter_mut().find(|w| w.semaphore == semaphore) {
         wait.value = wait.value.max(value);
         wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     } else {
-        waits.push(VkSemaphoreSubmitInfo {
-            semaphore,
-            value,
-            stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            ..window
-        });
+        waits.push(VkSemaphoreSubmitInfo::point(semaphore, value));
     }
 }
 
@@ -591,9 +569,9 @@ mod tests {
             stageMask: VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
             deviceIndex: 0,
         };
-        let mut waits = Vec::new();
+        let mut waits = Waits::from_slice(&[acquire]);
         for value in [4, 8, 6] {
-            wait_for_depth(&mut waits, acquire, (9, value));
+            wait_for_depth(&mut waits, (9, value));
         }
         assert_eq!(waits.len(), 2);
         assert_eq!((waits[0].semaphore, waits[0].value), (7, 0));

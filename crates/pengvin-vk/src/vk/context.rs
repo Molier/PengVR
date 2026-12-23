@@ -1,16 +1,19 @@
 
-use std::collections::HashSet;
+use ash::vk;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::{Arc, OnceLock};
 use pengvin_probe::{Mutex, MutexGuard};
 
-use super::VkError;
+use super::{Submission, VkError};
 use super::descriptors::DescriptorExtractor;
 use super::arena::{self, Arena};
-use super::host::{ArenaFacts, MenuFacts, ProviderChoice, QueueFacts, Refusal};
+use super::host::{ArenaFacts, Descriptors, MenuFacts, Portable, ProviderChoice, QueueFacts, Refusal};
 use super::ffi::*;
 use super::feed::{self, Dirty, Feed, VkCopies};
 use super::provider::{ArenaMemory, Driver, Provider};
+
+mod neural;
 
 fn fsr_int8_matrix(lib: &VulkanLibrary, instance: VkInstance, physical: VkPhysicalDevice) -> bool {
     let Some(query) = (unsafe {
@@ -42,46 +45,34 @@ fn fsr_int8_matrix(lib: &VulkanLibrary, instance: VkInstance, physical: VkPhysic
 }
 
 fn missing_feature(
-    vk13: &VkPhysicalDeviceVulkan13Features,
-    vk12: &VkPhysicalDeviceVulkan12Features,
+    vk13: &vk::PhysicalDeviceVulkan13Features<'_>,
+    vk12: &vk::PhysicalDeviceVulkan12Features<'_>,
     core: &VkPhysicalDeviceFeatures,
 ) -> Option<&'static str> {
     [
         ("synchronization2", vk13.synchronization2),
-        ("dynamicRendering", vk13.dynamicRendering),
-        ("timelineSemaphore", vk12.timelineSemaphore),
-        ("bufferDeviceAddress", vk12.bufferDeviceAddress),
+        ("dynamicRendering", vk13.dynamic_rendering),
+        ("timelineSemaphore", vk12.timeline_semaphore),
+        ("bufferDeviceAddress", vk12.buffer_device_address),
         ("maintenance4", vk13.maintenance4),
-        ("shaderStorageImageReadWithoutFormat", core.shaderStorageImageReadWithoutFormat),
-        ("shaderStorageImageWriteWithoutFormat", core.shaderStorageImageWriteWithoutFormat),
-        ("shaderFloat64", core.shaderFloat64),
+        ("shaderStorageImageReadWithoutFormat", core.shader_storage_image_read_without_format),
+        ("shaderStorageImageWriteWithoutFormat", core.shader_storage_image_write_without_format),
+        ("shaderFloat64", core.shader_float64),
     ]
     .into_iter()
     .find_map(|(name, supported)| (supported == 0).then_some(name))
 }
 
 fn missing_draw_feature(
-    shader_object: &VkPhysicalDeviceShaderObjectFeaturesEXT,
-    depth_clip: &VkPhysicalDeviceOneFeature,
+    shader_object: &vk::PhysicalDeviceShaderObjectFeaturesEXT<'_>,
+    depth_clip: &vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'_>,
 ) -> Option<(&'static str, &'static str)> {
     [
-        (("shaderObject", "VK_EXT_shader_object"), shader_object.shaderObject),
-        (("depthClipEnable", "VK_EXT_depth_clip_enable"), depth_clip.enabled),
+        (("shaderObject", "VK_EXT_shader_object"), shader_object.shader_object),
+        (("depthClipEnable", "VK_EXT_depth_clip_enable"), depth_clip.depth_clip_enable),
     ]
     .into_iter()
     .find_map(|(name, supported)| (supported == 0).then_some(name))
-}
-
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT: VkStructureType = 1_000_102_000;
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT: VkStructureType = 1_000_482_001;
-
-#[repr(C)]
-#[allow(non_snake_case)]
-struct VkPhysicalDeviceShaderObjectPropertiesEXT {
-    sType: VkStructureType,
-    pNext: *mut c_void,
-    shaderBinaryUUID: [u8; 16],
-    shaderBinaryVersion: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -106,8 +97,10 @@ pub struct VkExtensions {
     pub surface: bool,
     pub hdr_metadata: bool,
     pub external_memory: bool,
+    pub dma_buf: bool,
     pub external_semaphore: bool,
     pub device_address_commands: bool,
+    pub generated_compute: bool,
     pub buffer_marker: bool,
     pub unified_image_layouts: bool,
     pub fragment_shader_barycentric: bool,
@@ -124,6 +117,9 @@ pub struct VkExtensions {
     pub memory_budget: bool,
     pub conditional_rendering: bool,
     pub fp8_cooperative_matrix: bool,
+    /// FP8 matrices the driver lowers to FP16: enough for frame generation, too slow for everything else.
+    pub fp8_emulated: bool,
+    pub dlssnr: bool,
     pub fsr_int8_matrix: bool,
     pub dlss_dot2: bool,
     pub dlss_basic: bool,
@@ -131,6 +127,7 @@ pub struct VkExtensions {
     pub acceleration_structure: bool,
     pub ray_query: bool,
     pub ray_tracing_position_fetch: bool,
+    pub ray_traversal_primitive_culling: bool,
     pub memory_priority: bool,
 }
 
@@ -150,36 +147,50 @@ impl VkQueueHandle {
         self.index
     }
 
+    pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, VkQueue>> {
+        self.queue.try_lock().ok()
+    }
+
     pub fn lock(&self) -> MutexGuard<'_, VkQueue> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn submit2(
-        &self,
-        ctx: &VkContext,
-        submits: &[VkSubmitInfo2],
-        fence: VkFence,
-    ) -> Result<(), VkError> {
-        self.submit_marked(ctx, submits, fence, false)
+    pub fn submit2(&self, ctx: &VkContext, batch: Submission<'_>, fence: VkFence) -> Result<(), VkError> {
+        self.submit_marked(ctx, batch, fence, false)
     }
 
     pub(super) fn submit_marked(
         &self,
         ctx: &VkContext,
-        submits: &[VkSubmitInfo2],
+        batch: Submission<'_>,
         fence: VkFence,
         composition: bool,
     ) -> Result<(), VkError> {
         let q = self.lock();
-        let res = if ctx.is_graphics_queue(self.family, self.index) && super::anti_lag::pacer_active() {
-            unsafe { super::frame_pacer::submit_marked(ctx, *q, submits, fence, composition) }
-        } else {
-            unsafe { (ctx.dev.queue_submit2)(*q, submits.len() as u32, submits.as_ptr(), fence) }
-        };
+        let paced = ctx.is_graphics_queue(self.family, self.index).then_some(composition);
+        let res = self.deliver(ctx, &q, &[batch], fence, paced);
         if res == VK_SUCCESS {
-            crate::vk::probe::submitted_batches(*q, self.family, self.index, submits);
+            super::probe::submitted_batches(*q, self.family, self.index, &[batch]);
         }
         VkError::check("vkQueueSubmit2", res)
+    }
+
+    pub fn deliver(
+        &self,
+        ctx: &VkContext,
+        queue: &MutexGuard<'_, VkQueue>,
+        batches: &[Submission<'_>],
+        fence: VkFence,
+        composition: Option<bool>,
+    ) -> VkResult {
+        let send = |batches: &[Submission<'_>]| {
+            if let Some(composition) = composition && super::anti_lag::pacer_active() {
+                super::frame_pacer::submit_marked(ctx, queue, batches, fence, composition)
+            } else {
+                Self::issue(ctx, queue, batches, fence, None)
+            }
+        };
+        if super::card_clock::on() { super::card_clock::timed(ctx, self, batches, send) } else { send(batches) }
     }
 
     pub fn wait_idle(&self, ctx: &VkContext) -> Result<(), VkError> {
@@ -189,7 +200,14 @@ impl VkQueueHandle {
     }
 }
 
-pub struct VkBufferAlloc {
+pub type VkBufferAlloc = Buffer<'static>;
+
+pub struct Buffer<'a> {
+    ctx: &'a VkContext,
+    info: BufferInfo,
+}
+
+pub struct BufferInfo {
     pub buffer: VkBuffer,
     pub memory: VkDeviceMemory,
     pub size: u64,
@@ -198,25 +216,66 @@ pub struct VkBufferAlloc {
 }
 
 // SAFETY: Managed explicitly by callers with Vulkan synchronization.
-unsafe impl Send for VkBufferAlloc {}
-unsafe impl Sync for VkBufferAlloc {}
+unsafe impl Send for Buffer<'_> {}
+unsafe impl Sync for Buffer<'_> {}
+
+impl Buffer<'_> {
+    pub fn belongs_to(&self, ctx: &VkContext) -> bool {
+        std::ptr::eq(self.ctx, ctx)
+    }
+}
+
+impl std::ops::Deref for Buffer<'_> {
+    type Target = BufferInfo;
+
+    fn deref(&self) -> &BufferInfo {
+        &self.info
+    }
+}
+
+impl Drop for Buffer<'_> {
+    fn drop(&mut self) {
+        super::memory::forget_buffer(self.device_address);
+        let ctx = self.ctx;
+        unsafe {
+            if !self.mapped.is_null() {
+                (ctx.dev.unmap_memory)(ctx.device, self.memory);
+            }
+            (ctx.dev.destroy_buffer)(ctx.device, self.buffer, std::ptr::null());
+            if self.memory != VK_NULL_HANDLE {
+                (ctx.dev.free_memory)(ctx.device, self.memory, std::ptr::null());
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
+pub struct Subgroups {
+    pub control: bool,
+    pub full: bool,
+    pub stages: VkFlags,
+    pub min: u32,
+    pub max: u32,
+}
+
+impl Subgroups {
+    pub fn supports(self, stage: VkFlags, lanes: u32) -> bool {
+        self.stages & stage != 0 && (self.min..=self.max).contains(&lanes)
+    }
+
+    pub fn fixed(self, lanes: u32) -> bool {
+        self.min == lanes && self.max == lanes && lanes != 0
+    }
+
+    pub fn required(self, stage: VkFlags, lanes: u32) -> Option<u32> {
+        (self.control && self.supports(stage, lanes)).then_some(lanes)
+    }
+}
+
 pub struct DescriptorIndexing {
-    pub sampled_image_update_after_bind: bool,
-    pub storage_image_update_after_bind: bool,
-    pub update_unused_while_pending: bool,
-    pub partially_bound: bool,
-    pub storage_image_multisample: bool,
-    pub image_cube_array: bool,
-    pub runtime_descriptor_array: bool,
-    pub sampled_image_dynamic_indexing: bool,
-    pub storage_image_dynamic_indexing: bool,
-    pub sampled_image_non_uniform_indexing: bool,
-    pub storage_image_non_uniform_indexing: bool,
-    pub image_gather_extended: bool,
-    pub resource_min_lod: bool,
-    pub limits: VkPhysicalDeviceDescriptorIndexingProperties,
+    pub texel_buffers: bool,
+    pub missing: Vec<&'static str>,
+    pub limits: vk::PhysicalDeviceDescriptorIndexingProperties<'static>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,6 +297,7 @@ pub struct UmCaps {
     pub bvh64: bool,
     pub low_half_structures: bool,
     pub smem_shadow_bit: u64,
+    pub shader_module: u32,
 }
 
 impl UmCaps {
@@ -250,6 +310,7 @@ impl UmCaps {
         bvh64: false,
         low_half_structures: false,
         smem_shadow_bit: 0,
+        shader_module: 0,
     };
 
     pub fn read(answer: UnifiedMemoryFacts) -> Result<Self, VkError> {
@@ -273,6 +334,7 @@ impl UmCaps {
                 bvh64: f.bvh64 != 0,
                 low_half_structures: f.lowHalfStructures != 0,
                 smem_shadow_bit: f.smemShadowBit,
+                shader_module: f.shaderModule,
             }),
         }
     }
@@ -280,7 +342,7 @@ impl UmCaps {
     pub fn line(&self, driver_id: u32) -> String {
         match self.abi {
             Some(abi) => format!(
-                "unified memory caps: from vkGetUnifiedMemoryFactsPENGVIN abi {abi}: gfx {:#06x}, smem shadow {}, native mix f16 {}, timestamp {}, give pages {}, bvh64 {}, low half structures {}",
+                "unified memory caps: from vkGetUnifiedMemoryFactsPENGVIN abi {abi}: gfx {:#06x}, smem shadow {}, native mix f16 {}, timestamp {}, give pages {}, bvh64 {}, low half structures {}, shader modules v{}",
                 self.features.map_or(0, |f| f.gfx_version),
                 match self.smem_shadow_bit {
                     0 => "none".to_string(),
@@ -291,6 +353,7 @@ impl UmCaps {
                 self.give_pages,
                 self.bvh64,
                 self.low_half_structures,
+                self.shader_module,
             ),
             None if driver_id == VK_DRIVER_ID_MESA_RADV => "unified memory caps: none: this RADV has no vkGetUnifiedMemoryFactsPENGVIN, \
                  so it is not built from this tree's patches/mesa.patch"
@@ -308,39 +371,37 @@ pub struct VkContext {
     pub device: VkDevice,
     pub inst: VkInstanceFns,
     pub dev: VkDeviceFns,
+    pub ngx: Option<super::ngx::Device>,
 
     pub api_version: u32,
     pub device_name: String,
-    /// The selected physical device's `VkPhysicalDeviceProperties::vendorID`.
-    pub vendor_id: u32,
+    pub properties: VkPhysicalDeviceProperties,
+    pub queue_families: Vec<VkQueueFamilyProperties>,
+    retiler: once_cell::sync::OnceCell<super::GpuRetiler>,
+    pub(super) device_uuid: [u8; 16],
     pub(super) pci_address: Option<[u32; 4]>,
     pub extensions: VkExtensions,
     pub hdr10_colorspace: bool,
-    pub subgroup_size_control: bool,
-    pub compute_full_subgroups: bool,
+    pub subgroups: Subgroups,
     pub vulkan_memory_model: bool,
-    pub subgroup_size_props: VkPhysicalDeviceSubgroupSizeControlProperties,
     pub memory_properties: VkPhysicalDeviceMemoryProperties,
     pub format_support: super::image::FormatSupport,
     pub sparse_images: bool,
     pub driver_id: u32,
+    pub storage_input_output16: bool,
     pub shader_rounding_mode_rtz_f16: bool,
+    /// A shader may declare `RoundingModeRTE` and `SignedZeroInfNanPreserve` for 16-, 32- and 64-bit floats: it then
+    /// rounds every float step to nearest even and keeps infinities, NaN and signed zeros (`hud/mod_layer.comp`).
+    pub exact_floats: bool,
     pub f32_denormals: super::host::F32Denormals,
-    pub max_compute_lds: u32,
     pub max_mesh_lds: u32,
     pub mesh_grid_limits: bool,
     pub mesh_multi_draw: bool,
     pub max_task_lds: u32,
-    pub descriptor_buffer_props: VkPhysicalDeviceDescriptorBufferPropertiesEXT,
     pub descriptor_indexing: DescriptorIndexing,
-    pub acceleration_structure_props: VkPhysicalDeviceAccelerationStructurePropertiesKHR,
-    pub timestamp_period_ns: f32,
-    pub graphics_timestamp_valid_bits: u32,
-    pub compute_timestamp_valid_bits: u32,
+    pub scratch_alignment: u64,
     pub host_query_reset: bool,
-    pub(super) stamp_families: [u32; 3],
     pub(super) probe_clock: Option<&'static std::ffi::CStr>,
-    pub max_sampler_lod_bias: f32,
     pub storage_int16: bool,
     pub geometry_shader: bool,
     pub tessellation_shader: bool,
@@ -350,6 +411,7 @@ pub struct VkContext {
     pub sampler_filter_minmax: bool,
     pub filter_minmax_image_component_mapping: bool,
 
+    queues: Vec<(VkQueue, VkQueueHandle)>,
     graphics_queue: VkQueueHandle,
     compute_queue: VkQueueHandle,
     transfer_queue: VkQueueHandle,
@@ -357,6 +419,7 @@ pub struct VkContext {
     urgent_lane: Option<usize>,
     framegen_present: Option<VkQueueHandle>,
     framegen_acquire: Option<VkQueueHandle>,
+    present_overlay: bool,
     pub shared_families: Vec<u32>,
     sparse_queue: Option<VkQueueHandle>,
     title_provider: Result<Provider, Refusal>,
@@ -366,6 +429,7 @@ pub struct VkContext {
     descriptors: DescriptorExtractor,
     um_anchor: OnceLock<Result<VkDeviceMemory, VkError>>,
     um_caps: UmCaps,
+    pub(super) portable: Portable,
     host: OnceLock<super::host::Host>,
 }
 
@@ -389,13 +453,166 @@ pub fn wait_gpu(timeout_ns: u64, why: &'static str, mut wait: impl FnMut(u64) ->
     }
 }
 
-struct Selection {
+struct Pending(usize, unsafe extern "system" fn(usize, *const c_void));
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        unsafe { (self.1)(self.0, std::ptr::null()) };
+    }
+}
+
+fn async_reprojection_loaded() -> bool {
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, _: *mut c_void) -> libc::c_int {
+        let name = unsafe { (*info).dlpi_name };
+        if name.is_null() {
+            return 0;
+        }
+        let path = unsafe { CStr::from_ptr(name) }.to_bytes();
+        i32::from(path.rsplit(|&b| b == b'/').next() == Some(b"libasync_reproj_layer.so"))
+    }
+    unsafe { libc::dl_iterate_phdr(Some(visit), std::ptr::null_mut()) != 0 }
+}
+
+fn driver_version(id: vk::DriverId, version: u32) -> (&'static str, String) {
+    match id {
+        vk::DriverId::NVIDIA_PROPRIETARY => ("nvidia", format!(
+            "{}.{}.{}.{}",
+            version >> 22,
+            (version >> 14) & 255,
+            (version >> 6) & 255,
+            version & 63,
+        )),
+        vk::DriverId::MESA_NVK | vk::DriverId::MESA_RADV => {
+            let name = if id == vk::DriverId::MESA_NVK { "nvk" } else { "radv" };
+            let major = vk::api_version_major(version);
+            let minor = vk::api_version_minor(version);
+            let patch = vk::api_version_patch(version);
+            (name, format!("{major}.{minor}.{patch}"))
+        }
+        _ => ("vulkan", version.to_string()),
+    }
+}
+
+fn is_vulkan_loader_or_icd(base: &str) -> bool {
+    base.starts_with("libvulkan.so")
+        || base.starts_with("libvulkan_")
+        || base.starts_with("amdvlk")
+        || base.starts_with("libGLX_nvidia.so")
+        || base.starts_with("libEGL_nvidia.so")
+        || base.starts_with("libnvidia-glcore.so")
+}
+
+fn is_benign_vulkan_layer(base: &str) -> bool {
+    base.starts_with("libVkLayer_MESA_device_select")
+        || base.starts_with("libVkLayer_FROG_gamescope_wsi")
+        || base.starts_with("libVkLayer_nvxrt")
+        || base.starts_with("libVkLayer_MESA_anti_lag")
+        || base.starts_with("libVkLayer_khronos_validation")
+        || base.starts_with("libVkLayer_khronos_synchronization")
+        || base.starts_with("libasync_reproj_layer")
+        || base.contains("fossilize")
+}
+
+fn is_known_overlay_layer_name(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    lower.contains("mangohud")
+        || lower.contains("steamoverlay")
+        || lower.contains("vkbasalt")
+        || lower.contains("vkcapture")
+        || lower.contains("reshade")
+        || lower.contains("goverlay")
+        || lower.contains("lsfgvk")
+        || lower.contains("vklayer")
+}
+
+fn present_dso_is_overlay(base: &str) -> bool {
+    !base.is_empty() && !is_vulkan_loader_or_icd(base) && !is_benign_vulkan_layer(base)
+}
+
+fn loaded_dso_is_overlay(base: &str, exports_vk_layer_negotiate: bool) -> bool {
+    if !present_dso_is_overlay(base) {
+        return false;
+    }
+    exports_vk_layer_negotiate || is_known_overlay_layer_name(base)
+}
+
+/// Detects whether a Vulkan graphics overlay or unknown present-intercepting layer is loaded in
+/// this process (e.g. MangoHud, Steam overlay, OBS vkcapture, vkBasalt, Mesa overlay).
+fn detect_present_overlay(present_fn: Option<PFN_vkQueuePresentKHR>) -> Option<String> {
+    if let Some(f) = present_fn {
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::dladdr(f as *const c_void, &mut info) } != 0 && !info.dli_fname.is_null() {
+            let path = unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+            let base = path.rsplit('/').next().unwrap_or(&path);
+            if present_dso_is_overlay(base) {
+                return Some(base.to_owned());
+            }
+        }
+    }
+    unsafe extern "C" fn collect(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> libc::c_int {
+        let name = unsafe { (*info).dlpi_name };
+        if !name.is_null() && unsafe { *name } != 0 {
+            let paths = unsafe { &mut *data.cast::<Vec<std::ffi::CString>>() };
+            paths.push(unsafe { CStr::from_ptr(name) }.to_owned());
+        }
+        0
+    }
+    let mut paths: Vec<std::ffi::CString> = Vec::new();
+    unsafe { libc::dl_iterate_phdr(Some(collect), (&raw mut paths).cast()) };
+    for path in paths {
+        let text = path.to_string_lossy();
+        let base = text.rsplit('/').next().unwrap_or(&text);
+        if !present_dso_is_overlay(base) {
+            continue;
+        }
+        let exports_negotiate = unsafe {
+            let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD);
+            if handle.is_null() {
+                false
+            } else {
+                let found = !libc::dlsym(handle, c"vkNegotiateLoaderLayerInterfaceVersion".as_ptr()).is_null();
+                libc::dlclose(handle);
+                found
+            }
+        };
+        if loaded_dso_is_overlay(base, exports_negotiate) {
+            return Some(base.to_owned());
+        }
+    }
+    None
+}
+
+struct Physical {
+    device: VkPhysicalDevice,
+    props: VkPhysicalDeviceProperties,
+    memory: VkPhysicalDeviceMemoryProperties,
+}
+
+impl Physical {
+    fn preference(&self) -> u64 {
+        super::host::Host::preference(&self.props, &self.memory)
+    }
+
+    fn adapter(&self) -> Option<Adapter> {
+        let p = &self.props;
+        matches!(p.device_type, ash::vk::PhysicalDeviceType::DISCRETE_GPU | ash::vk::PhysicalDeviceType::INTEGRATED_GPU).then(|| Adapter {
+            vendor: p.vendor_id,
+            device: p.device_id,
+            name: device_name(p),
+            integrated: p.device_type == ash::vk::PhysicalDeviceType::INTEGRATED_GPU,
+            local_vram_mib: super::host::Host::local_vram_mib(&self.memory),
+            preference: self.preference(),
+        })
+    }
+}
+
+pub struct Selection {
     xr: Option<pengvin_xr::host::Binding>,
+    ngx: Option<super::ngx::Discovery>,
+    instance: Pending,
+    card: Physical,
     lib: VulkanLibrary,
     inst: VkInstanceFns,
-    instance: VkInstance,
-    physical_device: VkPhysicalDevice,
-    props: VkPhysicalDeviceProperties,
     requested_api: u32,
     has_surface: bool,
     hdr_requested: bool,
@@ -403,17 +620,193 @@ struct Selection {
     surface_capabilities2: bool,
 }
 
+static GLOBAL: OnceLock<Result<VkContext, VkError>> = OnceLock::new();
+
+impl Selection {
+    pub fn adapter(&self) -> Option<Adapter> {
+        self.card.adapter()
+    }
+
+    pub fn activate(self) {
+        GLOBAL.get_or_init(|| VkContext::open(self, crate::settings::settings().portable));
+    }
+}
+
+pub struct PipelineLayout<'ctx> {
+    pub ctx: &'ctx VkContext,
+    pub raw: VkPipelineLayout,
+    owned_set: Option<VkDescriptorSetLayout>,
+}
+
+pub(super) struct PushLayout {
+    layout: PipelineLayout<'static>,
+    push: PFN_vkCmdPushDescriptorSetKHR,
+}
+
+impl std::ops::Deref for PushLayout {
+    type Target = PipelineLayout<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.layout
+    }
+}
+
+impl PushLayout {
+    pub(super) unsafe fn write(&self, cmd: VkCommandBuffer, point: u32, writes: &[VkWriteDescriptorSet]) {
+        unsafe { (self.push)(cmd, point, self.raw, 0, writes.len() as u32, writes.as_ptr()) };
+    }
+}
+
+pub(super) struct Sampler<'a> {
+    ctx: &'a VkContext,
+    pub raw: VkSampler,
+}
+
+impl Drop for Sampler<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.ctx.dev.destroy_sampler)(self.ctx.device, self.raw, std::ptr::null()) };
+    }
+}
+
+pub(super) struct ShaderModule<'a> {
+    ctx: &'a VkContext,
+    pub raw: VkShaderModule,
+}
+
+impl Drop for ShaderModule<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.ctx.dev.destroy_shader_module)(self.ctx.device, self.raw, std::ptr::null()) };
+    }
+}
+
+impl Drop for PipelineLayout<'_> {
+    fn drop(&mut self) {
+        let ctx = self.ctx;
+        unsafe {
+            (ctx.dev.destroy_pipeline_layout)(ctx.device, self.raw, std::ptr::null());
+            if let Some(set) = self.owned_set {
+                (ctx.dev.destroy_descriptor_set_layout)(ctx.device, set, std::ptr::null());
+            }
+        }
+    }
+}
+
 impl VkContext {
-    pub fn global() -> Result<&'static VkContext, VkError> {
-        static GLOBAL: OnceLock<Result<VkContext, VkError>> = OnceLock::new();
-        let created = GLOBAL.get_or_init(Self::create);
-        match created {
-            Ok(ctx) => Ok(ctx),
-            Err(e) => Err(e.clone()),
+    pub fn memory_barrier(&self, cmd: VkCommandBuffer) {
+        unsafe {
+            self.order(
+                cmd,
+                (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT),
+                (
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                ),
+            )
         }
     }
 
-    fn select(headset: bool) -> Result<Selection, VkError> {
+    pub(super) fn push_layout(
+        &'static self,
+        bindings: &[VkDescriptorSetLayoutBinding],
+        ranges: &[VkPushConstantRange],
+    ) -> Result<PushLayout, VkError> {
+        let push = self.dev.cmd_push_descriptor_set_khr.filter(|_| self.extensions.push_descriptor)
+            .ok_or_else(|| VkError::Unsupported("VK_KHR_push_descriptor".into()))?;
+        let info = VkDescriptorSetLayoutCreateInfo {
+            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
+            bindingCount: bindings.len() as u32,
+            pBindings: bindings.as_ptr(),
+        };
+        let mut set = VK_NULL_HANDLE;
+        VkError::check("vkCreateDescriptorSetLayout", unsafe {
+            (self.dev.create_descriptor_set_layout)(self.device, &info, std::ptr::null(), &mut set)
+        })?;
+        match self.pipeline_layout(&[set], ranges) {
+            Ok(mut layout) => {
+                layout.owned_set = Some(set);
+                Ok(PushLayout { layout, push })
+            }
+            Err(error) => {
+                unsafe { (self.dev.destroy_descriptor_set_layout)(self.device, set, std::ptr::null()) };
+                Err(error)
+            }
+        }
+    }
+
+    pub fn pipeline_layout(
+        &self,
+        sets: &[VkDescriptorSetLayout],
+        ranges: &[VkPushConstantRange],
+    ) -> Result<PipelineLayout<'_>, VkError> {
+        let info = VkPipelineLayoutCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            setLayoutCount: sets.len() as u32,
+            pSetLayouts: sets.as_ptr(),
+            pushConstantRangeCount: ranges.len() as u32,
+            pPushConstantRanges: ranges.as_ptr(),
+        };
+        let mut raw = VK_NULL_HANDLE;
+        VkError::check("vkCreatePipelineLayout", unsafe {
+            (self.dev.create_pipeline_layout)(self.device, &info, std::ptr::null(), &mut raw)
+        })?;
+        Ok(PipelineLayout { ctx: self, raw, owned_set: None })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct DeviceAttempt<'a> {
+    names: Vec<&'a CStr>,
+    sr: bool,
+    fg: bool,
+}
+
+// NGX can require either or both NVX extensions. Never retry a set that already failed.
+fn device_attempts(sr: Vec<&CStr>, fg: bool) -> Vec<DeviceAttempt<'_>> {
+    let mut attempts: Vec<DeviceAttempt<'_>> = Vec::new();
+    for (keep_sr, keep_fg) in [(true, fg), (true, false), (false, fg), (false, false)] {
+        let mut names = if keep_sr { sr.clone() } else { Vec::new() };
+        if keep_fg {
+            for name in super::dlssg::EXTENSIONS {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        if !attempts.iter().any(|a| a.names.len() == names.len() && names.iter().all(|n| a.names.contains(n))) {
+            attempts.push(DeviceAttempt { names, sr: keep_sr, fg: keep_fg });
+        }
+    }
+    attempts
+}
+
+impl VkContext {
+    pub fn retiler(&'static self) -> Result<&'static super::GpuRetiler, VkError> {
+        self.retiler.get_or_try_init(|| super::GpuRetiler::new(self))
+    }
+
+    pub fn global() -> Result<&'static VkContext, VkError> {
+        GLOBAL.get_or_init(Self::create).as_ref().map_err(Clone::clone)
+    }
+
+    pub(super) fn is_global(&self) -> bool {
+        matches!(GLOBAL.get(), Some(Ok(ctx)) if std::ptr::eq(ctx, self))
+    }
+
+    /// The host's choice of card, never with the headset: probes and tools use it.
+    pub fn select() -> Result<Selection, VkError> {
+        Self::select_for(false)
+    }
+
+    /// As [`Self::select`], for the title: with the headset where `[vr] openxr` asks for it.
+    pub fn select_title() -> Result<Selection, VkError> {
+        Self::select_for(pengvin_loader::settings::settings().openxr)
+    }
+
+    fn select_for(headset: bool) -> Result<Selection, VkError> {
         let lib = VulkanLibrary::load().map_err(VkError::Loader)?;
 
         let mut instance_api = VK_API_VERSION_1_3;
@@ -441,30 +834,32 @@ impl VkContext {
 
         let avail_inst_exts = enumerate_instance_extensions(&lib)?;
         let mut enabled_inst_exts: Vec<*const c_char> = Vec::new();
-        let has_surface = avail_inst_exts.contains("VK_KHR_surface");
+        let has_surface = avail_inst_exts.contains_key("VK_KHR_surface");
         let hdr_requested = crate::settings::settings().hdr.on;
         let hdr10_colorspace =
-            hdr_requested && avail_inst_exts.contains("VK_EXT_swapchain_colorspace");
+            hdr_requested && avail_inst_exts.contains_key("VK_EXT_swapchain_colorspace");
         if has_surface {
             enabled_inst_exts.push(c"VK_KHR_surface".as_ptr());
         }
         if hdr10_colorspace {
             enabled_inst_exts.push(c"VK_EXT_swapchain_colorspace".as_ptr());
         }
-        if has_surface && avail_inst_exts.contains("VK_KHR_xcb_surface") {
+        if has_surface && avail_inst_exts.contains_key("VK_KHR_xcb_surface") {
             enabled_inst_exts.push(c"VK_KHR_xcb_surface".as_ptr());
         }
-        let surface_capabilities2 = has_surface && avail_inst_exts.contains("VK_KHR_get_surface_capabilities2");
+        let surface_capabilities2 = has_surface && avail_inst_exts.contains_key("VK_KHR_get_surface_capabilities2");
         if surface_capabilities2 {
             enabled_inst_exts.push(c"VK_KHR_get_surface_capabilities2".as_ptr());
         }
-        if has_surface && avail_inst_exts.contains("VK_KHR_wayland_surface") {
+        if has_surface && avail_inst_exts.contains_key("VK_KHR_wayland_surface") {
             enabled_inst_exts.push(c"VK_KHR_wayland_surface".as_ptr());
         }
-        if avail_inst_exts.contains("VK_EXT_debug_utils") {
+        if avail_inst_exts.contains_key("VK_EXT_debug_utils") {
             enabled_inst_exts.push(c"VK_EXT_debug_utils".as_ptr());
         }
 
+        let base_instance_count = enabled_inst_exts.len();
+        let mut ngx = super::ngx::Discovery::instance(&avail_inst_exts, &mut enabled_inst_exts);
         let create_instance: PFN_vkCreateInstance = unsafe {
             lib.load_instance_fn(0, c"vkCreateInstance")
                 .ok_or_else(|| VkError::Loader("missing vkCreateInstance".into()))?
@@ -479,7 +874,6 @@ impl VkContext {
             engineVersion: 1,
             apiVersion: requested_api,
         };
-        // NVIDIA's frame generation runs its kernels through the nvxrt layer, taken only when it is asked for.
         let dlssg_layer = super::dlssg::instance_layer(&lib).map(CStr::as_ptr);
         let mut inst_info = VkInstanceCreateInfo {
             sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -491,20 +885,32 @@ impl VkContext {
             enabledExtensionCount: enabled_inst_exts.len() as u32,
             ppEnabledExtensionNames: enabled_inst_exts.as_ptr(),
         };
-        // The shader identity probe never opens the headset. On failure, retry the
-        // unmodified host create path, including its optional layer fallback.
+        // On failure, retry the unmodified host create path, including its optional fallbacks.
         let mut xr = headset.then(|| unsafe {
             pengvin_xr::host::Binding::discover(lib.get_instance_proc_addr, requested_api)
                 .inspect_err(|error| pengvin_xr::host::fallback(error)).ok()
         }).flatten();
-        let mut instance = pengvin_xr::host::attempt(&mut xr, |binding| unsafe {
+        let mut instance: VkInstance = pengvin_xr::host::attempt(&mut xr, |binding| unsafe {
             binding.create_instance(&inst_info)
         }).unwrap_or(0);
         let mut res = if instance != 0 { VK_SUCCESS } else {
             unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) }
         };
-        if res != VK_SUCCESS && dlssg_layer.is_some() {
-            super::dlssg::nv_unavailable(&format!("vkCreateInstance with nvxrt failed ({res})"));
+        if res != VK_SUCCESS && enabled_inst_exts.len() > base_instance_count {
+            tracing::warn!(res, "Retrying vkCreateInstance without NGX");
+            inst_info.enabledExtensionCount = base_instance_count as u32;
+            instance = 0;
+            res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
+            ngx = None;
+        }
+        if dlssg_layer.is_some() && (res != VK_SUCCESS || async_reprojection_loaded()) {
+            if res == VK_SUCCESS {
+                drop(instance_fns(&lib, instance)?);
+                xr = None;
+                super::dlssg::nv_unavailable("the asynchronous reprojection layer cannot present through nvxrt");
+            } else {
+                super::dlssg::nv_unavailable(&format!("vkCreateInstance with nvxrt failed ({res})"));
+            }
             inst_info.enabledLayerCount = 0;
             inst_info.ppEnabledLayerNames = std::ptr::null();
             instance = 0;
@@ -512,18 +918,18 @@ impl VkContext {
         }
         VkError::check("vkCreateInstance", res)?;
 
-        let inst = VkInstanceFns::load(&lib, instance).map_err(VkError::Loader)?;
-
-        let (physical_device, props) = select_physical_device(instance, &inst).inspect_err(|_| unsafe {
-            (inst.destroy_instance)(instance, std::ptr::null());
-        })?;
+        let (instance, inst) = instance_fns(&lib, instance)?;
+        let wanted = crate::settings::settings().card;
+        let card = physical_devices(instance.0, &inst)?.into_iter().find(|p| {
+            wanted.is_none_or(|want| (want.vendor, want.device) == (p.props.vendor_id, p.props.device_id))
+        }).ok_or_else(|| VkError::Unsupported("no Vulkan 1.3+ physical device available".into()))?;
         Ok(Selection {
             xr,
+            ngx,
             lib,
             inst,
             instance,
-            physical_device,
-            props,
+            card,
             requested_api,
             has_surface,
             hdr_requested,
@@ -533,423 +939,188 @@ impl VkContext {
     }
 
     pub fn shader_identity() -> Result<(u32, u32, [u8; 16], u32), VkError> {
-        let selected = Self::select(false)?;
-        let mut binary = VkPhysicalDeviceShaderObjectPropertiesEXT {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT,
-            pNext: std::ptr::null_mut(),
-            shaderBinaryUUID: [0; 16],
-            shaderBinaryVersion: 0,
-        };
+        let selected = Self::select()?;
+        let mut binary = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
         let mut info = VkPhysicalDeviceProperties2 {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
             pNext: (&raw mut binary).cast(),
-            properties: selected.props,
+            properties: selected.card.props,
         };
         unsafe {
-            (selected.inst.get_physical_device_properties2)(selected.physical_device, &mut info);
-            (selected.inst.destroy_instance)(selected.instance, std::ptr::null());
+            (selected.inst.get_physical_device_properties2)(selected.card.device, &mut info);
         }
         Ok((
-            info.properties.vendorID,
-            info.properties.deviceID,
-            binary.shaderBinaryUUID,
-            binary.shaderBinaryVersion,
+            info.properties.vendor_id,
+            info.properties.device_id,
+            binary.shader_binary_uuid,
+            binary.shader_binary_version,
         ))
     }
 
     pub fn create() -> Result<Self, VkError> {
+        Self::open(Self::select_title()?, crate::settings::settings().portable)
+    }
+
+    pub fn open(selected: Selection, portable: Portable) -> Result<Self, VkError> {
         let Selection {
             mut xr,
+            ngx,
             lib,
             inst,
-            instance,
-            physical_device,
-            props,
+            instance: pending_instance,
+            card,
             requested_api,
             has_surface,
             hdr_requested,
             hdr10_colorspace,
             surface_capabilities2,
-        } = Self::select(pengvin_loader::settings::settings().openxr)?;
-        let device_name = c_bytes_to_string(&props.deviceName);
-        let api_version = props.apiVersion.min(requested_api);
-        if api_version < VK_API_VERSION_1_3 {
-            unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
-            return Err(VkError::Unsupported(format!(
-                "{device_name}: Vulkan 1.3+ required"
-            )));
-        }
-        super::report_physical_device(props.vendorID, props.deviceID, &device_name);
-
-        let mut memory_properties: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
-        unsafe {
-            (inst.get_physical_device_memory_properties)(physical_device, &mut memory_properties)
-        };
+        } = selected;
+        let Physical { device: physical_device, props, memory: memory_properties } = card;
+        let instance = pending_instance.0;
+        let device_name = device_name(&props);
+        let api_version = props.api_version.min(requested_api);
+        super::report_physical_device(props.vendor_id, props.device_id, &device_name);
         crate::footprint::memory_types(&memory_properties);
 
-        let avail_dev_exts = enumerate_device_extensions(physical_device, &inst)?;
+        let avail_dev_exts = extensions("vkEnumerateDeviceExtensionProperties", |count, out| unsafe {
+            (inst.enumerate_device_extension_properties)(physical_device, std::ptr::null(), count, out)
+        })?;
 
-        let want_as = avail_dev_exts.contains("VK_KHR_acceleration_structure")
-            && avail_dev_exts.contains("VK_KHR_deferred_host_operations");
-        let want_rq = want_as && avail_dev_exts.contains("VK_KHR_ray_query");
+        let want_as = avail_dev_exts.contains_key("VK_KHR_acceleration_structure")
+            && avail_dev_exts.contains_key("VK_KHR_deferred_host_operations");
+        let want_rq = want_as && avail_dev_exts.contains_key("VK_KHR_ray_query");
         let want_pos_fetch =
-            want_as && avail_dev_exts.contains("VK_KHR_ray_tracing_position_fetch");
+            want_as && avail_dev_exts.contains_key("VK_KHR_ray_tracing_position_fetch");
+        let want_rt_cull = want_rq
+            && avail_dev_exts.contains_key("VK_KHR_pipeline_library")
+            && avail_dev_exts.contains_key("VK_KHR_ray_tracing_pipeline");
 
-        let mut as_props: VkPhysicalDeviceAccelerationStructurePropertiesKHR =
-            unsafe { std::mem::zeroed() };
-        as_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
-        let mut props_next: *mut c_void = std::ptr::null_mut();
-        let has_pci_bus_info = avail_dev_exts.contains("VK_EXT_pci_bus_info");
-        let mut pci_props: VkPhysicalDevicePCIBusInfoPropertiesEXT = unsafe { std::mem::zeroed() };
-        if has_pci_bus_info {
-            pci_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
-            props_next = (&raw mut pci_props).cast();
-        }
-        let mut minmax_props = VkPhysicalDeviceSamplerFilterMinmaxProperties {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES,
-            pNext: props_next,
-            filterMinmaxSingleComponentFormats: VK_FALSE,
-            filterMinmaxImageComponentMapping: VK_FALSE,
-        };
-        props_next = (&raw mut minmax_props).cast();
-        if want_as {
-            as_props.pNext = props_next;
-            props_next = (&raw mut as_props).cast();
-        }
-        let mut align_props = VkPhysicalDeviceImageAlignmentControlPropertiesMESA {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ALIGNMENT_CONTROL_PROPERTIES_MESA,
-            pNext: std::ptr::null_mut(),
-            supportedImageAlignmentMask: 0,
-        };
-        if avail_dev_exts.contains("VK_MESA_image_alignment_control") {
-            align_props.pNext = props_next;
-            props_next = (&raw mut align_props).cast();
-        }
-        let mut desc_buf_props: VkPhysicalDeviceDescriptorBufferPropertiesEXT =
-            unsafe { std::mem::zeroed() };
-        desc_buf_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
-        if avail_dev_exts.contains("VK_EXT_descriptor_buffer") {
-            desc_buf_props.pNext = props_next;
-            props_next = (&raw mut desc_buf_props).cast();
-        }
-        let mut float_controls_props: VkPhysicalDeviceFloatControlsProperties =
-            unsafe { std::mem::zeroed() };
-        float_controls_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
-        float_controls_props.pNext = props_next;
-        props_next = (&raw mut float_controls_props).cast();
-        let mut mesh_shader_props: VkPhysicalDeviceMeshShaderPropertiesEXT =
-            unsafe { std::mem::zeroed() };
-        mesh_shader_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
-        if avail_dev_exts.contains("VK_EXT_mesh_shader") {
-            mesh_shader_props.pNext = props_next;
-            props_next = (&raw mut mesh_shader_props).cast();
-        }
-        let mut shader_object_props = VkPhysicalDeviceShaderObjectPropertiesEXT {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT,
-            pNext: std::ptr::null_mut(),
-            shaderBinaryUUID: [0; 16],
-            shaderBinaryVersion: 0,
-        };
-        if avail_dev_exts.contains("VK_EXT_shader_object") {
-            shader_object_props.pNext = props_next;
-            props_next = (&raw mut shader_object_props).cast();
-        }
-        let mut driver_props: VkPhysicalDeviceDriverProperties = unsafe { std::mem::zeroed() };
-        driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
-        driver_props.pNext = props_next;
-        props_next = (&raw mut driver_props).cast();
-        let mut indexing_props: VkPhysicalDeviceDescriptorIndexingProperties =
-            unsafe { std::mem::zeroed() };
-        indexing_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
-        indexing_props.pNext = props_next;
-        props_next = (&raw mut indexing_props).cast();
-        let mut subgroup_size_props: VkPhysicalDeviceSubgroupSizeControlProperties =
-            unsafe { std::mem::zeroed() };
-        subgroup_size_props.sType =
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
-        let nvidia = props.vendorID == 0x10de;
-        let mut subgroup = VkPhysicalDeviceSubgroupProperties {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
-            pNext: props_next,
-            subgroupSize: 0,
-            supportedStages: 0,
-            supportedOperations: 0,
-            quadOperationsInAllStages: VK_FALSE,
-        };
-        subgroup_size_props.pNext = if nvidia { (&raw mut subgroup).cast() } else { props_next };
-        let mut props2 = VkPhysicalDeviceProperties2 {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-            pNext: (&raw mut subgroup_size_props).cast(),
-            properties: unsafe { std::mem::zeroed() },
-        };
-        unsafe { (inst.get_physical_device_properties2)(physical_device, &mut props2) };
-        let pci_address = has_pci_bus_info.then_some([pci_props.pciDomain, pci_props.pciBus, pci_props.pciDevice, pci_props.pciFunction]);
-        let timestamp_period_ns = f32::from_bits(props.limitsAndSparse[53] as u32);
-        // `VkPhysicalDeviceLimits::maxComputeSharedMemorySize` is at byte offset 216 (u64 index 27, low 32 bits).
-        let max_compute_lds = props.limitsAndSparse[27] as u32;
-        // `VkPhysicalDeviceLimits::maxSamplerLodBias` is at byte offset 268 (u64 index 33, high 32 bits).
-        let max_sampler_lod_bias = f32::from_bits((props.limitsAndSparse[33] >> 32) as u32);
-
-        let mut q_vk11: VkPhysicalDeviceVulkan11Features = unsafe { std::mem::zeroed() };
-        q_vk11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-        let mut q_vk12: VkPhysicalDeviceVulkan12Features = unsafe { std::mem::zeroed() };
-        q_vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        let mut q_vk13: VkPhysicalDeviceVulkan13Features = unsafe { std::mem::zeroed() };
-        q_vk13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-
-        let mut mutable = VkPhysicalDeviceOneFeature {
-            sType: 1_000_351_000,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_desc_buf: VkPhysicalDeviceDescriptorBufferFeaturesEXT =
-            unsafe { std::mem::zeroed() };
-        q_desc_buf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
-        let mut q_eds3: VkPhysicalDeviceExtendedDynamicState3FeaturesEXT =
-            unsafe { std::mem::zeroed() };
-        q_eds3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
-        let mut q_shader_obj: VkPhysicalDeviceShaderObjectFeaturesEXT =
-            unsafe { std::mem::zeroed() };
-        q_shader_obj.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT;
-        // depthClipEnable alone; `second` is past the driver's struct and stays zero.
-        let mut q_depth_clip = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_mesh: VkPhysicalDeviceMeshShaderFeaturesEXT = unsafe { std::mem::zeroed() };
-        q_mesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
-        let mut q_maint5: VkPhysicalDeviceMaintenance5FeaturesKHR = unsafe { std::mem::zeroed() };
-        q_maint5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
-
-        let mut q_cond = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_addr_cmds = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_ADDRESS_COMMANDS_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_unified = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_maint8 = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_fault = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_clock = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_present_id = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_present_wait = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_present_id2 = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_present_timing = VkPhysicalDevicePresentTimingFeaturesEXT {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
-            pNext: std::ptr::null_mut(),
-            presentTiming: 0,
-            presentAtAbsoluteTime: 0,
-            presentAtRelativeTime: 0,
-        };
-        let mut q_anti_lag = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_module_id = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_bary = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_quad = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR,
-            ..q_bary
-        };
-        let mut q_reconverge = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
-            ..q_bary
-        };
-        let mut q_derivatives = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_min_lod = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_align = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ALIGNMENT_CONTROL_FEATURES_MESA,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-
-        let mut q_coop = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_float8 = VkPhysicalDeviceOneFeature {
-            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT,
-            pNext: std::ptr::null_mut(),
-            enabled: 0,
-            second: 0,
-        };
-        let mut q_as: VkPhysicalDeviceAccelerationStructureFeaturesKHR =
-            unsafe { std::mem::zeroed() };
-        q_as.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
-        let mut q_rq: VkPhysicalDeviceRayQueryFeaturesKHR = unsafe { std::mem::zeroed() };
-        q_rq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
-        let mut q_pos_fetch: VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR =
-            unsafe { std::mem::zeroed() };
-        q_pos_fetch.sType =
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR;
-        let mut q_mem_priority: VkPhysicalDeviceMemoryPriorityFeaturesEXT =
-            unsafe { std::mem::zeroed() };
-        q_mem_priority.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
-
+        let has_pci_bus_info = avail_dev_exts.contains_key("VK_EXT_pci_bus_info");
+        let nvidia = props.vendor_id == pengvin_core::gpu::NVIDIA;
         let mut next_ptr: *mut c_void = std::ptr::null_mut();
-        macro_rules! chain {
-            ($st:expr) => {
-                $st.pNext = next_ptr;
-                next_ptr = (&raw mut $st).cast();
+        macro_rules! query {
+            ($slot:ident, $value:expr $(, $when:expr)?) => {
+                let mut $slot = $value;
+                $(if $when)? {
+                    $slot.p_next = next_ptr;
+                    next_ptr = (&raw mut $slot).cast();
+                }
             };
         }
-        if crate::upscaler::xess_offered() && avail_dev_exts.contains("VK_EXT_mutable_descriptor_type") {
-            chain!(mutable);
+        let generated = nvidia && avail_dev_exts.contains_key("VK_EXT_device_generated_commands");
+        query!(generated_props, super::generated::Properties::new(), generated);
+        query!(maintenance4, vk::PhysicalDeviceMaintenance4Properties::default());
+        query!(pci_props, vk::PhysicalDevicePCIBusInfoPropertiesEXT::default(), has_pci_bus_info);
+        query!(minmax_props, vk::PhysicalDeviceSamplerFilterMinmaxProperties::default());
+        query!(as_props, vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default(), want_as);
+        query!(align_props, VkPhysicalDeviceImageAlignmentControlPropertiesMESA {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ALIGNMENT_CONTROL_PROPERTIES_MESA,
+            p_next: std::ptr::null_mut(),
+            supportedImageAlignmentMask: 0,
+        }, avail_dev_exts.contains_key("VK_MESA_image_alignment_control"));
+        query!(desc_buf_props, vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default(), avail_dev_exts.contains_key("VK_EXT_descriptor_buffer"));
+        query!(float_controls_props, vk::PhysicalDeviceFloatControlsProperties::default());
+        query!(mesh_shader_props, vk::PhysicalDeviceMeshShaderPropertiesEXT::default(), avail_dev_exts.contains_key("VK_EXT_mesh_shader"));
+        query!(shader_object_props, vk::PhysicalDeviceShaderObjectPropertiesEXT::default(), avail_dev_exts.contains_key("VK_EXT_shader_object"));
+        query!(device_id, vk::PhysicalDeviceIDProperties::default());
+        query!(driver_props, vk::PhysicalDeviceDriverProperties::default());
+        query!(indexing_props, vk::PhysicalDeviceDescriptorIndexingProperties::default());
+        query!(subgroup, vk::PhysicalDeviceSubgroupProperties::default(), nvidia);
+        query!(subgroup_size_props, vk::PhysicalDeviceSubgroupSizeControlProperties::default());
+        let mut props2 = VkPhysicalDeviceProperties2 {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            pNext: next_ptr,
+            properties: props,
+        };
+        unsafe { (inst.get_physical_device_properties2)(physical_device, &mut props2) };
+        let driver_id = driver_props.driver_id.as_raw() as u32;
+        let (driver_name, version) = driver_version(driver_props.driver_id, props.driver_version);
+        if let Some(observe) = super::OPENED.get()
+            && let Some(adapter) = card.adapter()
+        {
+            observe(&adapter, format!("{driver_name} {version}"));
         }
-        if avail_dev_exts.contains("VK_EXT_memory_priority") {
-            chain!(q_mem_priority);
-        }
-        if avail_dev_exts.contains("VK_KHR_device_address_commands") {
-            chain!(q_addr_cmds);
-        }
-        if avail_dev_exts.contains("VK_EXT_conditional_rendering") {
-            chain!(q_cond);
-        }
-        if avail_dev_exts.contains("VK_KHR_unified_image_layouts") {
-            chain!(q_unified);
-        }
-        if avail_dev_exts.contains("VK_EXT_image_view_min_lod") {
-            chain!(q_min_lod);
-        }
-        if avail_dev_exts.contains("VK_MESA_image_alignment_control") {
-            chain!(q_align);
-        }
-        if avail_dev_exts.contains("VK_KHR_fragment_shader_barycentric") {
-            chain!(q_bary);
-        }
+        let pci_address = has_pci_bus_info.then_some([pci_props.pci_domain, pci_props.pci_bus, pci_props.pci_device, pci_props.pci_function]);
+        next_ptr = std::ptr::null_mut();
+        query!(mutable, vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default(),
+            crate::upscaler::xess_offered() && avail_dev_exts.contains_key("VK_EXT_mutable_descriptor_type"));
+        query!(q_mem_priority, vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_memory_priority"));
+        query!(q_addr_cmds, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_ADDRESS_COMMANDS_FEATURES_KHR),
+            avail_dev_exts.contains_key("VK_KHR_device_address_commands"));
+        query!(q_cond, vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_conditional_rendering"));
+        query!(q_unified, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR),
+            avail_dev_exts.contains_key("VK_KHR_unified_image_layouts"));
+        query!(q_min_lod, vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_image_view_min_lod"));
+        query!(q_align, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ALIGNMENT_CONTROL_FEATURES_MESA),
+            avail_dev_exts.contains_key("VK_MESA_image_alignment_control"));
+        query!(q_bary, vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default(),
+            avail_dev_exts.contains_key("VK_KHR_fragment_shader_barycentric"));
         let pixel_ops = VK_SUBGROUP_FEATURE_BASIC_BIT
             | VK_SUBGROUP_FEATURE_VOTE_BIT
             | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT
             | VK_SUBGROUP_FEATURE_BALLOT_BIT
             | VK_SUBGROUP_FEATURE_SHUFFLE_BIT
             | VK_SUBGROUP_FEATURE_QUAD_BIT;
+        let quad = super::host::driver_quad_control(driver_id);
         let pixel_packets = nvidia
-            && driver_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY
-            && subgroup.subgroupSize == 32
-            && subgroup_size_props.minSubgroupSize == 32
-            && subgroup_size_props.maxSubgroupSize == 32
-            && subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT != 0
-            && subgroup.supportedOperations & pixel_ops == pixel_ops;
-        let rdna3_mesh = driver_props.driverID == VK_DRIVER_ID_MESA_RADV
-            && MenuFacts::discrete_rdna3(props.vendorID, props.deviceID);
-        if (pixel_packets || rdna3_mesh)
-            && avail_dev_exts.contains("VK_KHR_shader_quad_control")
-            && avail_dev_exts.contains("VK_KHR_shader_maximal_reconvergence")
-        {
-            chain!(q_quad);
-            chain!(q_reconverge);
-        }
-        if avail_dev_exts.contains("VK_KHR_compute_shader_derivatives") {
-            chain!(q_derivatives);
-        }
-        let mut q_dot2 = VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
+            && quad.fragment_quad_derivatives
+            && subgroup.subgroup_size == 32
+            && subgroup_size_props.min_subgroup_size == 32
+            && subgroup_size_props.max_subgroup_size == 32
+            && subgroup.supported_stages.as_raw() & VK_SHADER_STAGE_FRAGMENT_BIT != 0
+            && subgroup.supported_operations.as_raw() & pixel_ops == pixel_ops;
+        let rdna3_mesh = quad.mesh_multi_draw
+            && (MenuFacts::discrete_rdna3(props.vendor_id, props.device_id)
+                || props.vendor_id == pengvin_core::gpu::AMD && MenuFacts::discrete_rdna2(props.device_id));
+        let quad_exts = (pixel_packets || rdna3_mesh)
+            && avail_dev_exts.contains_key("VK_KHR_shader_quad_control")
+            && avail_dev_exts.contains_key("VK_KHR_shader_maximal_reconvergence");
+        query!(q_quad, vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default(), quad_exts);
+        query!(q_reconverge, vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default(), quad_exts);
+        query!(q_derivatives, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR),
+            avail_dev_exts.contains_key("VK_KHR_compute_shader_derivatives"));
+        let dlss = crate::settings::settings().dlss == crate::settings::Dlss::M;
+        query!(q_dot2, VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE,
             ..Default::default()
-        };
-        let dlss = crate::settings::settings().dlss == crate::settings::Dlss::M;
-        if dlss && avail_dev_exts.contains("VK_VALVE_shader_mixed_float_dot_product") {
-            chain!(q_dot2);
-        }
-        let has_matrix = avail_dev_exts.contains("VK_KHR_cooperative_matrix");
-        let fp8_exts = has_matrix && crate::upscaler::fp8_wanted() && avail_dev_exts.contains("VK_EXT_shader_float8");
-        let fsr_matrix = has_matrix && driver_props.driverID == VK_DRIVER_ID_MESA_RADV
-            && props.driverVersion == vk_make_api_version(0, 26, 3, 1)
-            && MenuFacts::discrete_rdna3(props.vendorID, props.deviceID)
+        }, (dlss || crate::upscaler::fp8_wanted()) && avail_dev_exts.contains_key("VK_VALVE_shader_mixed_float_dot_product"));
+        let has_matrix = avail_dev_exts.contains_key("VK_KHR_cooperative_matrix");
+        let neural = super::dlssnr::configured() && neural::candidate(&props, driver_id, &avail_dev_exts);
+        let robustness = avail_dev_exts.contains_key("VK_EXT_pipeline_robustness");
+        query!(q_workgroup, vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default(), neural);
+        query!(q_robustness, vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default(),
+            neural && (robustness || api_version >= VK_API_VERSION_1_4));
+        // Enabling float8 for the presenter must not change the upscaler's network selection.
+        let float8 = has_matrix && avail_dev_exts.contains_key("VK_EXT_shader_float8");
+        let fp8_exts = float8 && crate::upscaler::fp8_wanted();
+        let request_float8 = fp8_exts || (float8 && neural);
+        // RDNA 3 has no FP8: when RADV lists it, it is emulated.
+        let fp8_emulated = fp8_exts
+            && MenuFacts::resolve(props.vendor_id, props.device_id, "").rdna == super::host::Rdna::Rdna3;
+        let fsr_matrix = has_matrix && driver_id == VK_DRIVER_ID_MESA_RADV
+            && props.driver_version == vk_make_api_version(0, 26, 3, 1)
+            && MenuFacts::discrete_rdna3(props.vendor_id, props.device_id)
             && fsr_int8_matrix(&lib, instance, physical_device);
-        let coop_ext = fsr_matrix || fp8_exts || (dlss && has_matrix);
-        if coop_ext { chain!(q_coop); }
-        if fp8_exts { chain!(q_float8); }
-        if want_as {
-            chain!(q_as);
-        }
-        if want_rq {
-            chain!(q_rq);
-        }
-        if want_pos_fetch {
-            chain!(q_pos_fetch);
-        }
-        if avail_dev_exts.contains("VK_EXT_shader_module_identifier") {
-            chain!(q_module_id);
-        }
-        if avail_dev_exts.contains("VK_KHR_shader_clock") {
-            chain!(q_clock);
-        }
-        let present_wait_exts = avail_dev_exts.contains("VK_KHR_swapchain")
-            && avail_dev_exts.contains("VK_KHR_present_id")
-            && avail_dev_exts.contains("VK_KHR_present_wait");
-        if present_wait_exts {
-            chain!(q_present_id);
-            chain!(q_present_wait);
-        }
+        let coop_ext = fsr_matrix || request_float8 || (dlss && has_matrix);
+        query!(q_coop, vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default(), coop_ext);
+        query!(q_float8, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT),
+            request_float8);
+        query!(q_as, vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default(), want_as);
+        query!(q_rq, vk::PhysicalDeviceRayQueryFeaturesKHR::default(), want_rq);
+        query!(q_pos_fetch, vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default(), want_pos_fetch);
+        query!(q_rt_pipe, vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default(), want_rt_cull);
+        query!(q_module_id, vk::PhysicalDeviceShaderModuleIdentifierFeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_shader_module_identifier"));
+        query!(q_clock, vk::PhysicalDeviceShaderClockFeaturesKHR::default(),
+            avail_dev_exts.contains_key("VK_KHR_shader_clock"));
+        let present_wait_exts = avail_dev_exts.contains_key("VK_KHR_swapchain")
+            && avail_dev_exts.contains_key("VK_KHR_present_id")
+            && avail_dev_exts.contains_key("VK_KHR_present_wait");
+        query!(q_present_id, vk::PhysicalDevicePresentIdFeaturesKHR::default(), present_wait_exts);
+        query!(q_present_wait, vk::PhysicalDevicePresentWaitFeaturesKHR::default(), present_wait_exts);
         let time_domains = [
             (
                 "VK_KHR_calibrated_timestamps",
@@ -964,7 +1135,7 @@ impl VkContext {
         ]
         .into_iter()
         .find_map(|(extension, name, query)| {
-            if !avail_dev_exts.contains(extension) {
+            if !avail_dev_exts.contains_key(extension) {
                 return None;
             }
             let domains = time_domains_of(&lib, instance, physical_device, query)?;
@@ -974,44 +1145,38 @@ impl VkContext {
         let probe_clock = time_domains.and_then(|(name, domains)| probe_clock_for(name, &domains));
         let present_timing_exts = present_wait_exts
             && surface_capabilities2
-            && avail_dev_exts.contains("VK_KHR_present_id2")
+            && avail_dev_exts.contains_key("VK_KHR_present_id2")
             && calibrated_timestamps == Some(c"VK_KHR_calibrated_timestamps")
-            && avail_dev_exts.contains("VK_EXT_present_timing");
-        if present_timing_exts {
-            chain!(q_present_id2);
-            chain!(q_present_timing);
-        }
-        let anti_lag_exts = avail_dev_exts.contains("VK_AMD_anti_lag");
-        if anti_lag_exts {
-            chain!(q_anti_lag);
-        }
-        if avail_dev_exts.contains("VK_KHR_maintenance8") {
-            chain!(q_maint8);
-        }
-        if avail_dev_exts.contains("VK_EXT_device_fault") {
-            chain!(q_fault);
-        }
-        if avail_dev_exts.contains("VK_KHR_maintenance5") {
-            chain!(q_maint5);
-        }
-        if avail_dev_exts.contains("VK_EXT_mesh_shader") {
-            chain!(q_mesh);
-        }
-        if avail_dev_exts.contains("VK_EXT_shader_object") {
-            chain!(q_shader_obj);
-        }
-        if avail_dev_exts.contains("VK_EXT_depth_clip_enable") {
-            chain!(q_depth_clip);
-        }
-        if avail_dev_exts.contains("VK_EXT_extended_dynamic_state3") {
-            chain!(q_eds3);
-        }
-        if avail_dev_exts.contains("VK_EXT_descriptor_buffer") {
-            chain!(q_desc_buf);
-        }
-        chain!(q_vk13);
-        chain!(q_vk12);
-        chain!(q_vk11);
+            && avail_dev_exts.contains_key("VK_EXT_present_timing");
+        query!(q_present_id2, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR),
+            present_timing_exts);
+        query!(q_present_timing, VkPhysicalDevicePresentTimingFeaturesEXT {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
+            ..Default::default()
+        }, present_timing_exts);
+        let anti_lag_exts = avail_dev_exts.contains_key("VK_AMD_anti_lag");
+        query!(q_anti_lag, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD),
+            anti_lag_exts);
+        query!(q_maint8, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR),
+            avail_dev_exts.contains_key("VK_KHR_maintenance8"));
+        query!(q_fault, vk::PhysicalDeviceFaultFeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_device_fault"));
+        query!(q_generated, VkExtensionFeatures::new(1_000_572_000), generated);
+        query!(q_maint5, vk::PhysicalDeviceMaintenance5FeaturesKHR::default(),
+            avail_dev_exts.contains_key("VK_KHR_maintenance5"));
+        query!(q_mesh, vk::PhysicalDeviceMeshShaderFeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_mesh_shader"));
+        query!(q_shader_obj, vk::PhysicalDeviceShaderObjectFeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_shader_object"));
+        query!(q_depth_clip, vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_depth_clip_enable"));
+        query!(q_eds3, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_extended_dynamic_state3"));
+        query!(q_desc_buf, vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default(),
+            avail_dev_exts.contains_key("VK_EXT_descriptor_buffer"));
+        query!(q_vk13, vk::PhysicalDeviceVulkan13Features::default());
+        query!(q_vk12, vk::PhysicalDeviceVulkan12Features::default());
+        query!(q_vk11, vk::PhysicalDeviceVulkan11Features::default());
 
         let mut q_features2 = VkPhysicalDeviceFeatures2 {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
@@ -1021,160 +1186,116 @@ impl VkContext {
         unsafe { (inst.get_physical_device_features2)(physical_device, &mut q_features2) };
 
         if let Some(feat_name) = missing_feature(&q_vk13, &q_vk12, &q_features2.features) {
-            unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
             return Err(VkError::Unsupported(format!(
                 "{device_name}: no `{feat_name}`, a feature the backend does not open without"
             )));
         }
 
         if let Some((feat_name, ext_name)) = missing_draw_feature(&q_shader_obj, &q_depth_clip) {
-            unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
             return Err(VkError::Unsupported(format!(
                 "{device_name}: no `{feat_name}` ({ext_name}), a feature a draw with no pipeline \
                  bound needs"
             )));
         }
 
-        let mut en_features = VkPhysicalDeviceFeatures::default();
-        macro_rules! opt_feat {
-            ($field:ident) => {
-                en_features.$field = q_features2.features.$field;
-            };
+        macro_rules! select {
+            ($ty:ty, $available:expr, $($field:ident),+ $(,)?) => {{
+                let mut enabled = <$ty>::default();
+                $(enabled.$field = $available.$field;)+
+                enabled
+            }};
         }
-        opt_feat!(robustBufferAccess);
-        opt_feat!(fullDrawIndexUint32);
-        opt_feat!(imageCubeArray);
-        opt_feat!(independentBlend);
-        opt_feat!(geometryShader);
-        opt_feat!(tessellationShader);
-        opt_feat!(sampleRateShading);
-        opt_feat!(dualSrcBlend);
-        opt_feat!(logicOp);
-        opt_feat!(multiDrawIndirect);
-        opt_feat!(drawIndirectFirstInstance);
-        opt_feat!(depthClamp);
-        opt_feat!(depthBiasClamp);
-        opt_feat!(fillModeNonSolid);
-        opt_feat!(depthBounds);
-        opt_feat!(wideLines);
-        opt_feat!(multiViewport);
-        opt_feat!(samplerAnisotropy);
-        opt_feat!(textureCompressionBC);
-        opt_feat!(occlusionQueryPrecise);
-        opt_feat!(pipelineStatisticsQuery);
-        opt_feat!(vertexPipelineStoresAndAtomics);
-        opt_feat!(fragmentStoresAndAtomics);
-        opt_feat!(shaderImageGatherExtended);
-        opt_feat!(shaderStorageImageExtendedFormats);
-        opt_feat!(shaderStorageImageMultisample);
-        opt_feat!(shaderStorageImageReadWithoutFormat);
-        opt_feat!(shaderStorageImageWriteWithoutFormat);
-        opt_feat!(shaderUniformBufferArrayDynamicIndexing);
-        opt_feat!(shaderSampledImageArrayDynamicIndexing);
-        opt_feat!(shaderStorageBufferArrayDynamicIndexing);
-        opt_feat!(shaderStorageImageArrayDynamicIndexing);
-        opt_feat!(shaderClipDistance);
-        opt_feat!(shaderCullDistance);
-        opt_feat!(shaderFloat64);
-        opt_feat!(shaderInt64);
-        opt_feat!(shaderInt16);
-        opt_feat!(shaderResourceMinLod);
+        let mut en_features = select!(VkPhysicalDeviceFeatures, q_features2.features,
+            robust_buffer_access, full_draw_index_uint32, image_cube_array, independent_blend,
+            geometry_shader, tessellation_shader, sample_rate_shading, dual_src_blend, logic_op,
+            multi_draw_indirect, draw_indirect_first_instance, depth_clamp, depth_bias_clamp,
+            fill_mode_non_solid, depth_bounds, wide_lines, multi_viewport, sampler_anisotropy,
+            texture_compression_bc, occlusion_query_precise, pipeline_statistics_query,
+            vertex_pipeline_stores_and_atomics, fragment_stores_and_atomics,
+            shader_image_gather_extended, shader_storage_image_extended_formats,
+            shader_storage_image_multisample, shader_storage_image_read_without_format,
+            shader_storage_image_write_without_format, shader_uniform_buffer_array_dynamic_indexing,
+            shader_sampled_image_array_dynamic_indexing, shader_storage_buffer_array_dynamic_indexing,
+            shader_storage_image_array_dynamic_indexing, shader_clip_distance, shader_cull_distance,
+            shader_float64, shader_int64, shader_int16, shader_resource_min_lod,
+        );
         let driver_maps_title_memory =
-            super::host::driver_maps_title_memory(driver_props.driverID, &memory_properties);
+            super::host::driver_maps_title_memory(driver_id, &memory_properties);
         let arena_wanted = !driver_maps_title_memory
-            && q_features2.features.sparseBinding != 0
-            && q_features2.features.sparseResidencyBuffer != 0
-            && q_features2.features.sparseResidencyAliased != 0;
+            && q_features2.features.sparse_binding != 0
+            && q_features2.features.sparse_residency_buffer != 0
+            && q_features2.features.sparse_residency_aliased != 0;
         if arena_wanted {
-            en_features.sparseBinding = VK_TRUE;
-            en_features.sparseResidencyBuffer = VK_TRUE;
-            en_features.sparseResidencyAliased = VK_TRUE;
+            en_features.sparse_binding = VK_TRUE;
+            en_features.sparse_residency_buffer = VK_TRUE;
+            en_features.sparse_residency_aliased = VK_TRUE;
         }
 
-        let mut en_vk11: VkPhysicalDeviceVulkan11Features = unsafe { std::mem::zeroed() };
-        en_vk11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-        en_vk11.storageBuffer16BitAccess = q_vk11.storageBuffer16BitAccess;
-        en_vk11.uniformAndStorageBuffer16BitAccess = q_vk11.uniformAndStorageBuffer16BitAccess;
-        en_vk11.storagePushConstant16 = q_vk11.storagePushConstant16;
-        en_vk11.storageInputOutput16 = q_vk11.storageInputOutput16;
-        en_vk11.shaderDrawParameters = q_vk11.shaderDrawParameters;
-        en_vk11.multiview = q_vk11.multiview;
-        let matrix = coop_ext && q_coop.enabled != 0
-            && q_vk11.variablePointers != 0
-            && q_vk11.variablePointersStorageBuffer != 0;
-        let fp8 = matrix && fp8_exts && q_float8.enabled != 0 && q_float8.second != 0;
+        let mut en_vk11 = select!(vk::PhysicalDeviceVulkan11Features, q_vk11,
+            storage_buffer16_bit_access, uniform_and_storage_buffer16_bit_access,
+            storage_push_constant16, storage_input_output16, shader_draw_parameters, multiview,
+        );
+        // Queries left out of the chain retain their zero feature bits.
+        let (matrix, have_float8) = neural::matrix_features(&q_vk11, &q_coop, &q_float8);
+        let fp8 = have_float8 && fp8_exts;
         if matrix {
-            en_vk11.variablePointersStorageBuffer = VK_TRUE;
-            en_vk11.variablePointers = VK_TRUE;
+            en_vk11.variable_pointers_storage_buffer = VK_TRUE;
+            en_vk11.variable_pointers = VK_TRUE;
         }
 
-        let mut en_vk12: VkPhysicalDeviceVulkan12Features = unsafe { std::mem::zeroed() };
-        en_vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        en_vk12.samplerMirrorClampToEdge = q_vk12.samplerMirrorClampToEdge;
-        en_vk12.drawIndirectCount = q_vk12.drawIndirectCount;
-        en_vk12.storageBuffer8BitAccess = q_vk12.storageBuffer8BitAccess;
-        en_vk12.uniformAndStorageBuffer8BitAccess = q_vk12.uniformAndStorageBuffer8BitAccess;
-        en_vk12.storagePushConstant8 = q_vk12.storagePushConstant8;
-        en_vk12.shaderBufferInt64Atomics = q_vk12.shaderBufferInt64Atomics;
-        en_vk12.shaderSharedInt64Atomics = q_vk12.shaderSharedInt64Atomics;
-        en_vk12.shaderFloat16 = q_vk12.shaderFloat16;
-        en_vk12.shaderInt8 = q_vk12.shaderInt8;
-        en_vk12.descriptorIndexing = q_vk12.descriptorIndexing;
-        en_vk12.shaderSampledImageArrayNonUniformIndexing =
-            q_vk12.shaderSampledImageArrayNonUniformIndexing;
-        en_vk12.shaderStorageBufferArrayNonUniformIndexing =
-            q_vk12.shaderStorageBufferArrayNonUniformIndexing;
-        en_vk12.shaderStorageImageArrayNonUniformIndexing =
-            q_vk12.shaderStorageImageArrayNonUniformIndexing;
-        en_vk12.shaderUniformBufferArrayNonUniformIndexing =
-            q_vk12.shaderUniformBufferArrayNonUniformIndexing;
-        if super::host::Descriptors::before_device(driver_maps_title_memory)
-            == super::host::Descriptors::Indexed
-        {
-            en_vk12.descriptorBindingSampledImageUpdateAfterBind =
-                q_vk12.descriptorBindingSampledImageUpdateAfterBind;
-            en_vk12.descriptorBindingStorageImageUpdateAfterBind =
-                q_vk12.descriptorBindingStorageImageUpdateAfterBind;
-            en_vk12.descriptorBindingUpdateUnusedWhilePending =
-                q_vk12.descriptorBindingUpdateUnusedWhilePending;
+        let mut en_vk12 = select!(vk::PhysicalDeviceVulkan12Features, q_vk12,
+            sampler_mirror_clamp_to_edge, draw_indirect_count, storage_buffer8_bit_access,
+            uniform_and_storage_buffer8_bit_access, storage_push_constant8, shader_buffer_int64_atomics,
+            shader_shared_int64_atomics, shader_float16, shader_int8, descriptor_indexing,
+            shader_sampled_image_array_non_uniform_indexing,
+            shader_storage_buffer_array_non_uniform_indexing,
+            shader_storage_image_array_non_uniform_indexing,
+            shader_uniform_buffer_array_non_uniform_indexing, runtime_descriptor_array,
+            descriptor_binding_partially_bound, descriptor_binding_variable_descriptor_count,
+            sampler_filter_minmax, scalar_block_layout, uniform_buffer_standard_layout,
+            shader_subgroup_extended_types, separate_depth_stencil_layouts, host_query_reset,
+            timeline_semaphore, buffer_device_address, buffer_device_address_capture_replay,
+            vulkan_memory_model, vulkan_memory_model_device_scope, shader_output_viewport_index,
+            shader_output_layer, subgroup_broadcast_dynamic_id,
+        );
+        if Descriptors::of(driver_maps_title_memory, portable) == Descriptors::Indexed {
+            if driver_id == VK_DRIVER_ID_MESA_NVK {
+                en_vk12.shader_uniform_texel_buffer_array_dynamic_indexing = q_vk12.shader_uniform_texel_buffer_array_dynamic_indexing;
+                en_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing = q_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing;
+                en_vk12.shader_storage_texel_buffer_array_dynamic_indexing = q_vk12.shader_storage_texel_buffer_array_dynamic_indexing;
+                en_vk12.shader_storage_texel_buffer_array_non_uniform_indexing = q_vk12.shader_storage_texel_buffer_array_non_uniform_indexing;
+            }
+            en_vk12.descriptor_binding_sampled_image_update_after_bind =
+                q_vk12.descriptor_binding_sampled_image_update_after_bind;
+            en_vk12.descriptor_binding_storage_image_update_after_bind =
+                q_vk12.descriptor_binding_storage_image_update_after_bind;
+            en_vk12.descriptor_binding_update_unused_while_pending =
+                q_vk12.descriptor_binding_update_unused_while_pending;
         }
-        en_vk12.runtimeDescriptorArray = q_vk12.runtimeDescriptorArray;
-        en_vk12.descriptorBindingPartiallyBound = q_vk12.descriptorBindingPartiallyBound;
-        en_vk12.descriptorBindingVariableDescriptorCount =
-            q_vk12.descriptorBindingVariableDescriptorCount;
-        en_vk12.samplerFilterMinmax = q_vk12.samplerFilterMinmax;
-        en_vk12.scalarBlockLayout = q_vk12.scalarBlockLayout;
-        en_vk12.uniformBufferStandardLayout = q_vk12.uniformBufferStandardLayout;
-        en_vk12.shaderSubgroupExtendedTypes = q_vk12.shaderSubgroupExtendedTypes;
-        en_vk12.separateDepthStencilLayouts = q_vk12.separateDepthStencilLayouts;
-        en_vk12.hostQueryReset = q_vk12.hostQueryReset;
-        en_vk12.timelineSemaphore = VK_TRUE;
-        en_vk12.bufferDeviceAddress = VK_TRUE;
-        en_vk12.bufferDeviceAddressCaptureReplay = q_vk12.bufferDeviceAddressCaptureReplay;
-        en_vk12.vulkanMemoryModel = q_vk12.vulkanMemoryModel;
-        en_vk12.vulkanMemoryModelDeviceScope = q_vk12.vulkanMemoryModelDeviceScope;
-        en_vk12.shaderOutputViewportIndex = q_vk12.shaderOutputViewportIndex;
-        en_vk12.shaderOutputLayer = q_vk12.shaderOutputLayer;
-        en_vk12.subgroupBroadcastDynamicId = q_vk12.subgroupBroadcastDynamicId;
-
-        let mut en_vk13: VkPhysicalDeviceVulkan13Features = unsafe { std::mem::zeroed() };
-        en_vk13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-        en_vk13.synchronization2 = VK_TRUE;
-        en_vk13.dynamicRendering = VK_TRUE;
-        en_vk13.maintenance4 = VK_TRUE;
-        en_vk13.shaderDemoteToHelperInvocation = q_vk13.shaderDemoteToHelperInvocation;
-        en_vk13.shaderTerminateInvocation = q_vk13.shaderTerminateInvocation;
-        en_vk13.subgroupSizeControl = q_vk13.subgroupSizeControl;
-        en_vk13.computeFullSubgroups = q_vk13.computeFullSubgroups;
-        en_vk13.pipelineCreationCacheControl = q_vk13.pipelineCreationCacheControl;
-        en_vk13.privateData = q_vk13.privateData;
-        en_vk13.shaderIntegerDotProduct = q_vk13.shaderIntegerDotProduct;
+        let mut en_vk13 = select!(vk::PhysicalDeviceVulkan13Features, q_vk13,
+            synchronization2, dynamic_rendering, maintenance4, shader_demote_to_helper_invocation,
+            shader_terminate_invocation, subgroup_size_control, compute_full_subgroups,
+            pipeline_creation_cache_control, private_data, shader_integer_dot_product,
+        );
         if crate::settings::settings().xefg.is_some() {
-            en_vk13.robustImageAccess = q_vk13.robustImageAccess;
+            en_vk13.robust_image_access = q_vk13.robust_image_access;
         }
 
         let mut enabled_dev_exts: Vec<*const c_char> = Vec::new();
-        if pengvin_probe::attached() && avail_dev_exts.contains("VK_KHR_performance_query") {
+        // The card reads the title's heaps in the host window from RAM it imports.
+        let holes: Vec<(u64, u64)> = if driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+            && avail_dev_exts.contains_key("VK_EXT_external_memory_host")
+            && imports_host_memory(&lib, instance, &inst, physical_device, want_as && q_as.acceleration_structure != 0)
+        {
+            let hole = crate::um::HOST_HOLE;
+            vec![(hole.start as u64, hole.end as u64)]
+        } else {
+            Vec::new()
+        };
+        if !holes.is_empty() {
+            enabled_dev_exts.push(c"VK_EXT_external_memory_host".as_ptr());
+        }
+        if pengvin_probe::attached() && avail_dev_exts.contains_key("VK_KHR_performance_query") {
             enabled_dev_exts.push(c"VK_KHR_performance_query".as_ptr());
         }
         let mut exts = VkExtensions {
@@ -1183,231 +1304,170 @@ impl VkContext {
             ..Default::default()
         };
 
-        let mut en_desc_buf = q_desc_buf;
-        en_desc_buf.pNext = std::ptr::null_mut();
-        en_desc_buf.descriptorBufferCaptureReplay = VK_FALSE;
-        let mut en_eds3 = q_eds3;
-        en_eds3.pNext = std::ptr::null_mut();
-        let mut en_shader_obj = q_shader_obj;
-        en_shader_obj.pNext = std::ptr::null_mut();
-        let mut en_depth_clip = q_depth_clip;
-        en_depth_clip.pNext = std::ptr::null_mut();
-        en_depth_clip.second = VK_FALSE;
-        let mut en_mesh = q_mesh;
-        en_mesh.pNext = std::ptr::null_mut();
-        en_mesh.primitiveFragmentShadingRateMeshShader = VK_FALSE;
-        let mut en_addr_cmds = q_addr_cmds;
-        en_addr_cmds.pNext = std::ptr::null_mut();
-        let mut en_cond = q_cond;
-        en_cond.pNext = std::ptr::null_mut();
-        let mut en_unified = q_unified;
-        en_unified.pNext = std::ptr::null_mut();
-        en_unified.second = VK_FALSE;
-        let mut en_maint8 = q_maint8;
-        en_maint8.pNext = std::ptr::null_mut();
-        en_maint8.second = VK_FALSE;
-        let mut en_fault = q_fault;
-        en_fault.pNext = std::ptr::null_mut();
-        en_fault.second = VK_FALSE;
-        let mut en_clock = q_clock;
-        en_clock.pNext = std::ptr::null_mut();
-        // Each has one feature; `second` is past the driver's struct and stays zero.
-        let mut en_present_id = q_present_id;
-        en_present_id.pNext = std::ptr::null_mut();
-        en_present_id.second = VK_FALSE;
-        let mut en_present_wait = q_present_wait;
-        en_present_wait.pNext = std::ptr::null_mut();
-        en_present_wait.second = VK_FALSE;
-        let mut en_present_id2 = q_present_id2;
-        en_present_id2.pNext = std::ptr::null_mut();
-        en_present_id2.second = VK_FALSE;
-        let mut en_present_timing = q_present_timing;
-        en_present_timing.pNext = std::ptr::null_mut();
-        en_present_timing.presentAtRelativeTime = VK_FALSE;
-        let mut en_anti_lag = q_anti_lag;
-        en_anti_lag.pNext = std::ptr::null_mut();
-        en_anti_lag.second = VK_FALSE;
-        let mut en_module_id = q_module_id;
-        en_module_id.pNext = std::ptr::null_mut();
-        en_module_id.second = VK_FALSE;
-        let mut en_bary = q_bary;
-        en_bary.pNext = std::ptr::null_mut();
-        en_bary.second = VK_FALSE;
-        let mut en_quad = q_quad;
-        en_quad.pNext = std::ptr::null_mut();
-        en_quad.second = VK_FALSE;
-        let mut en_reconverge = q_reconverge;
-        en_reconverge.pNext = std::ptr::null_mut();
-        en_reconverge.second = VK_FALSE;
-        let mut en_derivatives = q_derivatives;
-        en_derivatives.pNext = std::ptr::null_mut();
-        let mut en_coop = q_coop;
-        en_coop.pNext = std::ptr::null_mut();
-        en_coop.second = VK_FALSE;
-        let mut en_float8 = q_float8;
-        en_float8.pNext = std::ptr::null_mut();
-        let mut en_min_lod = q_min_lod;
-        en_min_lod.pNext = std::ptr::null_mut();
-        en_min_lod.second = VK_FALSE;
-        let mut en_align = q_align;
-        en_align.pNext = std::ptr::null_mut();
-        en_align.second = VK_FALSE;
-        let mut en_maint5 = q_maint5;
-        en_maint5.pNext = std::ptr::null_mut();
-        let mut en_as: VkPhysicalDeviceAccelerationStructureFeaturesKHR =
-            unsafe { std::mem::zeroed() };
-        en_as.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
-        en_as.accelerationStructure = q_as.accelerationStructure;
-        let mut en_rq: VkPhysicalDeviceRayQueryFeaturesKHR = unsafe { std::mem::zeroed() };
-        en_rq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
-        en_rq.rayQuery = q_rq.rayQuery;
-        let mut en_pos_fetch: VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR =
-            unsafe { std::mem::zeroed() };
-        en_pos_fetch.sType =
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR;
-        en_pos_fetch.rayTracingPositionFetch = q_pos_fetch.rayTracingPositionFetch;
-        let mut en_mem_priority = q_mem_priority;
-        en_mem_priority.pNext = std::ptr::null_mut();
+        q_desc_buf.descriptor_buffer_capture_replay = VK_FALSE;
+        q_mesh.primitive_fragment_shading_rate_mesh_shader = VK_FALSE;
+        q_unified.second = VK_FALSE;
+        q_maint8.second = VK_FALSE;
+        q_fault.device_fault_vendor_binary = VK_FALSE;
+        q_present_id2.second = VK_FALSE;
+        q_present_timing.presentAtRelativeTime = VK_FALSE;
+        q_anti_lag.second = VK_FALSE;
+        q_coop.cooperative_matrix_robust_buffer_access = VK_FALSE;
+        q_align.second = VK_FALSE;
+        let mut en_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR {
+            acceleration_structure: q_as.acceleration_structure,
+            ..Default::default()
+        };
+        let mut en_rt_cull = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR {
+            ray_traversal_primitive_culling: q_rt_pipe.ray_traversal_primitive_culling,
+            ..Default::default()
+        };
 
         let mut feat_next: *mut c_void = std::ptr::null_mut();
         macro_rules! chain_en {
             ($st:expr) => {
-                $st.pNext = feat_next;
+                $st.p_next = feat_next;
                 feat_next = (&raw mut $st).cast();
             };
         }
 
         if crate::upscaler::xess_requested() {
-            if mutable.enabled == 0 {
+            if mutable.mutable_descriptor_type == 0 {
                 return Err(VkError::Unsupported("XeSS requires VK_EXT_mutable_descriptor_type".into()));
             }
             for (name, enabled) in [
-                ("shaderInt8", en_vk12.shaderInt8),
-                ("scalarBlockLayout", en_vk12.scalarBlockLayout),
-                ("shaderIntegerDotProduct", en_vk13.shaderIntegerDotProduct),
+                ("shaderInt8", en_vk12.shader_int8),
+                ("scalarBlockLayout", en_vk12.scalar_block_layout),
+                ("shaderIntegerDotProduct", en_vk13.shader_integer_dot_product),
             ] {
                 if enabled == 0 {
                     return Err(VkError::Unsupported(format!("XeSS requires {name}")));
                 }
             }
         }
-        if crate::upscaler::xess_offered() && mutable.enabled != 0
-            && en_vk12.shaderInt8 != 0 && en_vk12.scalarBlockLayout != 0 && en_vk13.shaderIntegerDotProduct != 0
+        if crate::upscaler::xess_offered() && mutable.mutable_descriptor_type != 0
+            && en_vk12.shader_int8 != 0 && en_vk12.scalar_block_layout != 0 && en_vk13.shader_integer_dot_product != 0
         {
             exts.mutable_descriptor_type = true;
             enabled_dev_exts.push(c"VK_EXT_mutable_descriptor_type".as_ptr());
             chain_en!(mutable);
         }
-        if avail_dev_exts.contains("VK_EXT_descriptor_buffer") && q_desc_buf.descriptorBuffer != 0 {
+        if avail_dev_exts.contains_key("VK_EXT_descriptor_buffer") && q_desc_buf.descriptor_buffer != 0 {
             enabled_dev_exts.push(c"VK_EXT_descriptor_buffer".as_ptr());
             exts.descriptor_buffer = true;
-            chain_en!(en_desc_buf);
+            chain_en!(q_desc_buf);
         }
-        if avail_dev_exts.contains("VK_EXT_extended_dynamic_state3") {
+        if avail_dev_exts.contains_key("VK_EXT_extended_dynamic_state3") {
             enabled_dev_exts.push(c"VK_EXT_extended_dynamic_state3".as_ptr());
             exts.extended_dynamic_state3 = true;
-            chain_en!(en_eds3);
+            chain_en!(q_eds3);
         }
         enabled_dev_exts.push(c"VK_EXT_shader_object".as_ptr());
         exts.shader_object = true;
-        chain_en!(en_shader_obj);
+        chain_en!(q_shader_obj);
         enabled_dev_exts.push(c"VK_EXT_depth_clip_enable".as_ptr());
-        chain_en!(en_depth_clip);
-        let quad_control = q_quad.enabled != 0 && q_reconverge.enabled != 0;
+        chain_en!(q_depth_clip);
+        let quad_control = q_quad.shader_quad_control != 0 && q_reconverge.shader_maximal_reconvergence != 0;
         let mesh_multi_draw =
-            rdna3_mesh && quad_control && en_features.multiDrawIndirect != 0 && en_vk11.shaderDrawParameters != 0;
+            rdna3_mesh && quad_control && en_features.multi_draw_indirect != 0 && en_vk11.shader_draw_parameters != 0;
         exts.fragment_quad_derivatives =
-            pixel_packets && quad_control && en_vk12.vulkanMemoryModel != 0 && en_vk12.subgroupBroadcastDynamicId != 0;
+            pixel_packets && quad_control && en_vk12.vulkan_memory_model != 0 && en_vk12.subgroup_broadcast_dynamic_id != 0;
         if mesh_multi_draw || exts.fragment_quad_derivatives {
             enabled_dev_exts.push(c"VK_KHR_shader_quad_control".as_ptr());
             enabled_dev_exts.push(c"VK_KHR_shader_maximal_reconvergence".as_ptr());
-            chain_en!(en_quad);
-            chain_en!(en_reconverge);
+            chain_en!(q_quad);
+            chain_en!(q_reconverge);
         }
-        if avail_dev_exts.contains("VK_EXT_mesh_shader") && q_mesh.meshShader != 0 {
+        if avail_dev_exts.contains_key("VK_EXT_mesh_shader") && q_mesh.mesh_shader != 0 {
             enabled_dev_exts.push(c"VK_EXT_mesh_shader".as_ptr());
             exts.mesh_shader = true;
-            chain_en!(en_mesh);
+            chain_en!(q_mesh);
         }
-        if avail_dev_exts.contains("VK_KHR_push_descriptor") {
+        if avail_dev_exts.contains_key("VK_KHR_push_descriptor") {
             enabled_dev_exts.push(c"VK_KHR_push_descriptor".as_ptr());
             exts.push_descriptor = true;
         }
-        if avail_dev_exts.contains("VK_KHR_maintenance5") && q_maint5.maintenance5 != 0 {
+        if avail_dev_exts.contains_key("VK_KHR_maintenance5") && q_maint5.maintenance5 != 0 {
             enabled_dev_exts.push(c"VK_KHR_maintenance5".as_ptr());
             exts.maintenance5 = true;
-            chain_en!(en_maint5);
+            chain_en!(q_maint5);
         }
-        if avail_dev_exts.contains("VK_KHR_device_address_commands") && q_addr_cmds.enabled != 0 {
+        if exts.maintenance5 && q_generated.enabled != 0 && generated_props.supports_compute() {
+            enabled_dev_exts.push(c"VK_EXT_device_generated_commands".as_ptr());
+            exts.generated_compute = true;
+            q_generated.second = 0;
+            chain_en!(q_generated);
+        }
+        if avail_dev_exts.contains_key("VK_KHR_device_address_commands") && q_addr_cmds.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_device_address_commands".as_ptr());
             exts.device_address_commands = true;
-            chain_en!(en_addr_cmds);
+            chain_en!(q_addr_cmds);
         }
-        if avail_dev_exts.contains("VK_EXT_conditional_rendering") && q_cond.enabled != 0 {
+        if avail_dev_exts.contains_key("VK_EXT_conditional_rendering") && q_cond.conditional_rendering != 0 {
             enabled_dev_exts.push(c"VK_EXT_conditional_rendering".as_ptr());
             exts.conditional_rendering = true;
-            chain_en!(en_cond);
+            chain_en!(q_cond);
         }
-        if avail_dev_exts.contains("VK_AMD_buffer_marker") {
+        if avail_dev_exts.contains_key("VK_AMD_buffer_marker") {
             enabled_dev_exts.push(c"VK_AMD_buffer_marker".as_ptr());
             exts.buffer_marker = true;
         }
-        if avail_dev_exts.contains("VK_KHR_unified_image_layouts") && q_unified.enabled != 0 {
+        if avail_dev_exts.contains_key("VK_KHR_unified_image_layouts") && q_unified.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_unified_image_layouts".as_ptr());
             exts.unified_image_layouts = true;
-            chain_en!(en_unified);
+            chain_en!(q_unified);
         }
-        if avail_dev_exts.contains("VK_EXT_memory_budget") {
+        if avail_dev_exts.contains_key("VK_EXT_memory_budget") {
             enabled_dev_exts.push(c"VK_EXT_memory_budget".as_ptr());
             exts.memory_budget = true;
         }
-        if avail_dev_exts.contains("VK_EXT_memory_priority") && q_mem_priority.memoryPriority != 0 {
+        if avail_dev_exts.contains_key("VK_EXT_memory_priority") && q_mem_priority.memory_priority != 0 {
             enabled_dev_exts.push(c"VK_EXT_memory_priority".as_ptr());
             exts.memory_priority = true;
-            chain_en!(en_mem_priority);
+            chain_en!(q_mem_priority);
         }
-        if avail_dev_exts.contains("VK_KHR_maintenance8") && q_maint8.enabled != 0 {
+        if avail_dev_exts.contains_key("VK_KHR_maintenance8") && q_maint8.enabled != 0 {
             enabled_dev_exts.push(c"VK_KHR_maintenance8".as_ptr());
             exts.maintenance8 = true;
-            chain_en!(en_maint8);
+            chain_en!(q_maint8);
         }
-        if avail_dev_exts.contains("VK_EXT_device_fault") && q_fault.enabled != 0 {
+        if avail_dev_exts.contains_key("VK_EXT_device_fault") && q_fault.device_fault != 0 {
             enabled_dev_exts.push(c"VK_EXT_device_fault".as_ptr());
             exts.device_fault = true;
-            chain_en!(en_fault);
+            chain_en!(q_fault);
         }
-        if avail_dev_exts.contains("VK_EXT_image_view_min_lod") && q_min_lod.enabled != 0 {
+        if avail_dev_exts.contains_key("VK_EXT_image_view_min_lod") && q_min_lod.min_lod != 0 {
             enabled_dev_exts.push(c"VK_EXT_image_view_min_lod".as_ptr());
             exts.image_view_min_lod = true;
-            chain_en!(en_min_lod);
+            chain_en!(q_min_lod);
         }
-        if avail_dev_exts.contains("VK_EXT_conservative_rasterization") {
+        if avail_dev_exts.contains_key("VK_EXT_conservative_rasterization") {
             enabled_dev_exts.push(c"VK_EXT_conservative_rasterization".as_ptr());
             exts.conservative_rasterization = true;
         }
-        if avail_dev_exts.contains("VK_MESA_image_alignment_control")
+        if avail_dev_exts.contains_key("VK_MESA_image_alignment_control")
             && q_align.enabled != 0
             && (align_props.supportedImageAlignmentMask & 4096) != 0
         {
             enabled_dev_exts.push(c"VK_MESA_image_alignment_control".as_ptr());
             exts.image_alignment_4k = true;
-            chain_en!(en_align);
+            chain_en!(q_align);
         }
-        if avail_dev_exts.contains("VK_KHR_fragment_shader_barycentric") && q_bary.enabled != 0 {
+        if avail_dev_exts.contains_key("VK_KHR_fragment_shader_barycentric") && q_bary.fragment_shader_barycentric != 0 {
             enabled_dev_exts.push(c"VK_KHR_fragment_shader_barycentric".as_ptr());
             exts.fragment_shader_barycentric = true;
-            chain_en!(en_bary);
+            chain_en!(q_bary);
         }
-        if avail_dev_exts.contains("VK_EXT_shader_stencil_export") {
+        if avail_dev_exts.contains_key("VK_EXT_shader_stencil_export") {
             enabled_dev_exts.push(c"VK_EXT_shader_stencil_export".as_ptr());
             exts.shader_stencil_export = true;
         }
-        if avail_dev_exts.contains("VK_KHR_compute_shader_derivatives")
+        if avail_dev_exts.contains_key("VK_KHR_compute_shader_derivatives")
             && (q_derivatives.second != 0 || q_derivatives.enabled != 0)
         {
             enabled_dev_exts.push(c"VK_KHR_compute_shader_derivatives".as_ptr());
             exts.compute_derivative_groups = [q_derivatives.second != 0, q_derivatives.enabled != 0];
-            chain_en!(en_derivatives);
+            chain_en!(q_derivatives);
         }
         // Preset M's dot2 stages accumulate f16 pairs in f32 and use packed int8 products.
         let mut en_dot2 = VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE {
@@ -1416,69 +1476,90 @@ impl VkContext {
             ..Default::default()
         };
         if q_dot2.shaderMixedFloatDotProductFloat16AccFloat32 != 0
-            && en_vk13.shaderIntegerDotProduct != 0
-            && en_vk12.shaderFloat16 != 0
-            && en_vk12.shaderInt8 != 0
-            && en_features.shaderInt16 != 0
-            && en_vk11.storageBuffer16BitAccess != 0
-            && en_features.shaderStorageImageExtendedFormats != 0
+            && en_vk13.shader_integer_dot_product != 0
+            && en_vk12.shader_float16 != 0
+            && en_vk12.shader_int8 != 0
+            && en_features.shader_int16 != 0
+            && en_vk11.storage_buffer16_bit_access != 0
+            && en_features.shader_storage_image_extended_formats != 0
         {
             enabled_dev_exts.push(c"VK_VALVE_shader_mixed_float_dot_product".as_ptr());
             chain_en!(en_dot2);
             exts.dlss_dot2 = true;
         }
-        exts.dlss_basic = en_vk12.shaderFloat16 != 0 && en_features.shaderInt16 != 0 && en_features.shaderInt64 != 0
-            && en_vk11.storageBuffer16BitAccess != 0 && en_features.shaderStorageImageExtendedFormats != 0;
+        exts.dlss_basic = en_vk12.shader_float16 != 0 && en_features.shader_int16 != 0 && en_features.shader_int64 != 0
+            && en_vk11.storage_buffer16_bit_access != 0 && en_features.shader_storage_image_extended_formats != 0;
         if matrix {
             enabled_dev_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
-            chain_en!(en_coop);
-            exts.fsr_int8_matrix = fsr_matrix && en_vk12.vulkanMemoryModel != 0
-                && en_vk12.shaderInt8 != 0 && en_vk13.shaderIntegerDotProduct != 0;
-            exts.dlss_matrix = (fp8_exts || dlss) && exts.dlss_basic && en_vk12.vulkanMemoryModel != 0
-                && en_vk12.storageBuffer8BitAccess != 0 && (!fp8 || en_vk12.shaderInt8 != 0);
+            chain_en!(q_coop);
+            exts.fsr_int8_matrix = fsr_matrix && en_vk12.vulkan_memory_model != 0
+                && en_vk12.shader_int8 != 0 && en_vk13.shader_integer_dot_product != 0;
+            exts.dlss_matrix = ((fp8_exts && !fp8_emulated) || dlss) && exts.dlss_basic && en_vk12.vulkan_memory_model != 0
+                && en_vk12.storage_buffer8_bit_access != 0 && (!fp8 || en_vk12.shader_int8 != 0);
         }
-        if fp8 {
+        if have_float8 {
             enabled_dev_exts.push(c"VK_EXT_shader_float8".as_ptr());
-            exts.fp8_cooperative_matrix = true;
-            chain_en!(en_float8);
+            exts.fp8_cooperative_matrix = fp8 && !fp8_emulated;
+            exts.fp8_emulated = fp8 && fp8_emulated;
+            chain_en!(q_float8);
         }
-        if want_as && q_as.accelerationStructure != 0 {
+        if neural && neural::supported(have_float8, &en_features, &en_vk11, &en_vk12, &en_vk13, &q_workgroup) {
+            enabled_dev_exts.push(c"VK_KHR_workgroup_memory_explicit_layout".as_ptr());
+            q_workgroup.workgroup_memory_explicit_layout_scalar_block_layout = VK_FALSE;
+            chain_en!(q_workgroup);
+            if q_robustness.pipeline_robustness != 0 {
+                if robustness {
+                    enabled_dev_exts.push(c"VK_EXT_pipeline_robustness".as_ptr());
+                }
+                chain_en!(q_robustness);
+            }
+            exts.dlssnr = true;
+        }
+        if want_as && q_as.acceleration_structure != 0 {
             enabled_dev_exts.push(c"VK_KHR_deferred_host_operations".as_ptr());
             enabled_dev_exts.push(c"VK_KHR_acceleration_structure".as_ptr());
             exts.acceleration_structure = true;
             chain_en!(en_as);
-            if want_rq && q_rq.rayQuery != 0 {
+            if want_rq && q_rq.ray_query != 0 {
                 enabled_dev_exts.push(c"VK_KHR_ray_query".as_ptr());
                 exts.ray_query = true;
-                chain_en!(en_rq);
+                chain_en!(q_rq);
             }
-            if want_pos_fetch && q_pos_fetch.rayTracingPositionFetch != 0 {
+            if want_pos_fetch && q_pos_fetch.ray_tracing_position_fetch != 0 {
                 enabled_dev_exts.push(c"VK_KHR_ray_tracing_position_fetch".as_ptr());
                 exts.ray_tracing_position_fetch = true;
-                chain_en!(en_pos_fetch);
+                chain_en!(q_pos_fetch);
+            }
+            if want_rt_cull && q_rq.ray_query != 0 && q_rt_pipe.ray_traversal_primitive_culling != 0 {
+                enabled_dev_exts.push(c"VK_KHR_pipeline_library".as_ptr());
+                enabled_dev_exts.push(c"VK_KHR_ray_tracing_pipeline".as_ptr());
+                exts.ray_traversal_primitive_culling = true;
+                // Only request rayTraversalPrimitiveCulling (for SkipAABBsKHR on ray queries);
+                // leave rayTracingPipeline disabled so the driver does not allocate RT pipeline state.
+                chain_en!(en_rt_cull);
             }
         }
-        if avail_dev_exts.contains("VK_EXT_shader_module_identifier")
-            && q_module_id.enabled != 0
-            && q_vk13.pipelineCreationCacheControl != 0
+        if avail_dev_exts.contains_key("VK_EXT_shader_module_identifier")
+            && q_module_id.shader_module_identifier != 0
+            && q_vk13.pipeline_creation_cache_control != 0
         {
             enabled_dev_exts.push(c"VK_EXT_shader_module_identifier".as_ptr());
             exts.shader_module_identifier = true;
-            chain_en!(en_module_id);
+            chain_en!(q_module_id);
         }
-        if avail_dev_exts.contains("VK_KHR_shader_clock") && q_clock.enabled != 0 && q_clock.second != 0 {
+        if avail_dev_exts.contains_key("VK_KHR_shader_clock") && q_clock.shader_subgroup_clock != 0 && q_clock.shader_device_clock != 0 {
             enabled_dev_exts.push(c"VK_KHR_shader_clock".as_ptr());
             exts.shader_clock = true;
-            chain_en!(en_clock);
+            chain_en!(q_clock);
         }
         if hdr_requested
-            && avail_dev_exts.contains("VK_KHR_swapchain")
-            && avail_dev_exts.contains("VK_EXT_hdr_metadata")
+            && avail_dev_exts.contains_key("VK_KHR_swapchain")
+            && avail_dev_exts.contains_key("VK_EXT_hdr_metadata")
         {
             enabled_dev_exts.push(c"VK_EXT_hdr_metadata".as_ptr());
             exts.hdr_metadata = true;
         }
-        if avail_dev_exts.contains("VK_KHR_swapchain") {
+        if avail_dev_exts.contains_key("VK_KHR_swapchain") {
             enabled_dev_exts.push(c"VK_KHR_swapchain".as_ptr());
             exts.swapchain = true;
         }
@@ -1486,30 +1567,30 @@ impl VkContext {
             enabled_dev_exts.push(extension.as_ptr());
             exts.calibrated_timestamps = true;
         }
-        if present_wait_exts && q_present_id.enabled != 0 && q_present_wait.enabled != 0 {
+        if present_wait_exts && q_present_id.present_id != 0 && q_present_wait.present_wait != 0 {
             enabled_dev_exts.push(c"VK_KHR_present_id".as_ptr());
             enabled_dev_exts.push(c"VK_KHR_present_wait".as_ptr());
             exts.present_wait = true;
-            chain_en!(en_present_id);
-            chain_en!(en_present_wait);
+            chain_en!(q_present_id);
+            chain_en!(q_present_wait);
             if present_timing_exts && q_present_id2.enabled != 0 && q_present_timing.presentTiming != 0 {
                 enabled_dev_exts.push(c"VK_KHR_present_id2".as_ptr());
                 enabled_dev_exts.push(c"VK_EXT_present_timing".as_ptr());
                 exts.present_timing = true;
                 exts.present_at_time = q_present_timing.presentAtAbsoluteTime != 0;
-                chain_en!(en_present_id2);
-                chain_en!(en_present_timing);
+                chain_en!(q_present_id2);
+                chain_en!(q_present_timing);
             }
         }
         tracing::info!(
-            exposed = ?device_extension_revision(physical_device, &inst, "VK_EXT_present_timing"),
+            exposed = ?avail_dev_exts.get("VK_EXT_present_timing"),
             present_timing_feature = q_present_timing.presentTiming != 0,
             present_at_time = q_present_timing.presentAtAbsoluteTime != 0,
             enabled = exts.present_timing,
             depends = ?(
                 surface_capabilities2,
-                avail_dev_exts.contains("VK_KHR_present_id2"),
-                avail_dev_exts.contains("VK_KHR_calibrated_timestamps"),
+                avail_dev_exts.contains_key("VK_KHR_present_id2"),
+                avail_dev_exts.contains_key("VK_KHR_calibrated_timestamps"),
                 exts.present_wait
             ),
             "VK_EXT_present_timing (revision exposed; the feature; enabled; instance get_surface_capabilities2, present_id2, calibrated_timestamps, present_wait)"
@@ -1517,35 +1598,38 @@ impl VkContext {
         if anti_lag_exts && q_anti_lag.enabled != 0 {
             enabled_dev_exts.push(c"VK_AMD_anti_lag".as_ptr());
             exts.anti_lag = true;
-            chain_en!(en_anti_lag);
+            chain_en!(q_anti_lag);
         }
-        if api_version < VK_API_VERSION_1_4 && avail_dev_exts.contains("VK_KHR_map_memory2") {
+        if api_version < VK_API_VERSION_1_4 && avail_dev_exts.contains_key("VK_KHR_map_memory2") {
             enabled_dev_exts.push(c"VK_KHR_map_memory2".as_ptr());
         }
         {
-            if avail_dev_exts.contains("VK_KHR_external_memory_fd") {
+            if avail_dev_exts.contains_key("VK_KHR_external_memory_fd") {
                 enabled_dev_exts.push(c"VK_KHR_external_memory_fd".as_ptr());
                 exts.external_memory = true;
+                if super::host::driver_imports_dma_buf_heap(driver_id) && avail_dev_exts.contains_key("VK_EXT_external_memory_dma_buf") {
+                    enabled_dev_exts.push(c"VK_EXT_external_memory_dma_buf".as_ptr());
+                    exts.dma_buf = true;
+                }
             }
-            if avail_dev_exts.contains("VK_KHR_external_semaphore_fd") {
+            if avail_dev_exts.contains_key("VK_KHR_external_semaphore_fd") {
                 enabled_dev_exts.push(c"VK_KHR_external_semaphore_fd".as_ptr());
                 exts.external_semaphore = true;
             }
         }
 
-        if en_vk13.robustImageAccess != 0 && en_features.robustBufferAccess != 0 && exts.push_descriptor
-            && en_vk13.shaderIntegerDotProduct != 0 && en_features.shaderStorageImageExtendedFormats != 0
-            && props.limitsAndSparse[4] as u32 >= 204
+        if en_vk13.robust_image_access != 0 && en_features.robust_buffer_access != 0 && exts.push_descriptor
+            && en_vk13.shader_integer_dot_product != 0 && en_features.shader_storage_image_extended_formats != 0
+            && props.limits.max_push_constants_size >= 204
         {
-            exts.xefg = Some([props.vendorID, props.deviceID]);
+            exts.xefg = Some([props.vendor_id, props.device_id]);
         }
 
-        // NVIDIA's frame generation: the nvxrt layer answers these and takes them out before the driver sees them.
-        let dlssg_extensions = super::dlssg::provisioned()
-            && super::dlssg::EXTENSIONS.iter().all(|e| avail_dev_exts.contains(e.to_str().unwrap_or_default()));
-        if dlssg_extensions {
-            enabled_dev_exts.extend(super::dlssg::EXTENSIONS.iter().map(|e| e.as_ptr()));
-        }
+        let base_device_count = enabled_dev_exts.len();
+        let ngx = ngx.filter(|_| driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+            .and_then(|sr| sr.device(instance, physical_device, &avail_dev_exts, &enabled_dev_exts));
+        let dlssg = super::dlssg::provisioned()
+            && super::dlssg::EXTENSIONS.iter().all(|e| avail_dev_exts.contains_key(e.to_str().unwrap_or_default()));
 
         chain_en!(en_vk13);
         chain_en!(en_vk12);
@@ -1558,10 +1642,10 @@ impl VkContext {
         };
 
         let compute_lanes = crate::settings::settings().compute_lanes;
-        let mut queue_plan = plan_queues(
-            physical_device,
-            &inst,
-            QueueFacts::of(driver_props.driverID, arena_wanted, compute_lanes),
+        let queue_families = queue_families(physical_device, &inst);
+        let mut queue_plan = plan_from_families(
+            &queue_families,
+            QueueFacts::of(driver_id, arena_wanted, compute_lanes),
         )?;
         let framegen_acquire_family = queue_plan.spare.filter(|_| compute_lanes && super::framegen::wanted());
         if let Some(family) = framegen_acquire_family {
@@ -1589,33 +1673,53 @@ impl VkContext {
             pQueueCreateInfos: queue_create_infos.as_ptr(),
             enabledLayerCount: 0,
             ppEnabledLayerNames: std::ptr::null(),
-            enabledExtensionCount: enabled_dev_exts.len() as u32,
-            ppEnabledExtensionNames: enabled_dev_exts.as_ptr(),
+            enabledExtensionCount: 0,
+            ppEnabledExtensionNames: std::ptr::null(),
             pEnabledFeatures: std::ptr::null(),
         };
 
-        let mut device = pengvin_xr::host::attempt(&mut xr, |binding| unsafe {
-            binding.create_device(instance, physical_device, &dev_info)
-        }).unwrap_or(0);
-        let mut res = if device != 0 { VK_SUCCESS } else {
-            unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) }
+        let sr = ngx.as_ref().map(|sr| sr.names()).unwrap_or_default();
+        let mut attempts = device_attempts(sr, dlssg).into_iter();
+        let mut nvx_error = None;
+        let (device, keep_sr) = loop {
+            let attempt = attempts.next().unwrap();
+            enabled_dev_exts.truncate(base_device_count);
+            enabled_dev_exts.extend(attempt.names.iter().map(|name| name.as_ptr()));
+            dev_info.enabledExtensionCount = enabled_dev_exts.len() as u32;
+            dev_info.ppEnabledExtensionNames = enabled_dev_exts.as_ptr();
+            let mut device = pengvin_xr::host::attempt(&mut xr, |binding| unsafe {
+                binding.create_device(instance, physical_device, &dev_info)
+            }).unwrap_or(0);
+            let res = if device != 0 { VK_SUCCESS } else {
+                unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) }
+            };
+            if res == VK_SUCCESS {
+                if !attempt.fg && let Some(code) = nvx_error {
+                    super::dlssg::nv_unavailable(&format!("vkCreateDevice with NVX extensions failed ({code})"));
+                } else {
+                    super::dlssg::device_made(attempt.fg);
+                }
+                break (device, attempt.sr);
+            }
+            if attempts.len() == 0 {
+                return Err(VkError::Vulkan("vkCreateDevice", res));
+            }
+            if attempt.fg {
+                nvx_error = Some(res);
+            }
+            tracing::warn!(res, "Retrying vkCreateDevice with fewer optional extensions");
         };
-        if res != VK_SUCCESS && dlssg_extensions {
-            super::dlssg::nv_unavailable(&format!("vkCreateDevice with NVX extensions failed ({res})"));
-            dev_info.enabledExtensionCount -= super::dlssg::EXTENSIONS.len() as u32;
-            device = 0;
-            res = unsafe { (inst.create_device)(physical_device, &dev_info, std::ptr::null(), &mut device) };
-        }
-        if res != VK_SUCCESS {
-            unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
-            return Err(VkError::Vulkan("vkCreateDevice", res));
-        }
-        super::dlssg::device_made(dlssg_extensions);
+        let ngx = ngx.filter(|_| keep_sr);
 
-        let dev = VkDeviceFns::load(inst.get_device_proc_addr, device).map_err(|e| {
-            unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
-            VkError::Loader(e)
+        let mut dev = VkDeviceFns::load(inst.get_device_proc_addr, device).map_err(|why| {
+            if let Some(destroy) = unsafe { load_device_fn::<PFN_vkDestroyDevice>(inst.get_device_proc_addr, device, c"vkDestroyDevice") } {
+                unsafe { destroy(device, std::ptr::null()) };
+            }
+            VkError::Loader(why)
         })?;
+        crate::footprint::intercept(&mut dev);
+        let pending_device = Pending(device, dev.destroy_device);
+        let mut um_caps = UmCaps::read(unified_memory_facts(inst.get_device_proc_addr, device))?;
         crate::footprint::device_created(&inst, physical_device, &memory_properties, exts.memory_budget);
 
         let mut queue_handles: Vec<((u32, u32), VkQueueHandle)> = Vec::new();
@@ -1635,7 +1739,7 @@ impl VkContext {
         let compute_queue = get_or_fetch_queue(queue_plan.compute.0, queue_plan.compute.1);
         let transfer_queue = get_or_fetch_queue(queue_plan.transfer.0, queue_plan.transfer.1);
         let lane_keys = lane_queues(&queue_plan);
-        let framegen_key = super::framegen::wanted()
+        let framegen_key = (super::framegen::wanted() || super::dlssg::wanted())
             .then(|| urgent_lane_of(&lane_keys, queue_plan.graphics.0, queue_plan.compute.0))
             .flatten()
             .map(|l| lane_keys[l]);
@@ -1662,15 +1766,21 @@ impl VkContext {
         };
         VkError::check("vkCreatePipelineCache", cache_res)?;
 
-        let descriptors = DescriptorExtractor::new(device, dev.get_descriptor_ext, dev.create_sampler, dev.destroy_sampler, desc_buf_props);
+        let descriptors = DescriptorExtractor::new(
+            device,
+            dev.get_descriptor_ext,
+            dev.create_sampler,
+            dev.destroy_sampler,
+            &desc_buf_props,
+            props.limits.max_sampler_anisotropy,
+        );
         let sparse_images_missing = super::sparse_image::sparse_images_missing(
-            q_features2.features.sparseBinding != 0,
-            q_features2.features.sparseResidencyImage2D != 0,
+            q_features2.features.sparse_binding != 0,
+            q_features2.features.sparse_residency_image2_d != 0,
             queue_plan.graphics_sparse,
         );
         let sparse_images = sparse_images_missing.is_none();
 
-        let mut um_caps = UmCaps::read(unified_memory_facts(inst.get_device_proc_addr, device))?;
         let rdna1 = um_caps.features.is_some_and(|f| f.gfx_version == super::host::GFX10_1);
         let format_support = super::image::FormatSupport::probe(&inst, physical_device, rdna1);
         super::image::set_format_support(format_support);
@@ -1689,18 +1799,19 @@ impl VkContext {
             [graphics_queue.family(), compute_queue.family(), transfer_queue.family()],
             queue_plan.arena.map(|(family, _)| family),
         );
-        let arena_facts = (!driver_maps_title_memory).then(|| {
-            let (sparse_address_space, non_resident_strict) = ArenaFacts::sparse_limits(&props);
-            ArenaFacts {
-                sparse_binding: q_features2.features.sparseBinding != 0,
-                sparse_residency_buffer: q_features2.features.sparseResidencyBuffer != 0,
-                sparse_residency_aliased: q_features2.features.sparseResidencyAliased != 0,
-                sparse_queue: sparse_queue.is_some(),
-                sparse_address_space,
-                max_buffer_size: max_buffer_size(&inst, physical_device),
-                card_memory: ArenaFacts::card_memory(&memory_properties, u32::MAX),
-                non_resident_strict,
-            }
+        let control = um_caps.abi.and_then(|_| unified_memory_control(inst.get_device_proc_addr, device));
+        let driver_maps_title_memory = driver_maps_title_memory || control.is_some_and(|ops| {
+            ops.buffer.is_some() && (ops.flags & VK_UNIFIED_MEMORY_DEVICE_VIEWS_PENGVIN == 0 || ops.window.is_some())
+        });
+        let arena_facts = (!driver_maps_title_memory).then(|| ArenaFacts {
+            sparse_binding: q_features2.features.sparse_binding != 0,
+            sparse_residency_buffer: q_features2.features.sparse_residency_buffer != 0,
+            sparse_residency_aliased: q_features2.features.sparse_residency_aliased != 0,
+            sparse_queue: sparse_queue.is_some(),
+            sparse_address_space: props.limits.sparse_address_space_size,
+            max_buffer_size: maintenance4.max_buffer_size,
+            card_memory: ArenaFacts::card_memory(&memory_properties, u32::MAX),
+            non_resident_strict: props.sparse_properties.residency_non_resident_strict != 0,
         });
         let arena_missing = arena_facts.and_then(|facts| facts.missing(arena::SPAN));
         if let Some(facts) = arena_facts {
@@ -1718,6 +1829,7 @@ impl VkContext {
                 dev.set_debug_utils_object_tag,
                 unified_memory_bind(inst.get_device_proc_addr, device),
                 unified_memory_pages(inst.get_device_proc_addr, device),
+                control,
                 memory_fd.map(|f| unsafe { std::mem::transmute::<PFN_vkVoidFunction, PFN_vkGetMemoryFdKHR>(f) }),
             )
         });
@@ -1740,23 +1852,27 @@ impl VkContext {
                     families: &shared_families,
                     memory: &memory_properties,
                     acceleration_structure: exts.acceleration_structure,
-                    capture_replay: en_vk12.bufferDeviceAddressCaptureReplay != 0,
+                    capture_replay: en_vk12.buffer_device_address_capture_replay != 0,
+                    holes: &holes,
                 },
                 arena::SPAN,
             )
             .and_then(|arena| {
+                if arena.buffers().cut() {
+                    crate::um::heaps_from_host();
+                }
                 let on = feed::On {
                     device,
                     dev: &dev,
                     queue: transfer_queue.clone(),
                     memory: &memory_properties,
-                    arena: arena.buffer(),
+                    arena: arena.buffers(),
                     origin: arena.origin(),
                 };
                 match VkCopies::new(on) {
                     Ok((copies, clock)) => {
                         let watch =
-                            Dirty::arena(driver_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY);
+                            Dirty::arena(driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY);
                         Ok(ArenaMemory::new(arena, Feed::new(copies, watch, clock)))
                     }
                     Err(missing) => {
@@ -1772,15 +1888,15 @@ impl VkContext {
             }
         });
 
+        let present_overlay_layer = detect_present_overlay(dev.queue_present_khr);
+        let present_overlay = present_overlay_layer.is_some();
+
         pengvin_probe::context("card", &device_name);
-        pengvin_probe::context(
-            "driver version",
-            &format!("{}.{}.{}", props.driverVersion >> 22, (props.driverVersion >> 12) & 0x3ff, props.driverVersion & 0xfff),
-        );
+        pengvin_probe::context("driver version", &version);
         tracing::info!(
             device = %device_name,
-            vendor = format_args!("{:#06x}", props.vendorID),
-            device_id = format_args!("{:#06x}", props.deviceID),
+            vendor = format_args!("{:#06x}", props.vendor_id),
+            device_id = format_args!("{:#06x}", props.device_id),
             gfx_family = graphics_queue.family(),
             compute_family = compute_queue.family(),
             transfer_family = transfer_queue.family(),
@@ -1788,6 +1904,7 @@ impl VkContext {
             urgent_lane = ?urgent_lane,
             framegen_present = framegen_present.is_some(),
             framegen_acquire = ?framegen_acquire.as_ref().map(|q| (q.family(), q.index())),
+            present_overlay = ?present_overlay_layer,
             transfer_lanes = lanes.iter().filter(|q| q.family() == transfer_queue.family() && q.family() != compute_queue.family()).count(),
             desc_buf = exts.descriptor_buffer,
             eds3 = exts.extended_dynamic_state3,
@@ -1805,12 +1922,16 @@ impl VkContext {
             "initialized unified Vulkan 1.3+ VkContext"
         );
 
+        let ngx = ngx.and_then(|sr| sr.init(instance, physical_device, device, lib.get_instance_proc_addr, inst.get_device_proc_addr));
         let xr = xr.and_then(|binding| unsafe {
             binding.bind(instance, physical_device, device, queue_plan.graphics)
                 .inspect_err(|error| pengvin_xr::host::fallback(error)).ok().map(Mutex::new)
         });
+        std::mem::forget(pending_device);
+        std::mem::forget(pending_instance);
         Ok(Self {
             xr,
+            ngx,
             lib,
             instance,
             physical_device,
@@ -1819,81 +1940,92 @@ impl VkContext {
             dev,
             api_version,
             device_name,
-            vendor_id: props.vendorID,
+            properties: props,
+            queue_families,
+            retiler: Default::default(),
+            device_uuid: device_id.device_uuid,
             pci_address,
             extensions: exts,
             hdr10_colorspace,
-            subgroup_size_control: en_vk13.subgroupSizeControl != 0,
-            compute_full_subgroups: en_vk13.computeFullSubgroups != 0,
-            vulkan_memory_model: en_vk12.vulkanMemoryModel != 0 && en_vk12.vulkanMemoryModelDeviceScope != 0,
-            subgroup_size_props,
+            subgroups: Subgroups {
+                control: en_vk13.subgroup_size_control != 0,
+                full: en_vk13.compute_full_subgroups != 0,
+                stages: subgroup_size_props.required_subgroup_size_stages.as_raw(),
+                min: subgroup_size_props.min_subgroup_size,
+                max: subgroup_size_props.max_subgroup_size,
+            },
+            vulkan_memory_model: en_vk12.vulkan_memory_model != 0 && en_vk12.vulkan_memory_model_device_scope != 0,
             memory_properties,
             format_support,
             sparse_images,
-            driver_id: driver_props.driverID,
-            shader_rounding_mode_rtz_f16: float_controls_props.shaderRoundingModeRTZFloat16 != 0,
+            driver_id,
+            storage_input_output16: en_vk11.storage_input_output16 != 0,
+            shader_rounding_mode_rtz_f16: float_controls_props.shader_rounding_mode_rtz_float16 != 0,
+            exact_floats: [
+                float_controls_props.shader_rounding_mode_rte_float16,
+                float_controls_props.shader_rounding_mode_rte_float32,
+                float_controls_props.shader_rounding_mode_rte_float64,
+                float_controls_props.shader_signed_zero_inf_nan_preserve_float16,
+                float_controls_props.shader_signed_zero_inf_nan_preserve_float32,
+                float_controls_props.shader_signed_zero_inf_nan_preserve_float64,
+            ]
+            .iter()
+            .all(|&supported| supported != 0),
             f32_denormals: super::host::F32Denormals {
-                flush_to_zero: float_controls_props.shaderDenormFlushToZeroFloat32 != 0,
-                preserve: float_controls_props.shaderDenormPreserveFloat32 != 0,
-                independence: float_controls_props.denormBehaviorIndependence,
+                flush_to_zero: float_controls_props.shader_denorm_flush_to_zero_float32 != 0,
+                preserve: float_controls_props.shader_denorm_preserve_float32 != 0,
+                independence: float_controls_props.denorm_behavior_independence.as_raw() as u32,
             },
-            max_compute_lds,
-            max_mesh_lds: mesh_shader_props.maxMeshSharedMemorySize,
+            max_mesh_lds: mesh_shader_props.max_mesh_shared_memory_size,
             mesh_multi_draw,
-            mesh_grid_limits: mesh_shader_props.maxMeshWorkGroupCount[0] >= pengvin_shader::spirv::MESH_GROUPS
-                && mesh_shader_props.maxMeshWorkGroupCount[1] >= pengvin_shader::spirv::MESH_ROW_COUNT
-                && mesh_shader_props.maxMeshWorkGroupTotalCount >= pengvin_shader::spirv::MESH_GROUPS * pengvin_shader::spirv::MESH_ROW_COUNT,
-            max_task_lds: mesh_shader_props.maxTaskSharedMemorySize,
-            descriptor_buffer_props: desc_buf_props,
+            mesh_grid_limits: mesh_shader_props.max_mesh_work_group_count[0] >= pengvin_shader::spirv::MESH_GROUPS
+                && mesh_shader_props.max_mesh_work_group_count[1] >= pengvin_shader::spirv::MESH_ROW_COUNT
+                && mesh_shader_props.max_mesh_work_group_total_count >= pengvin_shader::spirv::MESH_GROUPS * pengvin_shader::spirv::MESH_ROW_COUNT,
+            max_task_lds: mesh_shader_props.max_task_shared_memory_size,
             descriptor_indexing: DescriptorIndexing {
-                sampled_image_update_after_bind: en_vk12
-                    .descriptorBindingSampledImageUpdateAfterBind
-                    != 0,
-                storage_image_update_after_bind: en_vk12
-                    .descriptorBindingStorageImageUpdateAfterBind
-                    != 0,
-                update_unused_while_pending: en_vk12.descriptorBindingUpdateUnusedWhilePending != 0,
-                partially_bound: en_vk12.descriptorBindingPartiallyBound != 0,
-                storage_image_multisample: en_features.shaderStorageImageMultisample != 0,
-                image_cube_array: en_features.imageCubeArray != 0,
-                runtime_descriptor_array: en_vk12.runtimeDescriptorArray != 0,
-                sampled_image_dynamic_indexing: en_features.shaderSampledImageArrayDynamicIndexing
-                    != 0,
-                storage_image_dynamic_indexing: en_features.shaderStorageImageArrayDynamicIndexing
-                    != 0,
-                sampled_image_non_uniform_indexing: en_vk12
-                    .shaderSampledImageArrayNonUniformIndexing
-                    != 0,
-                storage_image_non_uniform_indexing: en_vk12
-                    .shaderStorageImageArrayNonUniformIndexing
-                    != 0,
-                image_gather_extended: en_features.shaderImageGatherExtended != 0,
-                resource_min_lod: en_features.shaderResourceMinLod != 0,
-                limits: VkPhysicalDeviceDescriptorIndexingProperties {
-                    pNext: std::ptr::null_mut(),
+                texel_buffers: en_vk12.shader_uniform_texel_buffer_array_dynamic_indexing != 0
+                    && en_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing != 0
+                    && en_vk12.shader_storage_texel_buffer_array_dynamic_indexing != 0
+                    && en_vk12.shader_storage_texel_buffer_array_non_uniform_indexing != 0,
+                missing: [
+                    (en_vk12.descriptor_binding_sampled_image_update_after_bind, "descriptorBindingSampledImageUpdateAfterBind"),
+                    (en_vk12.descriptor_binding_storage_image_update_after_bind, "descriptorBindingStorageImageUpdateAfterBind"),
+                    (en_vk12.descriptor_binding_update_unused_while_pending, "descriptorBindingUpdateUnusedWhilePending"),
+                    (en_vk12.descriptor_binding_partially_bound, "descriptorBindingPartiallyBound"),
+                    (en_features.shader_storage_image_multisample, "shaderStorageImageMultisample"),
+                    (en_features.image_cube_array, "imageCubeArray"),
+                    (en_vk12.runtime_descriptor_array, "runtimeDescriptorArray"),
+                    (en_features.shader_sampled_image_array_dynamic_indexing, "shaderSampledImageArrayDynamicIndexing"),
+                    (en_features.shader_storage_image_array_dynamic_indexing, "shaderStorageImageArrayDynamicIndexing"),
+                    (en_vk12.shader_sampled_image_array_non_uniform_indexing, "shaderSampledImageArrayNonUniformIndexing"),
+                    (en_vk12.shader_storage_image_array_non_uniform_indexing, "shaderStorageImageArrayNonUniformIndexing"),
+                    (en_features.shader_image_gather_extended, "shaderImageGatherExtended"),
+                    (en_features.shader_resource_min_lod, "shaderResourceMinLod"),
+                ].into_iter().filter_map(|(on, name)| (on == 0).then_some(name)).collect(),
+                limits: vk::PhysicalDeviceDescriptorIndexingProperties {
+                    p_next: std::ptr::null_mut(),
                     ..indexing_props
                 },
             },
-            acceleration_structure_props: as_props,
-            timestamp_period_ns,
-            graphics_timestamp_valid_bits: queue_plan.graphics_timestamp_valid_bits,
-            compute_timestamp_valid_bits: queue_plan.compute_timestamp_valid_bits,
-            host_query_reset: en_vk12.hostQueryReset != 0,
-            stamp_families: [queue_plan.graphics.0, queue_plan.compute.0, queue_plan.transfer.0],
+            scratch_alignment: u64::from(as_props.min_acceleration_structure_scratch_offset_alignment).max(256),
+            host_query_reset: en_vk12.host_query_reset != 0,
             probe_clock,
-            max_sampler_lod_bias,
-            storage_int16: en_features.shaderInt16 != 0 && en_vk11.storageBuffer16BitAccess != 0,
-            geometry_shader: en_features.geometryShader != 0,
-            tessellation_shader: en_features.tessellationShader != 0,
-            task_shader: exts.mesh_shader && en_mesh.taskShader != 0,
-            shader_binary_uuid: shader_object_props.shaderBinaryUUID,
-            shader_binary_version: shader_object_props.shaderBinaryVersion,
-            sampler_filter_minmax: en_vk12.samplerFilterMinmax != 0,
-            filter_minmax_image_component_mapping: minmax_props.filterMinmaxImageComponentMapping != 0,
+            storage_int16: en_features.shader_int16 != 0 && en_vk11.storage_buffer16_bit_access != 0,
+            geometry_shader: en_features.geometry_shader != 0,
+            tessellation_shader: en_features.tessellation_shader != 0,
+            task_shader: exts.mesh_shader && q_mesh.task_shader != 0,
+            shader_binary_uuid: shader_object_props.shader_binary_uuid,
+            shader_binary_version: shader_object_props.shader_binary_version,
+            sampler_filter_minmax: en_vk12.sampler_filter_minmax != 0,
+            filter_minmax_image_component_mapping: minmax_props.filter_minmax_image_component_mapping != 0,
             shared_families,
             sparse_queue,
             title_provider,
             arena_facts,
+            queues: queue_handles.into_iter().map(|(_, handle)| {
+                let raw = *handle.lock();
+                (raw, handle)
+            }).collect(),
             graphics_queue,
             compute_queue,
             transfer_queue,
@@ -1901,14 +2033,20 @@ impl VkContext {
             urgent_lane,
             framegen_present,
             framegen_acquire,
+            present_overlay,
             pipeline_cache,
             descriptors,
             um_anchor: OnceLock::new(),
             host: OnceLock::new(),
             um_caps,
+            portable,
         })
     }
 
+
+    pub fn timestamp_bits(&self, family: u32) -> u32 {
+        self.queue_families.get(family as usize).map_or(0, |f| f.timestampValidBits)
+    }
 
     pub fn graphics_queue(&self) -> &VkQueueHandle {
         &self.graphics_queue
@@ -1926,6 +2064,10 @@ impl VkContext {
         &self.transfer_queue
     }
 
+    pub(super) fn stamp_families(&self) -> [u32; 3] {
+        [self.graphics_queue.family(), self.compute_queue.family(), self.transfer_queue.family()]
+    }
+
     pub fn lanes(&self) -> &[VkQueueHandle] {
         &self.lanes
     }
@@ -1933,7 +2075,7 @@ impl VkContext {
     pub fn urgent_lane(&self) -> Option<usize> {
         self.urgent_lane.filter(|_| {
             !super::framegen::holds_queue()
-                && !(self.framegen_present.is_some() && super::dlssg::mode() == Some(super::dlssg::Mode::Fsr))
+                && !(self.framegen_present.is_some() && super::dlssg::mode().is_some())
         })
     }
 
@@ -1949,17 +2091,99 @@ impl VkContext {
         self.framegen_acquire.as_ref()
     }
 
+    pub(crate) fn present_overlay(&self) -> bool {
+        self.present_overlay
+    }
+
     pub fn pipeline_cache(&self) -> VkPipelineCache {
         self.pipeline_cache
+    }
+
+    pub(super) fn sampler(&self, info: &VkSamplerCreateInfo) -> Result<Sampler<'_>, VkError> {
+        let mut raw = VK_NULL_HANDLE;
+        VkError::check("vkCreateSampler", unsafe {
+            (self.dev.create_sampler)(self.device, info, std::ptr::null(), &mut raw)
+        })?;
+        Ok(Sampler { ctx: self, raw })
+    }
+
+    pub(super) fn shader(&self, spirv: &[u32]) -> Result<ShaderModule<'_>, VkError> {
+        let module_info = VkShaderModuleCreateInfo {
+            sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            codeSize: std::mem::size_of_val(spirv),
+            pCode: spirv.as_ptr(),
+        };
+        let mut module = VK_NULL_HANDLE;
+        // SAFETY: the words outlive the call.
+        VkError::check("vkCreateShaderModule", unsafe {
+            (self.dev.create_shader_module)(self.device, &module_info, std::ptr::null(), &mut module)
+        })?;
+        Ok(ShaderModule { ctx: self, raw: module })
+    }
+
+    pub fn subgroup(&self, stage: VkFlags, lanes: u32) -> Option<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> {
+        Some(VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            requiredSubgroupSize: self.subgroups.required(stage, lanes)?,
+        })
+    }
+
+    pub(super) fn compute_variant(
+        &self,
+        spirv: &[u32],
+        layout: VkPipelineLayout,
+        cache: VkPipelineCache,
+        flags: VkFlags,
+        subgroup: Option<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo>,
+    ) -> Result<VkPipeline, VkError> {
+        let module = self.shader(spirv)?;
+        let info = VkComputePipelineCreateInfo {
+            sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags,
+            stage: VkPipelineShaderStageCreateInfo {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                pNext: subgroup.as_ref().map_or(std::ptr::null(), |s| std::ptr::from_ref(s).cast()),
+                flags: if subgroup.is_some() { VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT } else { 0 },
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: module.raw,
+                pName: c"main".as_ptr(),
+                pSpecializationInfo: std::ptr::null(),
+            },
+            layout,
+            basePipelineHandle: VK_NULL_HANDLE,
+            basePipelineIndex: -1,
+        };
+        let mut pipeline = VK_NULL_HANDLE;
+        // SAFETY: the module and the layout are live; the pipeline, once made, no longer needs the module.
+        let made = unsafe {
+            (self.dev.create_compute_pipelines)(self.device, cache, 1, &info, std::ptr::null(), &mut pipeline)
+        };
+        VkError::check("vkCreateComputePipelines", made)?;
+        if pipeline == VK_NULL_HANDLE {
+            return Err(VkError::Vulkan("vkCreateComputePipelines", made));
+        }
+        Ok(pipeline)
     }
 
     pub fn descriptors(&self) -> &DescriptorExtractor {
         &self.descriptors
     }
 
+    pub(super) fn queue_by_handle(&self, raw: VkQueue) -> Option<&VkQueueHandle> {
+        self.queues.iter().find(|(q, _)| *q == raw).map(|(_, queue)| queue)
+    }
+
+    pub(super) fn wait_device(&self) -> VkResult {
+        let _queues: Vec<_> = self.queues.iter().map(|(_, h)| h.lock()).collect();
+        unsafe { (self.dev.device_wait_idle)(self.device) }
+    }
+
     pub fn wait_idle(&self) -> Result<(), VkError> {
-        let res = unsafe { (self.dev.device_wait_idle)(self.device) };
-        VkError::check("vkDeviceWaitIdle", res)
+        VkError::check("vkDeviceWaitIdle", self.wait_device())
     }
 
 
@@ -2002,10 +2226,18 @@ impl VkContext {
     }
 
     pub fn wait_fence(&self, fence: VkFence) -> Result<(), VkError> {
-        let res = wait_gpu(u64::MAX, "VK_ERROR_DEVICE_LOST in vkWaitForFences", |ns| unsafe {
+        self.wait_fence_for(fence, u64::MAX).map(|_| ())
+    }
+
+    pub(super) fn wait_fence_for(&self, fence: VkFence, timeout_ns: u64) -> Result<bool, VkError> {
+        let res = wait_gpu(timeout_ns, "VK_ERROR_DEVICE_LOST in vkWaitForFences", |ns| unsafe {
             (self.dev.wait_for_fences)(self.device, 1, &fence, VK_TRUE, ns)
         });
-        VkError::check("vkWaitForFences", res)
+        match res {
+            VK_SUCCESS => Ok(true),
+            VK_TIMEOUT => Ok(false),
+            other => Err(VkError::Vulkan("vkWaitForFences", other)),
+        }
     }
 
     pub fn wait_timeline(
@@ -2032,6 +2264,7 @@ impl VkContext {
         }
     }
 
+    #[cfg(test)]
     pub fn signal_timeline(&self, sem: VkSemaphore, value: u64) -> Result<(), VkError> {
         let info = VkSemaphoreSignalInfo {
             sType: VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
@@ -2079,6 +2312,16 @@ impl VkContext {
         Some((budget.heapBudget, budget.heapUsage))
     }
 
+    pub(super) fn residency(&self, heap: u32) -> Option<crate::residency::HeapBudget> {
+        let (budget, used) = self.heap_budget(heap)?;
+        let capacity = self.memory_properties.memoryHeaps.get(heap as usize)?.size;
+        Some(crate::residency::HeapBudget::new(capacity, budget, used, self.heap_headroom(heap)))
+    }
+
+    pub fn measured_heap(&self, heap: u32) -> Option<crate::residency::HeapBudget> {
+        self.residency(heap).filter(|r| r.known)
+    }
+
     pub fn heap_headroom(&self, heap: u32) -> u64 {
         self.host().pool.headroom(heap)
     }
@@ -2092,12 +2335,7 @@ impl VkContext {
         let Some(kind) = types.get(memory_type as usize) else {
             return false;
         };
-        let heap = kind.heapIndex;
-        let Some((budget, usage)) = self.heap_budget(heap) else {
-            return true;
-        };
-        let slack = self.heap_headroom(heap);
-        usage.saturating_add(bytes).saturating_add(slack) <= budget
+        self.residency(kind.heapIndex).is_none_or(|room| room.available() >= bytes)
     }
 
     pub fn find_memory_type(
@@ -2108,21 +2346,14 @@ impl VkContext {
     ) -> Option<u32> {
         let count = self.memory_properties.memoryTypeCount as usize;
         let types = &self.memory_properties.memoryTypes[..count.min(32)];
-        let want = required | preferred;
-        if let Some(idx) = types
-            .iter()
-            .enumerate()
-            .position(|(i, mt)| (type_bits & (1u32 << i)) != 0 && (mt.propertyFlags & want) == want)
-        {
-            return Some(idx as u32);
-        }
-        types
-            .iter()
-            .enumerate()
-            .position(|(i, mt)| {
-                (type_bits & (1u32 << i)) != 0 && (mt.propertyFlags & required) == required
+        let select = |want| {
+            types.iter().enumerate().position(|(i, mt)| {
+                type_bits & (1 << i) != 0
+                    && mt.propertyFlags & want == want
+                    && super::host::ordinary_memory(mt.propertyFlags & !required)
             })
-            .map(|i| i as u32)
+        };
+        select(required | preferred).or_else(|| select(required)).map(|i| i as u32)
     }
 
     #[track_caller]
@@ -2132,7 +2363,7 @@ impl VkContext {
         usage: VkFlags,
         memory_props: VkFlags,
         bda: bool,
-    ) -> Result<VkBufferAlloc, VkError> {
+    ) -> Result<Buffer<'_>, VkError> {
         self.create_buffer_families(size, usage, memory_props, bda, &[], u32::MAX)
     }
 
@@ -2144,7 +2375,7 @@ impl VkContext {
         usage: VkFlags,
         memory_props: VkFlags,
         bda: bool,
-    ) -> Result<VkBufferAlloc, VkError> {
+    ) -> Result<Buffer<'_>, VkError> {
         self.create_shared_buffer_in(size, usage, memory_props, bda, u32::MAX)
     }
 
@@ -2156,7 +2387,7 @@ impl VkContext {
         memory_props: VkFlags,
         bda: bool,
         allowed_types: u32,
-    ) -> Result<VkBufferAlloc, VkError> {
+    ) -> Result<Buffer<'_>, VkError> {
         self.create_buffer_families(size, usage, memory_props, bda, &self.shared_families, allowed_types)
     }
 
@@ -2169,24 +2400,49 @@ impl VkContext {
         bda: bool,
         families: &[u32],
         allowed_types: u32,
-    ) -> Result<VkBufferAlloc, VkError> {
+    ) -> Result<Buffer<'_>, VkError> {
         let full_usage = if bda {
             usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
         } else {
             usage
         };
-        let buf_info = buffer_create_info(size, full_usage, families, std::ptr::null());
+        let usage2 = ash::vk::BufferUsageFlags2CreateInfoKHR::default()
+            .usage(ash::vk::BufferUsageFlags2KHR::from_raw(u64::from(full_usage)));
+        let next = if full_usage & super::generated::PREPROCESS_BUFFER != 0 {
+            (&raw const usage2).cast()
+        } else {
+            std::ptr::null()
+        };
+        let buf_info = buffer_create_info(size, full_usage, families, next);
         let mut buffer = VK_NULL_HANDLE;
         let res = unsafe {
             (self.dev.create_buffer)(self.device, &buf_info, std::ptr::null(), &mut buffer)
         };
         VkError::check("vkCreateBuffer", res)?;
+        let mut alloc = Buffer {
+            ctx: self,
+            info: BufferInfo {
+                buffer,
+                memory: VK_NULL_HANDLE,
+                size,
+                device_address: 0,
+                mapped: std::ptr::null_mut(),
+            },
+        };
 
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (self.dev.get_buffer_memory_requirements)(self.device, buffer, &mut reqs) };
 
-        let Some(mem_type) = self.find_memory_type(reqs.memoryTypeBits & allowed_types, memory_props, 0) else {
-            unsafe { (self.dev.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+        let preferred = if self.driver_id == VK_DRIVER_ID_MESA_NVK
+            && usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            && memory_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT != 0
+            && memory_props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT == 0
+        {
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+        } else {
+            0
+        };
+        let Some(mem_type) = self.find_memory_type(reqs.memoryTypeBits & allowed_types, memory_props, preferred) else {
             return Err(VkError::Unsupported(format!(
                 "no Vulkan memory type matching bits={:#x} props={:#x}",
                 reqs.memoryTypeBits, memory_props
@@ -2214,188 +2470,42 @@ impl VkContext {
         let res = unsafe {
             (self.dev.allocate_memory)(self.device, &alloc_info, std::ptr::null(), &mut memory)
         };
-        if res != VK_SUCCESS {
-            unsafe { (self.dev.destroy_buffer)(self.device, buffer, std::ptr::null()) };
-            return Err(VkError::Vulkan("vkAllocateMemory", res));
-        }
-
+        VkError::check("vkAllocateMemory", res)?;
+        alloc.info.memory = memory;
         let res = unsafe { (self.dev.bind_buffer_memory)(self.device, buffer, memory, 0) };
-        if res != VK_SUCCESS {
-            unsafe {
-                (self.dev.free_memory)(self.device, memory, std::ptr::null());
-                (self.dev.destroy_buffer)(self.device, buffer, std::ptr::null());
-            }
-            return Err(VkError::Vulkan("vkBindBufferMemory", res));
-        }
+        VkError::check("vkBindBufferMemory", res)?;
 
-        let device_address = if bda {
+        if (memory_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 {
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let res =
+                unsafe { (self.dev.map_memory)(self.device, memory, 0, VK_WHOLE_SIZE, 0, &mut ptr) };
+            VkError::check("vkMapMemory", res)?;
+            alloc.info.mapped = ptr.cast();
+        }
+        if bda {
             let bda_info = VkBufferDeviceAddressInfo {
                 sType: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
                 pNext: std::ptr::null(),
                 buffer,
             };
-            unsafe { (self.dev.get_buffer_device_address)(self.device, &bda_info) }
-        } else {
-            0
-        };
-
-        let mut mapped: *mut u8 = std::ptr::null_mut();
-        if (memory_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 {
-            let mut ptr: *mut c_void = std::ptr::null_mut();
-            let res =
-                unsafe { (self.dev.map_memory)(self.device, memory, 0, VK_WHOLE_SIZE, 0, &mut ptr) };
-            if res != VK_SUCCESS {
-                unsafe {
-                    (self.dev.free_memory)(self.device, memory, std::ptr::null());
-                    (self.dev.destroy_buffer)(self.device, buffer, std::ptr::null());
-                }
-                return Err(VkError::Vulkan("vkMapMemory", res));
-            }
-            mapped = ptr.cast();
+            alloc.info.device_address = unsafe { (self.dev.get_buffer_device_address)(self.device, &bda_info) };
+            super::memory::note_buffer(alloc.device_address, size);
         }
-
-        Ok(VkBufferAlloc {
-            buffer,
-            memory,
-            size,
-            device_address,
-            mapped,
-        })
+        Ok(alloc)
     }
 
-    pub fn destroy_buffer_alloc(&self, alloc: VkBufferAlloc) {
-        if !alloc.mapped.is_null() && alloc.memory != VK_NULL_HANDLE {
-            unsafe { (self.dev.unmap_memory)(self.device, alloc.memory) };
-        }
-        if alloc.buffer != VK_NULL_HANDLE {
-            unsafe { (self.dev.destroy_buffer)(self.device, alloc.buffer, std::ptr::null()) };
-        }
-        if alloc.memory != VK_NULL_HANDLE {
-            unsafe { (self.dev.free_memory)(self.device, alloc.memory, std::ptr::null()) };
-        }
-    }
-
-
-    pub(crate) fn with_title_submission(
+    pub(crate) fn with_title_submission<T>(
         &self,
-        submit: impl FnOnce(bool, &[(VkSemaphore, u64)]) -> Result<(), VkError>,
-    ) -> Result<(), VkError> {
+        submit: impl FnOnce(bool, &[(VkSemaphore, u64)]) -> Result<T, VkError>,
+    ) -> Result<T, VkError> {
         title_submission(
-            self.title_provider.as_ref().ok().and_then(Provider::arena).is_some(),
+            self.title_provider.as_ref().is_ok_and(Provider::queues_bindings),
             &crate::console_side::lanes_stopped,
             &|| self.card_waits(),
             &|sem, val| self.wait_card(sem, val),
             submit,
         )
     }
-
-    pub fn submit_one_shot<F>(&self, queue: &VkQueueHandle, record: F) -> Result<(), VkError>
-    where
-        F: FnOnce(VkCommandBuffer) -> Result<(), VkError>,
-    {
-        let pool_info = VkCommandPoolCreateInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-            queueFamilyIndex: queue.family(),
-        };
-        let mut pool = VK_NULL_HANDLE;
-        VkError::check(
-            "vkCreateCommandPool",
-            unsafe {
-                (self.dev.create_command_pool)(self.device, &pool_info, std::ptr::null(), &mut pool)
-            },
-        )?;
-
-        let alloc_info = VkCommandBufferAllocateInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
-            commandPool: pool,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            commandBufferCount: 1,
-        };
-        let mut cmd: VkCommandBuffer = 0;
-        let alloc_res =
-            unsafe { (self.dev.allocate_command_buffers)(self.device, &alloc_info, &mut cmd) };
-        if alloc_res != VK_SUCCESS {
-            unsafe { (self.dev.destroy_command_pool)(self.device, pool, std::ptr::null()) };
-            return Err(VkError::Vulkan("vkAllocateCommandBuffers", alloc_res));
-        }
-
-        let begin_info = VkCommandBufferBeginInfo {
-            sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            pNext: std::ptr::null(),
-            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            pInheritanceInfo: std::ptr::null(),
-        };
-        let mut result = VkError::check(
-            "vkBeginCommandBuffer",
-            unsafe { (self.dev.begin_command_buffer)(cmd, &begin_info) },
-        );
-
-        if result.is_ok() {
-            result = record(cmd);
-        }
-        if result.is_ok() {
-            result = VkError::check("vkEndCommandBuffer", unsafe {
-                (self.dev.end_command_buffer)(cmd)
-            });
-        }
-
-        if result.is_ok() {
-            let fence_info = VkFenceCreateInfo {
-                sType: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-                pNext: std::ptr::null(),
-                flags: 0,
-            };
-            let mut fence = VK_NULL_HANDLE;
-            result = VkError::check(
-                "vkCreateFence",
-                unsafe {
-                    (self.dev.create_fence)(self.device, &fence_info, std::ptr::null(), &mut fence)
-                },
-            );
-            if result.is_ok() {
-                let cmd_submit = VkCommandBufferSubmitInfo {
-                    sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-                    pNext: std::ptr::null(),
-                    commandBuffer: cmd,
-                    deviceMask: 0,
-                };
-                result = self.with_title_submission(|_, fed| {
-                    let card_waits: Vec<VkSemaphoreSubmitInfo> = fed
-                        .iter()
-                        .map(|&(semaphore, value)| VkSemaphoreSubmitInfo {
-                            sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-                            pNext: std::ptr::null(),
-                            semaphore,
-                            value,
-                            stageMask: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                            deviceIndex: 0,
-                        })
-                        .collect();
-                    let submit = VkSubmitInfo2 {
-                        sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-                        pNext: std::ptr::null(),
-                        flags: 0,
-                        waitSemaphoreInfoCount: card_waits.len() as u32,
-                        pWaitSemaphoreInfos: if card_waits.is_empty() { std::ptr::null() } else { card_waits.as_ptr() },
-                        commandBufferInfoCount: 1,
-                        pCommandBufferInfos: &cmd_submit,
-                        signalSemaphoreInfoCount: 0,
-                        pSignalSemaphoreInfos: std::ptr::null(),
-                    };
-                    queue.submit2(self, &[submit], fence)?;
-                    self.wait_fence(fence)
-                });
-                unsafe { (self.dev.destroy_fence)(self.device, fence, std::ptr::null()) };
-            }
-        }
-
-        unsafe { (self.dev.destroy_command_pool)(self.device, pool, std::ptr::null()) };
-        result
-    }
-
 
     pub(super) fn um_anchor(&self) -> Result<VkDeviceMemory, VkError> {
         match self.um_anchor.get_or_init(|| {
@@ -2523,7 +2633,7 @@ impl VkContext {
         let host = self.host();
         self.driver_id == VK_DRIVER_ID_MESA_RADV
             && self.um_caps.features.is_some_and(|f| f.gfx_version == 0x0b05)
-            && host.card.vendor == 0x1002 && host.card.device == 0x1586
+            && host.card.vendor == pengvin_core::gpu::AMD && host.card.device == 0x1586
             && host.amdgpu_info.is_some_and(|info| {
                 info.device_id == host.card.device && info.family == 0x96 && (0xc0..0xd0).contains(&info.external_rev)
             })
@@ -2558,6 +2668,7 @@ impl VkContext {
             memory: &self.memory_properties,
             acceleration_structure: self.extensions.acceleration_structure,
             capture_replay: false,
+            holes: &[],
         })
     }
 
@@ -2603,6 +2714,9 @@ impl VkContext {
     }
 
     pub fn cmd_wait_memory(&self, cmd: VkCommandBuffer, wait: VkUmWaitTagRADV) -> Result<(), VkError> {
+        if let Ok(provider) = self.title_provider() && let Some(record) = provider.memory_wait() {
+            return VkError::check("vkCmdWaitUnifiedMemoryPENGVIN", unsafe { record(super::tape::driver(cmd), &wait) });
+        }
         let set_tag = self
             .dev
             .set_debug_utils_object_tag
@@ -2611,7 +2725,7 @@ impl VkContext {
             sType: VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT,
             pNext: std::ptr::null(),
             objectType: VK_OBJECT_TYPE_COMMAND_BUFFER,
-            objectHandle: cmd as u64,
+            objectHandle: super::tape::driver(cmd) as u64,
             tagName: VK_UM_WAIT_TAG_RADV,
             tagSize: size_of::<VkUmWaitTagRADV>(),
             pTag: (&raw const wait).cast(),
@@ -2633,17 +2747,27 @@ impl VkContext {
                 "this RADV build does not answer the radv_um timestamp tag".into(),
             ));
         }
-        let tag = VkUmTimestampTagRADV { address };
-        let info = VkDebugUtilsObjectTagInfoEXT {
-            sType: VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT,
-            pNext: std::ptr::null(),
-            objectType: VK_OBJECT_TYPE_COMMAND_BUFFER,
-            objectHandle: cmd as u64,
-            tagName: VK_UM_TIMESTAMP_TAG_RADV,
-            tagSize: size_of::<VkUmTimestampTagRADV>(),
-            pTag: (&raw const tag).cast(),
+        let device = self.device;
+        let write = move |cmd: VkCommandBuffer| {
+            let tag = VkUmTimestampTagRADV { address };
+            let info = VkDebugUtilsObjectTagInfoEXT {
+                sType: VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT,
+                pNext: std::ptr::null(),
+                objectType: VK_OBJECT_TYPE_COMMAND_BUFFER,
+                objectHandle: cmd as u64,
+                tagName: VK_UM_TIMESTAMP_TAG_RADV,
+                tagSize: size_of::<VkUmTimestampTagRADV>(),
+                pTag: (&raw const tag).cast(),
+            };
+            unsafe { set_tag(device, &info) }
         };
-        VkError::check("vkSetDebugUtilsObjectTagEXT(radv_um timestamp)", unsafe { set_tag(self.device, &info) })
+        if address.is_multiple_of(8) && super::tape::writes(cmd) {
+            super::tape::run(cmd, move |cmd| {
+                let _ = write(cmd);
+            });
+            return Ok(());
+        }
+        VkError::check("vkSetDebugUtilsObjectTagEXT(radv_um timestamp)", write(super::tape::driver(cmd)))
     }
 
     fn um_tag(&self, memory: VkDeviceMemory, tag: VkUmTagRADV) -> Result<(), VkError> {
@@ -2663,68 +2787,13 @@ impl VkContext {
         VkError::check("vkSetDebugUtilsObjectTagEXT(radv_um)", unsafe { set_tag(self.device, &info) })
     }
 
-    pub fn query_raw_info<T>(&self, info: &mut T) -> Result<(), VkError> {
-        let anchor = self.um_anchor()?;
-        self.alias_map(
-            anchor,
-            0,
-            VK_WHOLE_SIZE,
-            (info as *mut T).cast(),
-            size_of::<T>() as u64,
-            VK_MEMORY_ALIAS_RAW_INFO_BIT_RADV,
-        )?;
-        Ok(())
-    }
-
-
-    pub fn pipeline_cache_data(&self) -> Result<Vec<u8>, VkError> {
-        let mut size = 0usize;
-        VkError::check(
-            "vkGetPipelineCacheData(size)",
-            unsafe {
-                (self.dev.get_pipeline_cache_data)(
-                    self.device,
-                    self.pipeline_cache,
-                    &mut size,
-                    std::ptr::null_mut(),
-                )
-            },
-        )?;
-        let mut data = vec![0u8; size];
-        if size > 0 {
-            VkError::check("vkGetPipelineCacheData", unsafe {
-                (self.dev.get_pipeline_cache_data)(
-                    self.device,
-                    self.pipeline_cache,
-                    &mut size,
-                    data.as_mut_ptr().cast(),
-                )
-            })?;
-            data.truncate(size);
-        }
-        Ok(data)
-    }
-
-    pub fn cmd_bind_index_buffer2(
-        &self,
-        cmd: VkCommandBuffer,
-        buffer: VkBuffer,
-        offset: VkDeviceSize,
-        size: VkDeviceSize,
-        index_type: u32,
-    ) -> Result<(), VkError> {
-        let f = self.dev.cmd_bind_index_buffer2_khr.ok_or_else(|| {
-            VkError::Unsupported("vkCmdBindIndexBuffer2KHR not available".into())
-        })?;
-        unsafe { f(cmd, buffer, offset, size, index_type) };
-        Ok(())
-    }
 }
 
 impl Drop for VkContext {
     fn drop(&mut self) {
         let _ = unsafe { (self.dev.device_wait_idle)(self.device) };
         drop(self.xr.take());
+        drop(self.ngx.take());
         self.descriptors.destroy_all();
         if let Ok(Provider::Arena(memory)) = &self.title_provider {
             unsafe { memory.destroy() };
@@ -2759,8 +2828,6 @@ struct QueuePlan {
     compute: (u32, u32),
     transfer: (u32, u32),
     graphics_sparse: bool,
-    graphics_timestamp_valid_bits: u32,
-    compute_timestamp_valid_bits: u32,
     spare: Option<u32>,
     arena: Option<(u32, u32)>,
 }
@@ -2805,19 +2872,80 @@ fn arena_queue(families: &[VkQueueFamilyProperties], taken: &[(u32, u32)]) -> Op
     own.or_else(|| shared(&binds_only)).or_else(|| shared(&binds))
 }
 
-fn max_buffer_size(inst: &VkInstanceFns, physical: VkPhysicalDevice) -> u64 {
-    let mut maintenance4 = VkPhysicalDeviceMaintenance4Properties {
-        sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES,
-        pNext: std::ptr::null_mut(),
-        maxBufferSize: 0,
-    };
+/// Whether the card imports RAM as the arena does: for buffers of the arena's usage, at pointers
+/// and sizes of whole pages of the pools' file.
+fn imports_host_memory(
+    lib: &VulkanLibrary,
+    instance: VkInstance,
+    inst: &VkInstanceFns,
+    physical: VkPhysicalDevice,
+    acceleration_structure: bool,
+) -> bool {
+    #[repr(C)]
+    struct HostProperties {
+        s_type: VkStructureType,
+        next: *mut c_void,
+        alignment: u64,
+    }
+    #[repr(C)]
+    struct BufferInfo {
+        s_type: VkStructureType,
+        next: *const c_void,
+        flags: VkFlags,
+        usage: VkFlags,
+        handle_type: VkFlags,
+    }
+    #[repr(C)]
+    struct BufferProperties {
+        s_type: VkStructureType,
+        next: *mut c_void,
+        features: VkFlags,
+        export_from_imported: VkFlags,
+        compatible: VkFlags,
+    }
+    type ExternalBuffer = unsafe extern "system" fn(VkPhysicalDevice, *const BufferInfo, *mut BufferProperties);
+    const HOST_PROPERTIES: VkStructureType = 1_000_178_002;
+    const EXTERNAL_BUFFER_INFO: VkStructureType = 1_000_071_002;
+    const EXTERNAL_BUFFER_PROPERTIES: VkStructureType = 1_000_071_003;
+    const HOST_ALLOCATION: VkFlags = 0x80;
+    const IMPORTABLE: VkFlags = 0x4;
+    const DEDICATED_ONLY: VkFlags = 0x1;
+    let mut host = HostProperties { s_type: HOST_PROPERTIES, next: std::ptr::null_mut(), alignment: 0 };
     let mut props2 = VkPhysicalDeviceProperties2 {
         sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-        pNext: (&raw mut maintenance4).cast(),
+        pNext: (&raw mut host).cast(),
         properties: unsafe { std::mem::zeroed() },
     };
     unsafe { (inst.get_physical_device_properties2)(physical, &mut props2) };
-    maintenance4.maxBufferSize
+    let Some(external) = (unsafe { lib.load_instance_fn::<ExternalBuffer>(instance, c"vkGetPhysicalDeviceExternalBufferProperties") }) else {
+        return false;
+    };
+    let info = BufferInfo {
+        s_type: EXTERNAL_BUFFER_INFO,
+        next: std::ptr::null(),
+        flags: VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
+        usage: super::arena::usage(acceleration_structure),
+        handle_type: HOST_ALLOCATION,
+    };
+    let mut buffer = BufferProperties {
+        s_type: EXTERNAL_BUFFER_PROPERTIES,
+        next: std::ptr::null_mut(),
+        features: 0,
+        export_from_imported: 0,
+        compatible: 0,
+    };
+    unsafe { external(physical, &info, &mut buffer) };
+    // The pools' file maps at any page, and their sizes are whole pages.
+    let fits = host.alignment.is_power_of_two() && host.alignment <= 4096;
+    let takes = buffer.features & IMPORTABLE != 0 && buffer.features & DEDICATED_ONLY == 0;
+    if !(fits && takes) {
+        tracing::info!(
+            alignment = host.alignment,
+            features = buffer.features,
+            "the card cannot read the title's heaps from RAM: they stay on it"
+        );
+    }
+    fits && takes
 }
 
 fn probe_clock_for(extension: &'static std::ffi::CStr, domains: &[i32]) -> Option<&'static std::ffi::CStr> {
@@ -2855,24 +2983,16 @@ fn time_domains_of(
     Some(values)
 }
 
-fn plan_queues(
-    physical: VkPhysicalDevice,
-    inst: &VkInstanceFns,
-    facts: QueueFacts,
-) -> Result<QueuePlan, VkError> {
-    let mut count = 0u32;
-    unsafe {
-        (inst.get_physical_device_queue_family_properties)(physical, &mut count, std::ptr::null_mut())
-    };
+fn queue_families(physical: VkPhysicalDevice, inst: &VkInstanceFns) -> Vec<VkQueueFamilyProperties> {
+    let query = inst.get_physical_device_queue_family_properties;
+    let mut count = 0;
+    unsafe { query(physical, &mut count, std::ptr::null_mut()) };
     let mut families = vec![VkQueueFamilyProperties::default(); count as usize];
-    unsafe {
-        (inst.get_physical_device_queue_family_properties)(
-            physical,
-            &mut count,
-            families.as_mut_ptr(),
-        )
-    };
-    plan_from_families(&families, facts)
+    if count > 0 {
+        unsafe { query(physical, &mut count, families.as_mut_ptr()) };
+        families.truncate(count as usize);
+    }
+    families
 }
 
 fn plan_from_families(
@@ -2945,8 +3065,6 @@ fn plan_from_families(
         compute,
         transfer,
         graphics_sparse: families[gfx_family as usize].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT != 0,
-        graphics_timestamp_valid_bits: families[gfx_family as usize].timestampValidBits,
-        compute_timestamp_valid_bits: families[compute.0 as usize].timestampValidBits,
     })
 }
 
@@ -2996,74 +3114,26 @@ fn shared_queue<T: Clone>(table: &mut Vec<((u32, u32), T)>, key: (u32, u32), mak
     made
 }
 
-fn enumerate_instance_extensions(lib: &VulkanLibrary) -> Result<HashSet<String>, VkError> {
+fn extensions(
+    op: &'static str,
+    read: impl FnMut(&mut u32, *mut VkExtensionProperties) -> VkResult,
+) -> Result<HashMap<String, u32>, VkError> {
+    Ok(VkError::enumerate(op, read)?.into_iter().map(|entry| {
+        let name = unsafe { CStr::from_ptr(entry.extensionName.as_ptr()) };
+        (name.to_string_lossy().into_owned(), entry.specVersion)
+    }).collect())
+}
+
+fn enumerate_instance_extensions(lib: &VulkanLibrary) -> Result<HashMap<String, u32>, VkError> {
     let f: PFN_vkEnumerateInstanceExtensionProperties = unsafe {
         lib.load_instance_fn(0, c"vkEnumerateInstanceExtensionProperties")
             .ok_or_else(|| {
                 VkError::Loader("missing vkEnumerateInstanceExtensionProperties".into())
             })?
     };
-    let mut count = 0u32;
-    VkError::check("vkEnumerateInstanceExtensionProperties", unsafe {
-        f(std::ptr::null(), &mut count, std::ptr::null_mut())
-    })?;
-    let mut exts = vec![VkExtensionProperties::default(); count as usize];
-    if count > 0 {
-        VkError::check("vkEnumerateInstanceExtensionProperties", unsafe {
-            f(std::ptr::null(), &mut count, exts.as_mut_ptr())
-        })?;
-    }
-    Ok(exts
-        .iter()
-        .map(|e| unsafe { CStr::from_ptr(e.extensionName.as_ptr()) }.to_string_lossy().into_owned())
-        .collect())
-}
-
-fn device_extension_revision(physical: VkPhysicalDevice, inst: &VkInstanceFns, name: &str) -> Option<u32> {
-    let mut count = 0u32;
-    let res = unsafe { (inst.enumerate_device_extension_properties)(physical, std::ptr::null(), &mut count, std::ptr::null_mut()) };
-    if res != VK_SUCCESS || count == 0 {
-        return None;
-    }
-    let mut exts = vec![VkExtensionProperties::default(); count as usize];
-    let res = unsafe { (inst.enumerate_device_extension_properties)(physical, std::ptr::null(), &mut count, exts.as_mut_ptr()) };
-    if res != VK_SUCCESS && res != VK_INCOMPLETE {
-        return None;
-    }
-    exts.iter()
-        .take(count as usize)
-        .find(|e| unsafe { CStr::from_ptr(e.extensionName.as_ptr()) }.to_bytes() == name.as_bytes())
-        .map(|e| e.specVersion)
-}
-
-fn enumerate_device_extensions(
-    physical: VkPhysicalDevice,
-    inst: &VkInstanceFns,
-) -> Result<HashSet<String>, VkError> {
-    let mut count = 0u32;
-    VkError::check("vkEnumerateDeviceExtensionProperties", unsafe {
-        (inst.enumerate_device_extension_properties)(
-            physical,
-            std::ptr::null(),
-            &mut count,
-            std::ptr::null_mut(),
-        )
-    })?;
-    let mut exts = vec![VkExtensionProperties::default(); count as usize];
-    if count > 0 {
-        VkError::check("vkEnumerateDeviceExtensionProperties", unsafe {
-            (inst.enumerate_device_extension_properties)(
-                physical,
-                std::ptr::null(),
-                &mut count,
-                exts.as_mut_ptr(),
-            )
-        })?;
-    }
-    Ok(exts
-        .iter()
-        .map(|e| unsafe { CStr::from_ptr(e.extensionName.as_ptr()) }.to_string_lossy().into_owned())
-        .collect())
+    extensions("vkEnumerateInstanceExtensionProperties", |count, out| unsafe {
+        f(std::ptr::null(), count, out)
+    })
 }
 
 /// `vendor:device` in hex (`1002:744c`), as `driver.gpu` holds it.
@@ -3116,83 +3186,50 @@ pub fn adapters() -> Vec<Adapter> {
     if unsafe { create_instance(&info, std::ptr::null(), &mut instance) } != VK_SUCCESS {
         return Vec::new();
     }
-    let Ok(inst) = VkInstanceFns::load(&lib, instance) else { return Vec::new() };
-    let mut count = 0u32;
-    unsafe { (inst.enumerate_physical_devices)(instance, &mut count, std::ptr::null_mut()) };
-    let mut devices = vec![0usize; count as usize];
-    unsafe { (inst.enumerate_physical_devices)(instance, &mut count, devices.as_mut_ptr()) };
-    devices.truncate(count as usize);
-    let mut found: Vec<Adapter> = Vec::new();
-    for phys in devices {
-        let mut p: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
-        unsafe { (inst.get_physical_device_properties)(phys, &mut p) };
-        let mut mem: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
-        unsafe { (inst.get_physical_device_memory_properties)(phys, &mut mem) };
-        let kind_ok = matches!(p.deviceType, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU | VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
-        if p.apiVersion < VK_API_VERSION_1_3 || !kind_ok || found.iter().any(|a| (a.vendor, a.device) == (p.vendorID, p.deviceID)) {
-            continue;
+    let Ok((instance, inst)) = instance_fns(&lib, instance) else { return Vec::new() };
+    let mut seen = HashSet::new();
+    physical_devices(instance.0, &inst).unwrap_or_default().iter()
+        .filter_map(Physical::adapter)
+        .filter(|a| seen.insert((a.vendor, a.device)))
+        .collect()
+}
+
+fn instance_fns(lib: &VulkanLibrary, instance: VkInstance) -> Result<(Pending, VkInstanceFns), VkError> {
+    let inst = VkInstanceFns::load(lib, instance).map_err(|why| {
+        if let Some(destroy) = unsafe { lib.load_instance_fn::<PFN_vkDestroyInstance>(instance, c"vkDestroyInstance") } {
+            unsafe { destroy(instance, std::ptr::null()) };
         }
-        found.push(Adapter {
-            vendor: p.vendorID,
-            device: p.deviceID,
-            name: c_bytes_to_string(&p.deviceName),
-            integrated: p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
-            local_vram_mib: super::host::Host::local_vram_mib(&mem),
-            preference: super::host::Host::preference(&p, &mem),
-        });
-    }
-    unsafe { (inst.destroy_instance)(instance, std::ptr::null()) };
-    found.sort_by(|a, b| b.preference.cmp(&a.preference));
-    found
-}
-
-/// The adapter `driver.gpu` names (if set), else the best-ranked adapter by `Adapter::preference`.
-pub fn selected_adapter() -> Option<Adapter> {
-    let wanted = crate::settings::settings().card;
-    adapters()
-        .into_iter()
-        .filter(|adapter| wanted.is_none_or(|card| (card.vendor, card.device) == (adapter.vendor, adapter.device)))
-        .max_by_key(|adapter| adapter.preference)
-}
-
-fn select_physical_device(
-    instance: VkInstance,
-    inst: &VkInstanceFns,
-) -> Result<(VkPhysicalDevice, VkPhysicalDeviceProperties), VkError> {
-    let mut count = 0u32;
-    VkError::check("vkEnumeratePhysicalDevices", unsafe {
-        (inst.enumerate_physical_devices)(instance, &mut count, std::ptr::null_mut())
+        VkError::Loader(why)
     })?;
-    if count == 0 {
+    Ok((Pending(instance, inst.destroy_instance), inst))
+}
+
+pub(super) fn device_handles(instance: VkInstance, inst: &VkInstanceFns) -> Result<Vec<VkPhysicalDevice>, VkError> {
+    let devices = VkError::enumerate("vkEnumeratePhysicalDevices", |count, out| unsafe {
+        (inst.enumerate_physical_devices)(instance, count, out)
+    })?;
+    if devices.is_empty() {
         return Err(VkError::Unsupported("no Vulkan physical devices found".into()));
     }
-    let mut devices = vec![0usize; count as usize];
-    VkError::check("vkEnumeratePhysicalDevices", unsafe {
-        (inst.enumerate_physical_devices)(instance, &mut count, devices.as_mut_ptr())
-    })?;
-
-    // The launcher's GPU picker names one card through `driver.gpu`; the rest are passed over.
-    let wanted = crate::settings::settings().card;
-    let mut best: Option<(u64, VkPhysicalDevice, VkPhysicalDeviceProperties)> = None;
-    for &phys in &devices {
-        let mut p: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
-        unsafe { (inst.get_physical_device_properties)(phys, &mut p) };
-        if p.apiVersion < VK_API_VERSION_1_3 || wanted.is_some_and(|card| (card.vendor, card.device) != (p.vendorID, p.deviceID)) {
-            continue;
-        }
-        let mut mem: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
-        unsafe { (inst.get_physical_device_memory_properties)(phys, &mut mem) };
-        let score = super::host::Host::preference(&p, &mem);
-        if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
-            best = Some((score, phys, p));
-        }
-    }
-
-    best.map(|(_, phys, p)| (phys, p))
-        .ok_or_else(|| VkError::Unsupported("no Vulkan 1.3+ physical device available".into()))
+    Ok(devices)
 }
 
-fn c_bytes_to_string(bytes: &[u8]) -> String {
+fn physical_devices(instance: VkInstance, inst: &VkInstanceFns) -> Result<Vec<Physical>, VkError> {
+    let mut cards = Vec::new();
+    for device in device_handles(instance, inst)? {
+        let mut props = VkPhysicalDeviceProperties::default();
+        unsafe { (inst.get_physical_device_properties)(device, &mut props) };
+        if props.api_version < VK_API_VERSION_1_3 { continue; }
+        let mut memory = unsafe { std::mem::zeroed() };
+        unsafe { (inst.get_physical_device_memory_properties)(device, &mut memory) };
+        cards.push(Physical { device, props, memory });
+    }
+    cards.sort_by_key(|p| std::cmp::Reverse(p.preference()));
+    Ok(cards)
+}
+
+fn device_name(props: &VkPhysicalDeviceProperties) -> String {
+    let bytes = bytemuck::cast_slice::<_, u8>(&props.device_name);
     let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
@@ -3205,11 +3242,14 @@ pub fn fault_window(reported: u64, precision: u64) -> (u64, u64) {
     (start, (reported | mask) - start + 1)
 }
 
-pub fn report_device_fault() -> Vec<(u64, u64)> {
+pub fn report_device_fault(facts: &mut pengvin_core::diagnostics::gpu::Vulkan) -> Vec<(usize, u64, u64)> {
+    use pengvin_core::diagnostics::gpu;
     let Some(&(device, get, shadow_mask)) = DEVICE_FAULT.get() else {
         tracing::warn!("device fault: VK_EXT_device_fault is not enabled, nothing to ask the driver");
+        facts.device_fault = gpu::DeviceFault::Unsupported;
         return Vec::new();
     };
+    facts.device_fault = gpu::DeviceFault::Failed;
     let mut counts = VkDeviceFaultCountsEXT {
         sType: VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT,
         pNext: std::ptr::null_mut(),
@@ -3245,6 +3285,12 @@ pub fn report_device_fault() -> Vec<(u64, u64)> {
         },
     };
     let res = unsafe { get(device, &mut counts, &mut info) };
+    if res >= 0 {
+        facts.device_fault = gpu::DeviceFault::Reported;
+        facts.addresses_reported = counts.addressInfoCount;
+        facts.vendor_records = counts.vendorInfoCount;
+        facts.vendor_binary = counts.vendorBinarySize != 0;
+    }
     let text = |c: &[c_char; 256]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
     tracing::error!(
         res,
@@ -3253,36 +3299,46 @@ pub fn report_device_fault() -> Vec<(u64, u64)> {
         description = %text(&info.description),
         "device fault: what the driver says about the loss (VK_EXT_device_fault)"
     );
-    let kind = |t: u32| match t {
-        0 => "none",
-        1 => "read invalid",
-        2 => "write invalid",
-        3 => "execute invalid",
-        4 => "instruction pointer unknown",
-        5 => "instruction pointer invalid",
-        6 => "instruction pointer fault",
-        _ => "other",
-    };
     let mut named = Vec::new();
-    for a in addresses.iter().take(counts.addressInfoCount as usize) {
+    for (index, a) in addresses.iter().take(counts.addressInfoCount as usize).enumerate() {
+        let access = gpu::Access::of(a.addressType);
         tracing::error!(
-            kind = kind(a.addressType),
+            kind = access.text(),
             address = format_args!("{:#x}", a.reportedAddress),
             precision = a.addressPrecision,
             "device fault: an address the driver names"
         );
-        if let Some(t) = super::smem_shadow::smem_shadow_target(a.reportedAddress, a.addressPrecision, shadow_mask) {
+        let rewrite = if access == gpu::Access::ReadInvalid {
+            super::smem_shadow::smem_shadow_target(a.reportedAddress, a.addressPrecision, shadow_mask)
+        } else {
+            None
+        };
+        if res >= 0 && facts.addresses.len() < gpu::ADDRESSES {
+            facts.addresses.push(gpu::FaultAddress {
+                access,
+                precision_bits: a.addressPrecision.max(1).next_power_of_two().trailing_zeros() as u8,
+                rewrite: rewrite.map(|t| gpu::Rewrite { alias: t.kind.fact(), position: t.position.fact() }),
+            });
+        }
+        if let Some(t) = rewrite {
             tracing::error!(
                 address = format_args!("{:#x}", a.reportedAddress),
                 precision = a.addressPrecision,
-                "device fault: {} of {:#x}+{:#x}, {} (the driver's address rewrite; the lookups below use the reported address)",
+                "device fault: if this was a scalar load, possible {} of {:#x}+{:#x}, {}; looking up the reported address",
                 t.kind.text(),
                 t.start,
                 t.len,
                 t.position.text()
             );
         }
-        named.push((a.reportedAddress, a.addressPrecision));
+        if res >= 0
+            && matches!(
+                access,
+                gpu::Access::ReadInvalid | gpu::Access::WriteInvalid | gpu::Access::ExecuteInvalid
+            )
+        {
+            named.push((index, a.reportedAddress, a.addressPrecision));
+        }
     }
     for v in vendors.iter().take(counts.vendorInfoCount as usize) {
         tracing::error!(
@@ -3295,35 +3351,36 @@ pub fn report_device_fault() -> Vec<(u64, u64)> {
     named
 }
 
-fn title_submission(
-    arena: bool,
+fn title_submission<T>(
+    queued_bindings: bool,
     stopped: arena::Stopped<'_>,
     card_waits: &dyn Fn() -> Result<super::provider::CardWaits, VkResult>,
     wait_card: &dyn Fn(VkSemaphore, u64) -> Result<(), VkResult>,
-    submit: impl FnOnce(bool, &[(VkSemaphore, u64)]) -> Result<(), VkError>,
-) -> Result<(), VkError> {
-    if !arena {
+    submit: impl FnOnce(bool, &[(VkSemaphore, u64)]) -> Result<T, VkError>,
+) -> Result<T, VkError> {
+    use std::ops::ControlFlow::{Break, Continue};
+    use super::provider::CardWaits;
+
+    if !queued_bindings {
         return submit(false, &[]);
     }
     let mut submit = Some(submit);
     loop {
-        let mut outcome: Result<Option<(VkSemaphore, u64)>, VkError> = Ok(None);
+        let mut outcome = Err(VkError::Vulkan("stop lanes for title memory", VK_ERROR_INITIALIZATION_FAILED));
         stopped(&mut |_| {
             outcome = match card_waits() {
-                Ok(super::provider::CardWaits::Ready(waits)) => {
-                    submit.take().unwrap()(true, &waits).map(|()| None)
+                Ok(CardWaits::Ready(waits)) => {
+                    submit.take().unwrap()(true, &waits).map(Break)
                 }
-                Ok(super::provider::CardWaits::Wait(sem, val)) => Ok(Some((sem, val))),
+                Ok(CardWaits::Wait(sem, val)) => Ok(Continue((sem, val))),
                 Err(why) => Err(VkError::Vulkan("the feed's copies", why)),
             };
         })
         .map_err(|why| VkError::Vulkan("stop lanes for title memory", why))?;
         match outcome? {
-            None => return Ok(()),
-            Some((sem, val)) => {
-                wait_card(sem, val)
-                    .map_err(|why| VkError::Vulkan("vkWaitSemaphores(feed)", why))?;
-            }
+            Break(held) => return Ok(held),
+            Continue((sem, val)) => wait_card(sem, val)
+                .map_err(|why| VkError::Vulkan("vkWaitSemaphores(feed)", why))?,
         }
     }
 }
@@ -3355,7 +3412,7 @@ mod title_submission_tests {
             assert!(!held.get());
         }
         assert!(
-            title_submission(
+            title_submission::<()>(
                 true,
                 &|_| Err(VK_ERROR_DEVICE_LOST),
                 &ready,
@@ -3428,8 +3485,6 @@ mod lane_plan_tests {
             compute: (COMPUTE, 0),
             transfer: if transfer_queues > 0 { (TRANSFER, 0) } else { (COMPUTE, 0) },
             graphics_sparse: false,
-            graphics_timestamp_valid_bits: 64,
-            compute_timestamp_valid_bits: 64,
             spare: None,
             arena: None,
         }
@@ -3466,6 +3521,36 @@ mod lane_plan_tests {
         assert!(lane_4.try_lock().is_ok());
         drop(_held);
         assert_eq!(made, 2);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn device_retries_keep_each_provider_without_repeating_shared_extensions() {
+        let [binary, view] = super::super::dlssg::EXTENSIONS;
+        let extra = c"VK_KHR_push_descriptor";
+        let both = DeviceAttempt { names: vec![binary, view], sr: true, fg: true };
+        let fg = DeviceAttempt { names: vec![binary, view], sr: false, fg: true };
+        let base = || DeviceAttempt { names: vec![], sr: false, fg: false };
+        let sr = || DeviceAttempt { names: vec![extra], sr: true, fg: false };
+        for (required, generate, expected) in [
+            (vec![extra], false, vec![sr(), base()]),
+            (vec![extra], true, vec![
+                DeviceAttempt { names: vec![extra, binary, view], sr: true, fg: true },
+                sr(), fg, base(),
+            ]),
+            (vec![binary], true, vec![both, DeviceAttempt { names: vec![binary], sr: true, fg: false }, base()]),
+            (vec![view, binary], true, vec![DeviceAttempt { names: vec![view, binary], sr: true, fg: true }, base()]),
+            (vec![], true, vec![
+                DeviceAttempt { names: vec![binary, view], sr: true, fg: true },
+                DeviceAttempt { names: vec![], sr: true, fg: false },
+            ]),
+        ] {
+            assert_eq!(device_attempts(required, generate), expected);
+        }
     }
 }
 
@@ -3510,6 +3595,40 @@ mod um_caps_tests {
         ];
         for (name, ext, domains, want) in cases {
             assert_eq!(probe_clock_for(ext, domains), want, "case {name}");
+        }
+    }
+
+    #[test]
+    fn present_overlay_classification_distinguishes_overlays_from_benign_layers_and_icds() {
+        let present_cases = [
+            ("vulkan loader", "libvulkan.so.1", false),
+            ("radv icd", "libvulkan_radeon.so", false),
+            ("gamescope wsi", "libVkLayer_FROG_gamescope_wsi_x86_64.so", false),
+            ("mesa device select", "libVkLayer_MESA_device_select.so", false),
+            ("nvxrt", "libVkLayer_nvxrt.so", false),
+            ("mangohud", "libMangoHud.so", true),
+            ("custom layer", "libcustom_overlay.so", true),
+        ];
+        for (name, base, want) in present_cases {
+            assert_eq!(present_dso_is_overlay(base), want, "present dso: {name}");
+        }
+
+        let loaded_cases = [
+            ("system lib", "libc.so.6", false, false),
+            ("radv icd", "libvulkan_radeon.so", false, false),
+            ("mesa device select", "libVkLayer_MESA_device_select.so", true, false),
+            ("gamescope wsi", "libVkLayer_FROG_gamescope_wsi_x86_64.so", true, false),
+            ("nvxrt", "libVkLayer_nvxrt.so", true, false),
+            ("mesa anti-lag", "libVkLayer_MESA_anti_lag.so", true, false),
+            ("steam fossilize", "libVkLayer_VALVE_steam_fossilize_64.so", true, false),
+            ("mangohud", "libMangoHud.so", true, true),
+            ("mesa overlay", "libVkLayer_MESA_overlay.so", true, true),
+            ("steam overlay prefixed", "steamoverlayvulkanlayer.so", false, true),
+            ("vkbasalt prefixed", "libvkbasalt.so", false, true),
+            ("unknown vk layer", "libmy_hud.so", true, true),
+        ];
+        for (name, base, exports_negotiate, want) in loaded_cases {
+            assert_eq!(loaded_dso_is_overlay(base, exports_negotiate), want, "loaded dso: {name}");
         }
     }
 }

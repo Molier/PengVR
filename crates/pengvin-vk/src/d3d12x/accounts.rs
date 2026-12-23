@@ -1,29 +1,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 use pengvin_probe::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::um::{ORIGINS, Origin};
 
 const MIB: u64 = 1 << 20;
-const GIB: u64 = 1 << 30;
-const SMALL_GTT_THRESHOLD: u64 = 16 * 1024 * MIB;
-const GTT_MIN_FREE_BYTES: u64 = 3072 * MIB;
-const GTT_MIN_FREE_SMALL_GTT_BYTES: u64 = 4096 * MIB;
-const GTT_HIGH_WATER_BYTES: u64 = 12288 * MIB;
 const HEAP_DEVICE_LOCAL: u32 = 1;
 const BUDGET_REFRESH_EVERY: Duration = Duration::from_millis(250);
-/// Physical VRAM headroom kept before pool expansion: `max(2048 MiB, vram_total / 8)` on >= 15 GiB cards, `max(1280 MiB, vram_total / 8)` below.
-pub fn vram_reserve_bytes(vram_total: u64) -> u64 {
-    if vram_total == 0 {
-        return 0;
-    }
-    let floor = if vram_total >= 15 * GIB { 2048 * MIB } else { 1280 * MIB };
-    (vram_total / 8).max(floor)
-}
-
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetSample {
     pub vram_used: u64,
@@ -31,23 +17,6 @@ pub struct BudgetSample {
     pub gtt_used: u64,
     pub gtt_total: u64,
     pub evicted_vram: u64,
-}
-
-impl BudgetSample {
-    pub(crate) fn vram_low(self) -> bool {
-        self.vram_total.saturating_sub(self.vram_used) < vram_reserve_bytes(self.vram_total)
-    }
-
-    pub fn gtt_deficit(self) -> u64 {
-        if self.gtt_total == 0 {
-            return 0;
-        }
-        let small = self.gtt_total <= SMALL_GTT_THRESHOLD;
-        let reserve = if small { GTT_MIN_FREE_SMALL_GTT_BYTES } else { GTT_MIN_FREE_BYTES };
-        let high = if small { self.gtt_total.saturating_sub(reserve) } else { GTT_HIGH_WATER_BYTES };
-        reserve.saturating_sub(self.gtt_total.saturating_sub(self.gtt_used))
-            .max(self.gtt_used.saturating_sub(high))
-    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -59,14 +28,7 @@ pub(crate) struct Process {
     /// Card-preferred buffers the kernel holds elsewhere: `amd-evicted-vram`, else `drm-total-vram` minus `drm-resident-vram` (amdgpu on 7.3 prints evicted unsigned, wrapped ~2^54 KiB).
     pub evicted_vram: Option<u64>,
     pub pdev: Option<String>,
-}
-
-#[derive(Default, Debug, Clone, Copy)]
-pub(crate) struct Device {
-    pub vram_used: u64,
-    pub vram_total: u64,
-    pub gtt_used: u64,
-    pub gtt_total: u64,
+    device: Option<BudgetSample>,
 }
 
 fn kib(value: &str) -> Option<u64> {
@@ -101,7 +63,19 @@ fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process 
         p.vram += field("drm-memory-vram:").and_then(kib).unwrap_or(0);
         p.gtt += field("drm-memory-gtt:").and_then(kib).unwrap_or(0);
         p.cpu += field("drm-memory-cpu:").and_then(kib).unwrap_or(0);
-        let evicted = field("amd-evicted-vram:").and_then(kib).or_else(|| {
+        if let Some(used) = field("nouveau-vram-used:").and_then(kib)
+            && let Some(total) = field("nouveau-vram-total:").and_then(kib)
+            && total > 0
+        {
+            p.device = Some(BudgetSample {
+                vram_used: used,
+                vram_total: total,
+                gtt_used: field("nouveau-gtt-used:").and_then(kib).unwrap_or(0),
+                gtt_total: field("nouveau-gtt-total:").and_then(kib).unwrap_or(0),
+                evicted_vram: 0,
+            });
+        }
+        let evicted = field("amd-evicted-vram:").or_else(|| field("nouveau-evicted-vram:")).and_then(kib).or_else(|| {
             let total = field("drm-total-vram:").and_then(kib)?;
             let resident = field("drm-resident-vram:").and_then(kib)?;
             Some(total.saturating_sub(resident))
@@ -116,15 +90,6 @@ fn parse_fdinfo(texts: impl IntoIterator<Item = String>, pdev: &str) -> Process 
     }
     p.pdev = (p.clients != 0).then(|| pdev.to_string());
     p
-}
-
-fn proc_root() -> Option<PathBuf> {
-    let dir = PathBuf::from("/proc/self");
-    Some(dir)
-}
-
-fn fdinfo() -> Option<PathBuf> {
-    Some(proc_root()?.join("fdinfo"))
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -146,10 +111,7 @@ pub(crate) fn parse_status_rss(text: &str) -> Rss {
 }
 
 pub fn process_rss() -> Rss {
-    let Some(path) = proc_root().map(|d| d.join("status")) else {
-        return Rss::default();
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
         return Rss::default();
     };
     parse_status_rss(&text)
@@ -207,123 +169,107 @@ fn read_fdinfo(dir: &Path, fds: &mut Fds, pdev: &str) -> (Vec<String>, bool, usi
 
 static FDS: Mutex<Fds> = Mutex::new(Fds { kept: Vec::new(), since_scan: None });
 
-fn process_kept_fdinfo(dir: &Path, fds: &mut Fds, pdev: Option<&str>) -> Option<Process> {
-    let pdev = pdev?;
-    if fds.kept.is_empty() {
-        return None;
-    }
-    let kept: Option<Vec<String>> = fds.kept.iter().map(|f| read_card_fdinfo(f, pdev)).collect();
-    let texts = kept.unwrap_or_else(|| read_fdinfo(dir, fds, pdev).0);
-    let process = parse_fdinfo(texts, pdev);
-    (process.clients != 0).then_some(process)
-}
-
 fn opened_pdev() -> Option<&'static str> {
     crate::console_side::context()?.host().pci_pdev.as_deref()
 }
 
-fn process_fdinfo(dir: &Path, fds: &mut Fds, pdev: Option<&str>) -> (Process, bool, usize) {
-    let Some(pdev) = pdev else {
+fn process_timed() -> (Process, bool, usize) {
+    let Some(pdev) = opened_pdev() else {
         return (Process::default(), false, 0);
     };
-    let (texts, scanned, read) = read_fdinfo(dir, fds, pdev);
+    let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+    let (texts, scanned, read) = read_fdinfo(Path::new("/proc/self/fdinfo"), &mut fds, pdev);
     (parse_fdinfo(texts, pdev), scanned, read)
 }
 
-pub(crate) fn process_timed() -> (Process, bool, usize) {
-    let Some(dir) = fdinfo() else {
-        return (Process::default(), false, 0);
-    };
-    let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
-    process_fdinfo(&dir, &mut fds, opened_pdev())
-}
-
-pub(crate) fn process_kept() -> Option<Process> {
-    let dir = fdinfo()?;
-    let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
-    process_kept_fdinfo(&dir, &mut fds, opened_pdev())
-}
-
-fn evicted_vram_fast() -> Option<u64> {
-    process_kept()?.evicted_vram
-}
-
-static CACHED_PDEV: OnceLock<String> = OnceLock::new();
-static CACHED_BUDGET: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
-struct BudgetRefreshState {
-    last_refresh: Option<Instant>,
-    last_discover: Option<Instant>,
-}
-
-static BUDGET_REFRESH: Mutex<BudgetRefreshState> = Mutex::new(BudgetRefreshState {
-    last_refresh: None,
-    last_discover: None,
-});
-
-fn publish_budget_sample(card: Device, evicted_vram: u64, pdev: Option<&str>) {
-    if let Some(slot) = pdev {
-        let _ = CACHED_PDEV.set(slot.to_string());
-    }
-    CACHED_BUDGET[0].store(card.vram_used, Ordering::Relaxed);
-    CACHED_BUDGET[1].store(card.vram_total, Ordering::Relaxed);
-    CACHED_BUDGET[2].store(card.gtt_used, Ordering::Relaxed);
-    CACHED_BUDGET[3].store(card.gtt_total, Ordering::Relaxed);
-    CACHED_BUDGET[4].store(evicted_vram, Ordering::Relaxed);
-}
+static CACHED_BUDGET: LazyLock<arc_swap::ArcSwap<BudgetSample>> =
+    LazyLock::new(|| arc_swap::ArcSwap::from_pointee(BudgetSample::default()));
+static REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub fn cached_budget_sample() -> BudgetSample {
-    BudgetSample {
-        vram_used: CACHED_BUDGET[0].load(Ordering::Relaxed),
-        vram_total: CACHED_BUDGET[1].load(Ordering::Relaxed),
-        gtt_used: CACHED_BUDGET[2].load(Ordering::Relaxed),
-        gtt_total: CACHED_BUDGET[3].load(Ordering::Relaxed),
-        evicted_vram: CACHED_BUDGET[4].load(Ordering::Relaxed),
+    **CACHED_BUDGET.load()
+}
+
+fn capture(min_interval: Duration, measured: Option<(Instant, &Process)>) -> Arc<BudgetSample> {
+    let mut last = match REFRESH.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return CACHED_BUDGET.load_full(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    let now = measured.map_or_else(Instant::now, |(at, _)| at);
+    if last.is_some_and(|t| now < t || now.duration_since(t) < min_interval) {
+        return CACHED_BUDGET.load_full();
     }
+    let Some(ctx) = crate::console_side::context() else {
+        return CACHED_BUDGET.load_full();
+    };
+    *last = Some(now);
+    let fd = (ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_MESA_NVK)
+        .then(|| ctx.title_provider().ok()?.drm_fd())
+        .flatten();
+    let pdev = ctx.host().pci_pdev.as_deref();
+    let sysfs = pdev.and_then(device);
+    if sysfs.is_none() && fd.is_none() {
+        return CACHED_BUDGET.load_full();
+    }
+    let sampled;
+    let process = match (measured, fd, pdev) {
+        (Some((_, process)), _, _) => process,
+        (None, Some(fd), _) => {
+            let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok();
+            sampled = parse_fdinfo(text, pdev.unwrap_or_default());
+            &sampled
+        }
+        (None, None, Some(pdev)) => {
+            let mut fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = (!fds.kept.is_empty()).then(|| {
+                fds.kept.iter().map(|f| read_card_fdinfo(f, pdev)).collect::<Option<Vec<_>>>()
+            });
+            let texts = kept.flatten().unwrap_or_else(|| read_fdinfo(Path::new("/proc/self/fdinfo"), &mut fds, pdev).0);
+            sampled = parse_fdinfo(texts, pdev);
+            &sampled
+        }
+        (None, None, None) => return CACHED_BUDGET.load_full(),
+    };
+    let Some(mut card) = sysfs.or(process.device).or_else(|| {
+        let props = &ctx.memory_properties;
+        let total = props.memoryHeaps[..props.memoryHeapCount as usize]
+            .iter()
+            .filter(|h| h.flags & HEAP_DEVICE_LOCAL != 0)
+            .map(|h| h.size)
+            .max()?;
+        Some(BudgetSample {
+            vram_used: pengvin_linux::drm::nouveau_vram_used(fd?)?,
+            vram_total: total,
+            ..Default::default()
+        })
+    }) else {
+        return CACHED_BUDGET.load_full();
+    };
+    card.evicted_vram = process.evicted_vram.unwrap_or_else(|| cached_budget_sample().evicted_vram);
+    let sample = Arc::new(card);
+    CACHED_BUDGET.store(sample.clone());
+    sample
+}
+
+pub fn budget_snapshot() -> Arc<BudgetSample> {
+    capture(BUDGET_REFRESH_EVERY, None)
 }
 
 pub fn refresh_budget_sample(min_interval: Duration) -> BudgetSample {
-    const DISCOVER_RETRY: Duration = Duration::from_secs(5);
-    let now = Instant::now();
-    let should_discover = {
-        let mut st = BUDGET_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-        if st.last_refresh.is_some_and(|t| now.duration_since(t) < min_interval) {
-            return cached_budget_sample();
-        }
-        st.last_refresh = Some(now);
-        if CACHED_PDEV.get().is_none()
-            && st.last_discover.is_none_or(|t| now.duration_since(t) >= DISCOVER_RETRY)
-        {
-            st.last_discover = Some(now);
-            true
-        } else {
-            false
-        }
-    };
-
-    if should_discover {
-        let (kernel, _, _) = process_timed();
-        if let Some(pdev) = kernel.pdev.as_deref() {
-            if let Some(card) = device(pdev) {
-                publish_budget_sample(card, kernel.evicted_vram.unwrap_or(0), Some(pdev));
-            } else {
-                let _ = CACHED_PDEV.set(pdev.to_string());
-            }
-        }
-        return cached_budget_sample();
-    }
-
-    if let Some(pdev) = CACHED_PDEV.get()
-        && let Some(card) = device(pdev)
-    {
-        let evicted = evicted_vram_fast().unwrap_or_else(|| CACHED_BUDGET[4].load(Ordering::Relaxed));
-        publish_budget_sample(card, evicted, None);
-    }
-    cached_budget_sample()
+    *capture(min_interval, None)
 }
 
 pub fn refresh_budget() -> BudgetSample {
-    refresh_budget_sample(BUDGET_REFRESH_EVERY)
+    *budget_snapshot()
+}
+
+pub fn ram_side_budget() -> BudgetSample {
+    let sample = refresh_budget();
+    if sample.ram_side_room() >= 0 {
+        return sample;
+    }
+    refresh_budget_sample(Duration::from_millis(50))
 }
 
 pub(crate) fn card_dir(pdev: &str) -> Option<&'static Path> {
@@ -341,10 +287,11 @@ pub(crate) fn card_dir(pdev: &str) -> Option<&'static Path> {
     .as_deref()
 }
 
-pub(crate) fn device(pdev: &str) -> Option<Device> {
+fn device(pdev: &str) -> Option<BudgetSample> {
     let dir = card_dir(pdev)?;
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<u64>().ok();
-    Some(Device {
+    Some(BudgetSample {
+        evicted_vram: 0,
         vram_used: read("mem_info_vram_used")?,
         vram_total: read("mem_info_vram_total")?,
         gtt_used: read("mem_info_gtt_used")?,
@@ -356,6 +303,26 @@ pub(crate) fn device(pdev: &str) -> Option<Device> {
 /// submissions fail when an evicted buffer cannot be validated back into it.
 pub(crate) fn margin(total: u64) -> u64 {
     (total / 16).max(1 << 30)
+}
+
+pub(crate) struct Sensors {
+    pub busy: Option<u64>,
+    pub mhz: Option<u64>,
+    pub microwatts: Option<u64>,
+    pub celsius: Option<u64>,
+}
+
+pub(crate) fn sensors(pdev: &str) -> Option<Sensors> {
+    let dir = card_dir(pdev)?;
+    let hw = std::fs::read_dir(dir.join("hwmon")).ok().and_then(|mut d| d.next()?.ok()).map(|e| e.path());
+    let read = |path| std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok();
+    let sensor = |file: &str| read(hw.as_ref()?.join(file));
+    Some(Sensors {
+        busy: read(dir.join("gpu_busy_percent")),
+        mhz: sensor("freq1_input").map(|hz| hz / 1_000_000),
+        microwatts: sensor("power1_average").or_else(|| sensor("power1_input")),
+        celsius: sensor("temp1_input").map(|mc| mc / 1000),
+    })
 }
 
 pub fn mb(bytes: u64) -> u64 {
@@ -487,7 +454,7 @@ pub fn heap_usage() -> Option<(u64, u64)> {
     Some((host_card, host_ram))
 }
 
-pub(crate) fn device_budget() -> Option<(u64, u64)> {
+pub fn device_budget() -> Option<(u64, u64)> {
     let ctx = crate::console_side::context()?;
     let props = &ctx.memory_properties;
     let (budgets, usages) = ctx.heap_budgets()?;
@@ -511,7 +478,7 @@ pub fn device_generation() -> Option<pengvin_shader::HostGfx> {
 /// The PCI vendor ID of the selected physical device, for host probes that need it without a
 /// vendor-specific sysfs tree (a proprietary NVIDIA driver publishes no `drm-pdev` fdinfo).
 pub fn device_vendor_id() -> Option<u32> {
-    Some(crate::console_side::context()?.vendor_id)
+    Some(crate::console_side::context()?.properties.vendor_id)
 }
 
 /// The PCI slot of the selected physical device, in the kernel's `0000:03:00.0` form. Host probes
@@ -695,17 +662,14 @@ impl CpuSampler {
     }
 }
 
-fn kernel_now() -> (Process, bool, usize, Device, f64) {
-    let read_start = std::time::Instant::now();
-    let (kernel, fds_rescanned, fds_read) = process_timed();
-    let card = kernel.pdev.as_deref().and_then(device).unwrap_or_default();
-    if card.vram_total > 0 {
-        publish_budget_sample(card, kernel.evicted_vram.unwrap_or(0), kernel.pdev.as_deref());
-    }
-    (kernel, fds_rescanned, fds_read, card, read_start.elapsed().as_secs_f64() * 1000.0)
+pub(crate) fn kernel_now() -> (Process, bool, usize, BudgetSample, f64) {
+    let start = Instant::now();
+    let (kernel, scanned, read) = process_timed();
+    let card = capture(Duration::ZERO, Some((start, &kernel)));
+    (kernel, scanned, read, *card, start.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn told_apart(when: &str, card: Device) {
+fn told_apart(when: &str, card: BudgetSample) {
     crate::vk::memory::tell(when);
     if let Some(line) = crate::um::virtual_alloc_changed() {
         tracing::info!("{line}");
@@ -877,7 +841,7 @@ pub fn tell(when: &str) {
     told_apart(when, card);
 }
 
-fn near_cap(card: Device) {
+fn near_cap(card: BudgetSample) {
     static NEAR: AtomicBool = AtomicBool::new(false);
     if card.gtt_total == 0 {
         return;

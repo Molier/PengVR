@@ -363,12 +363,14 @@ pub struct Client {
 }
 impl Client {
     pub async fn browse(host: EndpointId) -> Result<Self> {
+        pengvin_link::Access::experiments()?;
         Ok(Self {
-            endpoint: Endpoint::builder(presets::N0).bind().await?,
+            endpoint: pengvin_link::anonymous().await?,
             host,
         })
     }
     pub async fn new(host: EndpointId) -> Result<Self> {
+        pengvin_link::Access::experiments()?;
         let key = crate::storage::key(
             &crate::storage::root()
                 .join("participants")
@@ -381,6 +383,9 @@ impl Client {
                 .await?,
             host,
         })
+    }
+    pub async fn close(self) {
+        self.endpoint.close().await;
     }
     pub fn id(&self) -> String {
         self.host.to_string()
@@ -405,10 +410,13 @@ impl Client {
             anyhow::bail!("experiment is no longer available");
         };
         if *cancel.borrow() {
-            self.ask(Request::Release { lease: lease.id }).await?;
+            self.release(lease.id).await?;
             anyhow::bail!("experiment interrupted");
         }
         Ok(lease)
+    }
+    pub async fn release(&self, lease: String) -> Result<Response> {
+        self.ask(Request::Release { lease }).await
     }
     pub async fn submit(&self, lease: String, execution: Execution) -> Result<Response> {
         Ok(self
@@ -426,6 +434,7 @@ impl Client {
         body: Option<Submission>,
         cancel: impl Future,
     ) -> Result<(u16, Response)> {
+        pengvin_link::Access::experiments()?;
         tokio::time::timeout(
             if let Some(body) = &body {
                 upload_budget(body.images) + TIMEOUT * 2

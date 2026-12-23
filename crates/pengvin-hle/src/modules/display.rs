@@ -3,7 +3,7 @@ use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pengvin_loader::route::scene::PHOTOS;
+use pengvin_runtime::route::scene::PHOTOS;
 
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put, text,
@@ -62,10 +62,16 @@ extern "win64" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) ->
     }
     let window = pengvin_win32::window::title_window().is_some();
     let offered = pengvin_gpu::vk::probe_hdr10_surface();
-    let Some(nits) = hdr_mode(info, offered.then(|| *pengvin_gpu::vk::hdr_settings())) else {
+    let display = offered.then(|| *pengvin_gpu::vk::hdr_settings());
+    let Some(nits) = hdr_mode(info, display) else {
         tracing::info!(preference, window, "HDR mode: disabled (SDR presentation)");
         return 2;
     };
+    if let Some(display) = display
+        && display.peak_from != pengvin_gpu::vk::hdr_settings::Source::Default
+    {
+        pengvin_game::hdr_calibration::set_peak(display.peak as u32);
+    }
     tracing::info!(
         preference,
         window,
@@ -123,10 +129,6 @@ const FORMAT_SDR: u16 = 1;
 /// How long the title's call waits for its picture. A frame read back and written took 120 ms at 1920x1080.
 const PHOTO_MOST: Duration = Duration::from_secs(5);
 
-fn photos() -> PathBuf {
-    pengvin_core::paths::data_home().join("photos")
-}
-
 /// The local time as `20261212-163811`.
 fn stamp() -> String {
     // SAFETY: `time` takes a null pointer, and `localtime_r` fills the zeroed `tm` it is given.
@@ -175,7 +177,7 @@ extern "win64" fn take_screenshot(_: This, _user: *const c_void, result: *mut Sc
     if result.is_null() {
         return E_INVALIDARG;
     }
-    match PHOTOS.ask_and_wait(free_photo(&photos(), &stamp()), PHOTO_MOST) {
+    match PHOTOS.ask_and_wait(free_photo(&pengvin_core::paths::photos(), &stamp()), PHOTO_MOST) {
         Ok(path) => {
             tracing::info!(path = %path.display(), "screenshot taken");
             // SAFETY: the title supplies the result to fill.

@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use object::read::{ReadCache, elf::ElfFile64};
 use object::{Architecture, Object, ObjectKind, ObjectSection, ObjectSymbol, SymbolKind};
-use pengvin_loader::mods::{self, LastLoad, ModFile};
+use pengvin_runtime::mods::{self, LastLoad, ModFile};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use tempfile::NamedTempFile;
 
@@ -33,6 +33,7 @@ impl Metadata {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Entry {
     pub file: String,
     pub label: &'static str,
@@ -52,6 +53,10 @@ pub(super) struct Entry {
     pub network: bool,
     /// Its package's icon, or the one PengVIn keeps for a mod it builds.
     pub icon: Option<super::icon::Icon>,
+    /// The name the title keeps its settings under, when it has one.
+    pub id: String,
+    /// Its own settings, as it registered them at the title's last start with it.
+    pub settings: Vec<mods::SavedSetting>,
 }
 
 fn regular(path: &Path) -> Result<File> {
@@ -66,6 +71,17 @@ fn native(path: &Path) -> bool {
     path.extension().is_some_and(|s| s == "so" || s == "disabled")
 }
 
+pub(super) fn disabled(path: &Path) -> bool {
+    path.extension().is_some_and(|s| s == "disabled")
+}
+
+const APIS: [(&[&str], &str); 3] = [
+    (&["pengvin_mod_entry"], "PengVIn Native"),
+    (&["pengvin_mod_v2", "pengvin_mod_v1"], "PengVIn Native (compat)"),
+    (&["villain_wear_addon_v1"], "Villain Wear Add-on"),
+];
+const LEGACY: [&str; 5] = ["pengvin_mod_load_v1", "shvi_plugin_load", "vicehook_init", "vh_plugin_init", "vise_plugin_init"];
+
 fn inspect(file: File, path: &Path) -> Result<(&'static str, Metadata)> {
     // Only fetch header, section and symbol ranges. Do not map a library or call a constructor.
     ensure!(native(path), "Expected a Linux x86-64 shared object.");
@@ -74,42 +90,20 @@ fn inspect(file: File, path: &Path) -> Result<(&'static str, Metadata)> {
         .context("Expected a Linux x86-64 shared object.")?;
     ensure!(elf.architecture() == Architecture::X86_64 && elf.kind() == ObjectKind::Dynamic,
         "Expected a Linux x86-64 shared object.");
-    let mut found_native = false;
-    let mut found_compat = false;
-    let mut found_wear_addon = false;
+    let mut api: Option<usize> = None;
     let mut legacy = false;
     for symbol in elf.dynamic_symbols().filter(|s| s.is_definition() && s.is_global()) {
         let Ok(name) = symbol.name() else { continue };
-        match name {
-            "pengvin_mod_entry" => {
-                ensure!(symbol.kind() == SymbolKind::Text, "The mod entry point must be a function.");
-                found_native = true;
-            }
-            "pengvin_mod_v2" | "pengvin_mod_v1" => {
-                ensure!(symbol.kind() == SymbolKind::Text, "The mod entry point must be a function.");
-                found_compat = true;
-            }
-            "villain_wear_addon_v1" => {
-                ensure!(symbol.kind() == SymbolKind::Text, "The mod entry point must be a function.");
-                found_wear_addon = true;
-            }
-            "pengvin_mod_load_v1" | "shvi_plugin_load"
-            | "vicehook_init" | "vh_plugin_init" | "vise_plugin_init" => {
-                legacy = true;
-            }
-            _ => {}
+        if let Some(at) = APIS.iter().position(|(names, _)| names.contains(&name)) {
+            ensure!(symbol.kind() == SymbolKind::Text, "The mod entry point must be a function.");
+            api = Some(api.map_or(at, |best| best.min(at)));
         }
+        legacy |= LEGACY.contains(&name);
     }
-    let label = if found_native {
-        "PengVIn Native"
-    } else if found_compat {
-        "PengVIn Native (compat)"
-    } else if found_wear_addon {
-        "Villain Wear Add-on"
-    } else if legacy {
-        bail!("Built for an old PengVIn and will not load.");
-    } else {
-        bail!("Not a mod the title can load.");
+    let label = match api {
+        Some(at) => APIS[at].1,
+        None if legacy => bail!("Built for an old PengVIn and will not load."),
+        None => bail!("Not a mod the title can load."),
     };
     let meta = elf.section_by_name(".pengvin.mod")
         .filter(|section| section.size() <= 4096)
@@ -123,19 +117,11 @@ fn inspect(file: File, path: &Path) -> Result<(&'static str, Metadata)> {
 pub(super) fn other_name(path: &Path, enabled: bool) -> Result<PathBuf> {
     let _file = path.file_name().and_then(|s| s.to_str()).context("Invalid file name.")?;
     ensure!(native(path), "Expected a Linux shared object.");
-    if enabled {
-        Ok(if path.extension().is_some_and(|s| s == "disabled") {
-            path.to_path_buf()
-        } else {
-            path.with_added_extension("disabled")
-        })
-    } else {
-        Ok(if path.extension().is_some_and(|s| s == "disabled") {
-            path.with_extension("")
-        } else {
-            path.to_path_buf()
-        })
-    }
+    Ok(match (enabled, disabled(path)) {
+        (true, false) => path.with_added_extension("disabled"),
+        (false, true) => path.with_extension(""),
+        _ => path.to_path_buf(),
+    })
 }
 
 /// The record of `file` from the last start. A disabled loose `.so.disabled` file loaded under its
@@ -160,22 +146,15 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
         return Entry {
             file: shown,
             label: "Check file",
-            meta: Metadata::default(),
             problem: "Rename this file in the file manager.".into(),
             enabled: item.enabled,
-            switchable: false,
-            last: None,
-            kerosene: None,
-            readme: None,
-            data: None,
-            network: false,
-            icon: None,
+            ..Entry::default()
         };
     };
     let (label, mut meta, mut problem) = if item.windows {
         ("Windows mod", Metadata::default(), "Made for Windows and will not load.".to_owned())
     } else {
-        match regular(&path).and_then(|f| inspect(f, &path)) {
+        match inspect_path(&path) {
             Ok((label, meta)) => (label, meta, item.problem),
             Err(error) => (
                 "Check file",
@@ -184,48 +163,41 @@ fn entry(root: &Path, item: ModFile, records: &[LastLoad]) -> Entry {
             ),
         }
     };
-    if !item.manifest_name.is_empty() {
-        meta.name = item.manifest_name;
+    for (field, manifest) in [
+        (&mut meta.name, item.manifest_name),
+        (&mut meta.author, item.manifest_author),
+        (&mut meta.version, item.manifest_version),
+        (&mut meta.description, item.manifest_description),
+    ] {
+        if !manifest.is_empty() {
+            *field = manifest;
+        }
     }
-    if !item.manifest_author.is_empty() {
-        meta.author = item.manifest_author;
-    }
-    if !item.manifest_version.is_empty() {
-        meta.version = item.manifest_version;
-    }
-    if !item.manifest_description.is_empty() {
-        meta.description = item.manifest_description;
-    }
-    let has_disabled_suffix = path.extension().is_some_and(|s| s == "disabled");
+    let suffixed = disabled(&path);
     let mut switchable = item.mod_id.is_some() && (item.enabled || problem.is_empty());
-    if switchable && !item.packaged {
-        let target_would_rename = (item.enabled && !has_disabled_suffix) || (!item.enabled && has_disabled_suffix);
-        if target_would_rename {
-            let conflict = other_name(&path, item.enabled).and_then(|other| {
-                ensure!(other.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
-                    "The other file name is already in use. Resolve the conflict in the mods folder.");
-                Ok(())
-            });
-            if let Err(why) = conflict {
-                problem = why.to_string();
-                switchable = false;
-            }
+    if switchable && !item.packaged && item.enabled != suffixed {
+        let conflict = other_name(&path, item.enabled).and_then(|other| {
+            ensure!(other.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+                "The other file name is already in use. Resolve the conflict in the mods folder.");
+            Ok(())
+        });
+        if let Err(why) = conflict {
+            problem = why.to_string();
+            switchable = false;
         }
     }
     let modified = path.symlink_metadata().and_then(|info| info.modified()).ok();
-    let last = last_load(records, file, has_disabled_suffix && !item.packaged, modified);
+    let last = last_load(records, file, suffixed && !item.packaged, modified);
     let kerosene = super::kerosene::find(root, file, label, &meta);
     let data = item.packaged.then(|| mods::data_dir(root, &path)).flatten();
     let network = item.network;
     let own = item.packaged.then(|| path.parent().and_then(super::icon::Icon::find)).flatten();
     // A build placed before PengVIn's own mods carried their icons.
-    let built_in = match &kerosene {
-        Some(_) => crate::mod_builds::spec(crate::mod_builds::KEROSENE),
-        None => item.mod_id.as_deref().filter(|_| item.packaged).and_then(crate::mod_builds::spec)
-            .filter(|spec| matches!(spec.form, crate::mod_builds::Form::Package { .. })),
-    };
+    let built_in = item.mod_id.as_deref().filter(|_| item.packaged).and_then(crate::mod_builds::spec);
     let icon = own.or_else(|| built_in.map(|spec| super::icon::Icon::built_in(spec.icon)));
-    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network, icon }
+    let id = item.mod_id.unwrap_or_default();
+    let settings = mods::saved_settings(root, &id);
+    Entry { file: file.into(), label, meta, problem, enabled: item.enabled, switchable, last, kerosene, readme, data, network, icon, id, settings }
 }
 
 #[derive(Default)]
@@ -237,27 +209,31 @@ pub(super) struct Listing {
 pub(super) fn list(root: &Path) -> Result<Listing> {
     let inventory = mods::inventory(root)?;
     let records = mods::last_loads(root);
-    let mut entries: Vec<_> = inventory.files.into_iter().map(|item| entry(root, item, &records)).collect();
+    let mut entries: Vec<_> = inventory.into_iter().map(|item| entry(root, item, &records)).collect();
     entries.sort_by_cached_key(|e| e.file.to_lowercase());
-    Ok(Listing { entries, problem: inventory.problem.unwrap_or_default() })
+    Ok(Listing { entries, problem: String::new() })
+}
+
+fn inspect_path(path: &Path) -> Result<(&'static str, Metadata)> {
+    inspect(regular(path)?, path)
+}
+
+fn rediscover(root: &Path, relative: &str, wanted: impl Fn(&ModFile) -> bool) -> Result<ModFile> {
+    mods::inventory(root)?.into_iter()
+        .find(|item| wanted(item) && item.path.strip_prefix(root).ok() == Some(Path::new(relative)))
+        .context("The mod list changed, so refresh it.")
 }
 
 /// What `relative` in `root` is now: its API and metadata, read again from the file.
 pub(super) fn inspect_file(root: &Path, relative: &str) -> Result<(&'static str, Metadata)> {
-    let item = mods::inventory(root)?.files.into_iter()
-        .find(|item| item.path.strip_prefix(root).ok() == Some(Path::new(relative)))
-        .context("The mod list changed, so refresh it.")?;
-    inspect(regular(&item.path)?, &item.path)
+    inspect_path(&rediscover(root, relative, |_| true)?.path)
 }
 
 pub(super) fn toggle(root: &Path, relative: &str, enable: bool) -> Result<PathBuf> {
     // Re-discover at click time. Never build a path directly from a UI string or stale profile.
-    let item = mods::inventory(root)?.files.into_iter()
-        .find(|item| item.enabled != enable &&
-              item.path.strip_prefix(root).ok() == Some(Path::new(relative)))
-        .context("The mod list changed, so refresh it.")?;
+    let item = rediscover(root, relative, |item| item.enabled != enable)?;
     let mod_id = item.mod_id.as_deref().context("Rename this file in the file manager.")?;
-    let kerosene = enable && super::kerosene::carries_kerosene(&inspect(regular(&item.path)?, &item.path)?.1);
+    let kerosene = enable && super::kerosene::carries_kerosene(&inspect_path(&item.path)?.1);
     let target = if item.packaged {
         item.path.clone()
     } else {
@@ -274,9 +250,8 @@ pub(super) fn toggle(root: &Path, relative: &str, enable: bool) -> Result<PathBu
 }
 
 fn kerosene_on(root: &Path) -> Result<Vec<PathBuf>> {
-    Ok(mods::inventory(root)?.files.into_iter()
-        .filter(|item| item.enabled && regular(&item.path)
-            .and_then(|file| inspect(file, &item.path))
+    Ok(mods::inventory(root)?.into_iter()
+        .filter(|item| item.enabled && inspect_path(&item.path)
             .is_ok_and(|(_, meta)| super::kerosene::carries_kerosene(&meta)))
         .map(|item| item.path)
         .collect())
@@ -293,12 +268,14 @@ fn switch_off_kerosene_but(root: &Path, kept: &Path) -> Result<Vec<PathBuf>> {
     Ok(off)
 }
 
+/// With more than one Kerosene switched on, keeps one and switches the others off: any but
+/// PengVIn's old `Kerosene.so`, which nothing updates now.
 pub(crate) fn keep_one_kerosene(root: &Path) -> Result<Vec<PathBuf>> {
     let on = kerosene_on(root)?;
-    let launchers = root.join(crate::install::kerosene::LIBRARY);
+    let old = root.join(crate::mod_browser::OLD_KEROSENE[0]);
     match on.as_slice() {
         [] | [_] => Ok(Vec::new()),
-        [first, ..] => switch_off_kerosene_but(root, if on.contains(&launchers) { &launchers } else { first }),
+        [first, ..] => switch_off_kerosene_but(root, on.iter().find(|path| **path != old).unwrap_or(first)),
     }
 }
 
@@ -384,8 +361,14 @@ mod tests {
     fn a_mod_is_renamed_once_and_a_stale_or_unloadable_choice_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
-        // A real x86-64 ELF, but without `pengvin_mod_entry`.
-        std::fs::copy(std::env::current_exe().unwrap(), root.join("Tool.so")).unwrap();
+        let mut library = super::super::kerosene::tests::library("Tool", "A");
+        let path = root.join("Tool.so");
+        std::fs::write(&path, &library).unwrap();
+        inspect_file(root, "Tool.so").unwrap();
+        let symbol = b"pengvin_mod_entry";
+        let at = library.windows(symbol.len()).position(|s| s == symbol).unwrap();
+        library[at] = b'_';
+        std::fs::write(&path, library).unwrap();
         mods::save_enabled_override(root, "Tool", true).unwrap();
         let steps = [
             ("Tool.so", false, Some("Tool.so.disabled")),
@@ -407,13 +390,35 @@ mod tests {
     }
 
     #[test]
+    fn with_two_kerosenes_on_the_old_build_is_the_one_switched_off() {
+        let library = || super::super::kerosene::tests::library("Kerosene", "ACDevkit");
+        let [old, _] = crate::mod_browser::OLD_KEROSENE;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::write(root.join(old), library()).unwrap();
+        mods::save_enabled_override(root, "Kerosene", true).unwrap();
+        let package = root.join("kerosene");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("mod.toml"), "name = 'Kerosene'\nlibrary = 'libkerosene.so'\nenabled = true\n").unwrap();
+        std::fs::write(package.join("libkerosene.so"), library()).unwrap();
+        mods::save_enabled_override(root, "kerosene", true).unwrap();
+        assert_eq!(kerosene_on(root).unwrap().len(), 2);
+
+        assert_eq!(keep_one_kerosene(root).unwrap(), [root.join(old)]);
+
+        assert_eq!(kerosene_on(root).unwrap(), [package.join("libkerosene.so")]);
+        assert!(root.join("Kerosene.so.disabled").is_file());
+        assert!(keep_one_kerosene(root).unwrap().is_empty(), "one is left");
+    }
+
+    #[test]
     fn a_name_the_page_cant_show_gets_a_fixed_row_and_the_rest_stay_usable() {
         use std::os::unix::ffi::OsStrExt;
         let names: [&[u8]; 2] = [b"Bad\xff.so", b"Bad\n.so"];
         for name in names {
             let root = tempfile::tempdir().unwrap();
             let root = root.path();
-            std::fs::copy(std::env::current_exe().unwrap(), root.join("Tool.so")).unwrap();
+            std::fs::write(root.join("Tool.so"), super::super::kerosene::tests::library("Tool", "A")).unwrap();
             mods::save_enabled_override(root, "Tool", true).unwrap();
             std::fs::write(root.join(std::ffi::OsStr::from_bytes(name)), b"").unwrap();
             let listing = list(root).unwrap();

@@ -1,5 +1,3 @@
-//! RADV can make single-level D16 and R16 images with the same uncompressed layout.
-//! There is no cross-format guarantee from VK_IMAGE_CREATE_ALIAS_BIT alone.
 use super::*;
 
 type CreatePair =
@@ -58,6 +56,7 @@ impl NativeImage {
                 p.usage,
                 p.tiling,
                 std::ptr::null(),
+                &ctx.shared_families,
             )
         });
         let mut images = [VK_NULL_HANDLE; 2];
@@ -71,7 +70,7 @@ impl NativeImage {
                     width = descs[0].width,
                     height = descs[0].height,
                     layers = descs[0].array_layers,
-                    "RADV declined a D16/R16 shadow pair, keeping separate images"
+                    "the driver declined a D16/R16 shadow pair, keeping separate images"
                 );
             });
             return None;

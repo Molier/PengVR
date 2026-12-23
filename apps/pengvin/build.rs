@@ -1,6 +1,11 @@
 use std::path::Path;
 use std::process::Command;
 
+#[path = "build/digests.rs"]
+mod digests;
+#[path = "../../crates/pengvin-shader/build/source.rs"]
+mod source;
+
 fn git(args: &[&str]) -> String {
     git_in(None, args)
 }
@@ -36,7 +41,7 @@ fn dirty(root: &Path) -> Option<bool> {
     output.status.success().then_some(!output.stdout.is_empty())
 }
 
-fn shader_inputs(root: &Path) -> blake3::Hash {
+fn shader_inputs(root: &Path, digests: &mut digests::Digests) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
     let lock: toml::Table =
         toml::from_str(&std::fs::read_to_string(root.join("Cargo.lock")).unwrap()).unwrap();
@@ -78,12 +83,13 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
             .update(&[0])
             .update(checksum.as_bytes());
     }
+    let skipped = |relative: &Path| {
+        relative.starts_with("crates/pengvin-gpu/src/d3d12x/streamed_textures")
+            || relative == Path::new("crates/pengvin-gpu/src/d3d12x/streamed_textures.rs")
+    };
     for path in [
         "first-uses",
-        "crates/pengvin-shader/src",
-        "crates/pengvin-shader/Cargo.toml",
         "crates/pengvin-formats/src",
-        "crates/pengvin-formats/Cargo.toml",
         "crates/pengvin-gpu/src/d3d12x",
         "crates/pengvin-vk/src/d3d12x",
         "crates/pengvin-vk/src/vk",
@@ -92,22 +98,27 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
         "crates/pengvin-gpu/src/root.rs",
         "crates/pengvin-vk/src/root_signature.rs",
         "crates/pengvin-gpu/src/signature.rs",
-        "crates/pengvin-gpu/Cargo.toml",
-        "crates/pengvin-vk/Cargo.toml",
     ] {
         for item in walkdir::WalkDir::new(root.join(path)).sort_by_file_name() {
             let item = item.expect("shader compilation input");
-            if item.file_type().is_file() {
-                let relative = item.path().strip_prefix(root).unwrap();
-                if relative.starts_with("crates/pengvin-gpu/src/d3d12x/streamed_textures")
-                    || relative == Path::new("crates/pengvin-gpu/src/d3d12x/streamed_textures.rs")
-                {
-                    continue;
-                }
+            let relative = item.path().strip_prefix(root).unwrap();
+            if item.file_type().is_file() && item.path().extension().is_none_or(|x| x != "rs") && !skipped(relative) {
                 hash.update(relative.as_os_str().as_encoded_bytes());
                 hash.update(blake3::hash(&std::fs::read(item.path()).unwrap()).as_bytes());
             }
         }
+        for (file, code) in digests.rust(&root.join(path)) {
+            let relative = file.strip_prefix(root).unwrap();
+            if !skipped(relative) {
+                hash.update(relative.as_os_str().as_encoded_bytes());
+                hash.update(code.as_bytes());
+            }
+        }
+    }
+    for path in ["crates/pengvin-formats", "crates/pengvin-gpu", "crates/pengvin-vk"] {
+        let manifest = std::fs::read_to_string(root.join(path).join("Cargo.toml")).unwrap();
+        hash.update(path.as_bytes());
+        hash.update(blake3::hash(source::manifest(&manifest).as_bytes()).as_bytes());
     }
     for (name, value) in std::env::vars_os().collect::<std::collections::BTreeMap<_, _>>() {
         if matches!(
@@ -122,6 +133,7 @@ fn shader_inputs(root: &Path) -> blake3::Hash {
 }
 
 fn main() {
+    println!("cargo:rustc-link-arg-bin=pengvin=-Wl,--compress-debug-sections=zlib");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let snapshot = root.join(".snapshot");
     let (hash, commit, branch, count, commit_date, dirty) =
@@ -153,11 +165,10 @@ fn main() {
             (hash, commit, branch, count, commit_date, dirty)
         };
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    std::fs::write(
-        out.join("shader_inputs"),
-        shader_inputs(&root).to_hex().as_str(),
-    )
-    .unwrap();
+    let mut digests = digests::Digests::open(out.join("digests"));
+    let inputs = shader_inputs(&root, &mut digests);
+    digests.save();
+    std::fs::write(out.join("shader_inputs"), inputs.to_hex().as_str()).unwrap();
     std::fs::write(
         out.join("git.rs"),
         format!(

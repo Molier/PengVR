@@ -30,6 +30,7 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use pengvin_linux::clock::{self, Deadline};
 use pengvin_probe::{Condvar, Mutex};
 
 pub(crate) use schedule::{Display, Target};
@@ -88,7 +89,9 @@ impl Clock for System {
         }
         if t - now > SPIN_TAIL_NS {
             let _waiting = pengvin_probe::waiting(pengvin_probe::Wait::Limiter, 0, 0);
-            std::thread::sleep(std::time::Duration::from_nanos(t - now - SPIN_TAIL_NS));
+            // A preemption here or a signal during the sleep must not move the frame deadline.
+            let wake = std::time::Duration::from_nanos(t - SPIN_TAIL_NS);
+            clock::sleep_until(Deadline::Monotonic(wake));
         }
         while self.now() < t {
             std::hint::spin_loop();
@@ -142,6 +145,9 @@ struct State {
     period_us: u32,
     /// The interval PengVIn's settings ask for in its place.
     asked: Option<u64>,
+    menu_open: bool,
+    /// One refresh, including on VRR and when frame generation owns presentation. Zero until known.
+    menu_refresh_ns: u64,
     benchmark_uncapped: bool,
     origin_phase: u64,
     sim_phase: u64,
@@ -168,6 +174,8 @@ impl State {
         State {
             period_us: 0,
             asked: None,
+            menu_open: false,
+            menu_refresh_ns: 0,
             benchmark_uncapped: false,
             origin_phase: 0,
             sim_phase: 0,
@@ -193,7 +201,27 @@ impl State {
         if self.benchmark_uncapped {
             return 0;
         }
+        if self.menu_open && self.menu_refresh_ns != 0 {
+            return self.menu_refresh_ns;
+        }
         self.asked.unwrap_or_else(|| interval_for(self.period_us))
+    }
+
+    fn update_menu(&mut self, open: bool, refresh_ns: u64) {
+        let previous = self.interval();
+        self.menu_open = open;
+        self.menu_refresh_ns = refresh_ns;
+        if self.interval() != previous {
+            // Rebase the next deadline on the last actual present. A queued gameplay slot
+            // can be several refreshes away, and is stale by the time the menu closes.
+            self.origin_phase = 0;
+            self.sim_phase = 0;
+            self.schedule.clear_target();
+        }
+    }
+
+    fn set_menu_refresh(&mut self, refresh_ns: u64) {
+        self.update_menu(self.menu_open, refresh_ns);
     }
 
     /// When the next present is to be authorised: the screen's slot, else a cadence after the present before; 0 for
@@ -294,6 +322,8 @@ pub(crate) fn interval_for(period_us: u32) -> u64 {
 
 pub struct Policy {
     state: Mutex<State>,
+    /// Frame generation checks this while recording draws, without taking the pacing lock.
+    menu_open: std::sync::atomic::AtomicBool,
     live_start: std::sync::atomic::AtomicU8,
     fixed_refresh_hz: std::sync::atomic::AtomicU32,
     /// `display.frame_latency` as a test sets it; 0 follows the settings.
@@ -306,6 +336,7 @@ impl Policy {
     fn with(clock: Box<dyn Clock>) -> Policy {
         Policy {
             state: Mutex::new(State::new()),
+            menu_open: false.into(),
             live_start: 0.into(),
             fixed_refresh_hz: 0.into(),
             live_latency: 0.into(),
@@ -328,6 +359,27 @@ impl Policy {
 
     pub(crate) fn set_asked(&self, asked: Option<u64>) {
         self.state().asked = asked;
+    }
+
+    /// The title's pause, map and settings pages share a temporary cap. Keep live edits
+    /// to the gameplay interval underneath it, including a request for no cap.
+    pub fn set_menu_open(&self, open: bool) {
+        let mut st = self.state();
+        let refresh = st.menu_refresh_ns;
+        st.update_menu(open, refresh);
+        self.menu_open.store(open, Ordering::Release);
+        let interval_ns = st.interval();
+        drop(st);
+        let generated = crate::vk::framegen::generated() + crate::vk::dlssg::generated_frames();
+        tracing::info!(open, interval_ns, frame = crate::frame::current(), generated, "menu frame pacing");
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.menu_open.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_menu_refresh(&self, refresh_ns: u64) {
+        self.state().set_menu_refresh(refresh_ns);
     }
 
     pub(crate) fn interval(&self) -> u64 {
@@ -420,19 +472,15 @@ impl Policy {
             if r.presented {
                 break r.point;
             }
-            if poll {
+            if poll || pengvin_win32::psm::ending() {
                 return TIMEOUT;
             }
-            st = match deadline {
-                None => self.presented.wait(st).unwrap_or_else(|e| e.into_inner()),
-                Some(deadline) => {
-                    let left = deadline.saturating_sub(self.clock.now());
-                    if left == 0 {
-                        return TIMEOUT;
-                    }
-                    self.presented.wait_timeout(st, std::time::Duration::from_nanos(left)).unwrap_or_else(|e| e.into_inner()).0
-                }
-            };
+            let left = deadline.map_or(u64::MAX, |d| d.saturating_sub(self.clock.now()));
+            if left == 0 {
+                return TIMEOUT;
+            }
+            let slice = std::time::Duration::from_nanos(left.min(100_000_000));
+            st = self.presented.wait_timeout(st, slice).unwrap_or_else(|e| e.into_inner()).0;
         };
         // Then until every present authorised before is settled on the screen: no frame is queued behind one not shown.
         // With this many frames allowed on the card, that many presents may be outstanding: one less than it holds.
@@ -473,7 +521,7 @@ impl Policy {
     /// slot; authorised at the deadline if it came early, when it came if late (no catch-up). The work from the pace
     /// wait that began its frame to here is learned.
     pub fn authorize(&self, token: u64) -> Plan {
-        let (due, requested, sim_wake) = {
+        let (mut deadline, mut requested, sim_wake) = {
             let mut st = self.state();
             let mut paced = None;
             if token != 0 {
@@ -498,18 +546,31 @@ impl Policy {
             (due, requested, paced.unwrap_or(0))
         };
         let arrived = self.clock.now();
-        let deadline = due;
-        if arrived < deadline {
-            let start = crate::light::start();
-            self.clock.sleep_until(deadline);
-            crate::light::Counter::Limiter.since(start);
-        }
-        let mut st = self.state();
+        let mut at = arrived;
+        let mut st = loop {
+            if at < deadline {
+                let start = crate::light::start();
+                let waiting = crate::frame_cost::wait();
+                self.clock.sleep_until(deadline);
+                drop(waiting);
+                crate::light::Counter::Limiter.since(start);
+                pengvin_core::diagnostics::perf::title::held(deadline - at);
+                at = deadline;
+            }
+            let st = self.state();
+            if st.interval() == requested {
+                break st;
+            }
+            // The menu can close on another thread during the wait. Apply the gameplay
+            // cap to this present and avoid publishing a target from the old cadence.
+            requested = st.interval();
+            deadline = st.due();
+        };
         if sim_wake != 0 && arrived >= sim_wake {
             crate::light::Counter::Work.add(arrived - sim_wake);
+            pengvin_core::diagnostics::perf::title::latency(arrived - sim_wake);
             st.record_work(arrived - sim_wake);
         }
-        let at = arrived.max(deadline);
         st.last_present = at;
         st.unshown += 1;
         Plan {
@@ -572,6 +633,7 @@ impl Policy {
 
     pub(crate) fn set_display(&self, display: Display) {
         let mut st = self.state();
+        st.set_menu_refresh(display.refresh);
         st.schedule.set_display(display);
         self.fixed_refresh_hz.store(
             st.schedule.fixed_refresh_hz().unwrap_or(0),
@@ -740,23 +802,82 @@ pub fn simulation_frame() -> Option<u64> {
     (frame != u64::MAX).then_some(frame)
 }
 
+static DRAWING_SINCE: AtomicU64 = AtomicU64::new(0);
+static DREW_FROM: AtomicU64 = AtomicU64::new(0);
+static DREW_UNTIL: AtomicU64 = AtomicU64::new(0);
+static RESTED_NS: AtomicU64 = AtomicU64::new(0);
+static FRAME_NS: AtomicU64 = AtomicU64::new(0);
+const STALLED_NS: u64 = 100_000_000;
+const SPARE_NS: u64 = 1_000_000;
+
+fn drawing_began(now: u64) {
+    RESTED_NS.store(now.saturating_sub(DREW_UNTIL.load(Ordering::Relaxed)), Ordering::Relaxed);
+    let took = now.saturating_sub(DREW_FROM.swap(now, Ordering::Relaxed));
+    if took < STALLED_NS {
+        let usual = FRAME_NS.load(Ordering::Relaxed);
+        FRAME_NS.store(if usual == 0 { took } else { (usual * 7 + took) / 8 }, Ordering::Relaxed);
+    }
+    DRAWING_SINCE.store(now, Ordering::SeqCst);
+}
+
+fn drawing_ended(now: u64) {
+    DREW_UNTIL.store(now, Ordering::Relaxed);
+    DRAWING_SINCE.store(0, Ordering::SeqCst);
+}
+
+pub fn drawing() -> bool {
+    let since = DRAWING_SINCE.load(Ordering::SeqCst);
+    since != 0 && crate::frame::monotonic_ns().saturating_sub(since) < STALLED_NS
+}
+
+pub fn render_room(spent: std::time::Duration) -> Option<std::time::Duration> {
+    let since = DRAWING_SINCE.load(Ordering::Relaxed);
+    let last = if since != 0 { since } else { DREW_UNTIL.load(Ordering::Relaxed) };
+    let (rested, frame) = (RESTED_NS.load(Ordering::Relaxed), FRAME_NS.load(Ordering::Relaxed));
+    if last == 0
+        || frame == 0
+        || rested >= STALLED_NS
+        || crate::frame::monotonic_ns().saturating_sub(last) >= STALLED_NS
+    {
+        return None;
+    }
+    let idle = (spent.as_nanos() as u64 + rested).saturating_sub(SPARE_NS);
+    Some(std::time::Duration::from_nanos(idle.clamp(frame / 8, frame / 4)))
+}
+
 /// The title's `gfxFrameTrace_Mark(frame, phase, value)`, which its frame-start hook calls before the title's own: at
 /// its pace wait (phase 0xb), the frame's beginning is held as `display.frame_start` says. A choice for NVIDIA Reflex
 /// (`VK_NV_low_latency2`'s sleep) would go in here, as Hufflez's does.
 pub fn frame_trace_mark(frame: u64, phase: u8) -> bool {
     const SIMULATION_START: u8 = 1;
     const SIMULATION_END: u8 = 2;
+    const RECORDING_START: u8 = 3;
+    const RECORDING_END: u8 = 4;
     const PACE_WAIT: u8 = 0x0b;
     match phase {
         SIMULATION_START => SIMULATION.store(frame, Ordering::Relaxed),
-        SIMULATION_END | PACE_WAIT => SIMULATION.store(u64::MAX, Ordering::Relaxed),
+        SIMULATION_END => {
+            SIMULATION.store(u64::MAX, Ordering::Relaxed);
+            crate::frame_cost::simulation_ended();
+        }
+        PACE_WAIT => SIMULATION.store(u64::MAX, Ordering::Relaxed),
+        RECORDING_START => {
+            drawing_began(crate::frame::monotonic_ns());
+            crate::frame_cost::recording_began();
+        }
+        RECORDING_END => {
+            drawing_ended(crate::frame::monotonic_ns());
+            crate::frame_cost::recording_ended();
+        }
         _ => return false,
     }
     if phase != PACE_WAIT || frame == u64::MAX {
         return false;
     }
+    pengvin_core::diagnostics::perf::title::step(pengvin_core::diagnostics::perf::Subsystem::Simulation);
     let start = crate::light::start();
     if start.is_some() { crate::light::simulation(); }
+    let _held = crate::frame_cost::wait();
     match frame_start_running() {
         mode @ (FrameStart::AntiLag | FrameStart::GpuTimed | FrameStart::GpuWait) => {
             policy().gpu_input(frame, mode);

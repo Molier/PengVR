@@ -5,14 +5,15 @@
 
 use std::io;
 
-pub(crate) fn isolate(openxr: bool) -> anyhow::Result<()> {
+use pengvin_linux::net::NetworkIsolation;
+
+pub(crate) fn isolate(openxr: bool) -> anyhow::Result<NetworkIsolation> {
     if openxr && launcher_filter() {
         restrict_sockets()?;
         tracing::info!("vr.openxr: Unix-only socket filter active");
-    } else {
-        pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)?;
+        return Ok(NetworkIsolation::AlreadyIsolated);
     }
-    Ok(())
+    pengvin_linux::net::isolate_loopback_only().map_err(anyhow::Error::msg)
 }
 
 fn launcher_filter() -> bool {

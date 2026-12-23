@@ -2,9 +2,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use pengvin_gpu::external::dlss::{Active, ENGINE, Files, LEGACY};
+use pengvin_gpu::external::dlss::{Active, Arithmetic, ENGINE, Files, LEGACY, engine_path};
 use pengvin_gpu::vk::dlssg::{self, NVML};
 use pengvin_gpu::vk::host::MenuFacts;
+use pengvin_gpu::vk::ngx;
 
 use super::sdk::{Download, fetch, verified};
 use super::tool::{self, tool};
@@ -12,14 +13,31 @@ use crate::run::driver::{Gpu, gpus};
 use crate::run::failure::{At, Failure};
 use crate::run::{Reporter, child};
 
-const D4R: &str = "https://codeload.github.com/HoppCX/d4r/tar.gz/e57ad1d69ae4d7a1b2b7e138073076c2d82dfe8b";
-const KIT: &str = "https://github.com/countervolts/d4r/releases/download/v0.1.5/d4r-0.1.5-linux.zip";
+const D4R: &str = "https://codeload.github.com/countervolts/d4r/tar.gz/c55fb50ff5c85736693b2010c79c94457baac3f7";
+const KIT: &str = "https://github.com/countervolts/d4r/releases/download/v0.2.0/d4r-0.2.0-linux.zip";
 const PROTON: &str =
     "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-3/GE-Proton11-3.tar.gz";
 const NVXRT: &str = "https://codeload.github.com/HoppCX/dlssg-amd/tar.gz/784abb8c43f1d0086690fdb0406feb8958f9b88e";
 const SDK: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689";
-const FG: &str = "libnvidia-ngx-dlssg.so";
-const FG_HASH: &str = "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7";
+
+struct SdkLibrary {
+    name: &'static str,
+    sha256: &'static str,
+}
+
+const SR: SdkLibrary = SdkLibrary {
+    name: "libnvidia-ngx-dlss.so",
+    sha256: "30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6",
+};
+const RR: SdkLibrary = SdkLibrary {
+    name: "libnvidia-ngx-dlssd.so",
+    sha256: "a5d59de18841f15779039dda567a15dd723ba737915f489271fdb5f109fbfb96",
+};
+const FG: SdkLibrary = SdkLibrary {
+    name: dlssg::LIBRARY_NAME,
+    sha256: "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7",
+};
+
 const SHIM: &str = include_str!("../../../../crates/pengvin-nvml/src/lib.rs");
 const SCALAR_MMA: &str = include_str!("../../../../patches/dlssg-amd-scalar-mma.patch");
 const BUILD: &[tool::Need] = &[
@@ -112,7 +130,7 @@ fn model(dir: &Path, preset: Active) -> bool {
                 Active::RayF => (
                     "rr.txt",
                     "D4RR0002",
-                    &["rr.txt", "enc0.spv", "enc0-aux.bin", "post.spv"],
+                    &["rr.txt", "enc0.spv", "enc0-aux.bin", "post.spv", "post32.spv"],
                 ),
                 _ => (
                     "rr.txt",
@@ -125,37 +143,84 @@ fn model(dir: &Path, preset: Active) -> bool {
             };
             text.starts_with(&format!("{version}\npreset {}\n", preset as u8 % 100))
                 && (!preset.ray()
-                    || text.lines().any(|s| s == "arithmetic gfx11")
-                        == dir
-                            .file_name()
-                            .is_some_and(|n| n.as_encoded_bytes().ends_with(b"-gfx11")))
+                    || text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("arithmetic "))
+                        .map_or_else(|| preset.folder().to_owned(), |kind| format!("{}-{kind}", preset.folder()))
+                        .as_str()
+                        == dir.file_name().unwrap_or_default())
                 && validated(dir, &json("files.sha256.json"), required)
         }
     }
 }
 
-fn models(dir: &Path, preset: Active) -> bool {
+fn models(dir: &Path, preset: Active, cards: &[Arithmetic]) -> bool {
     preset
-        .variants()
+        .variants(cards)
         .iter()
         .all(|name| model(&dir.join(name), preset))
 }
 
 fn engine(dir: &Path, preset: Active) -> bool {
-    binary(&dir.join(ENGINE))
+    binary(&engine_path(dir, preset))
         || (matches!(preset, Active::M | Active::L) && binary(&dir.join(LEGACY)))
 }
 
-pub(super) fn installed_models(dir: &Path) -> Vec<Active> {
-    if !receipt_matches(dir) {
-        return Vec::new();
+pub(super) fn installed_models(files: &Files) -> Vec<Active> {
+    let dir = files.folder();
+    let native = native_ready(files, verified);
+    let valid = receipt_matches(dir);
+    Active::ALL.into_iter().rev().filter(|&p| {
+        native.as_ref().is_some_and(|libs| files.native_hint(p).is_some() && (!p.ray() || libs.reconstruction))
+            || (valid && files.supports(p) && engine(dir, p) && models(dir, p, &files.arithmetic))
+    }).collect()
+}
+
+pub(super) fn native_ready(
+    files: &Files,
+    verified: impl Fn(&Path, &str) -> bool,
+) -> Option<ngx::Libraries> {
+    if !files.native || !SR.verified_in(files.folder(), &verified) {
+        return None;
     }
-    Active::ALL.into_iter().rev().filter(|&p| engine(dir, p) && models(dir, p)).collect()
+    let reconstruction = RR.verified_in(files.folder(), &verified);
+    if !reconstruction && files.native_reconstruction().is_some() {
+        return None;
+    }
+    Some(ngx::Libraries { folder: files.folder().to_owned(), reconstruction })
 }
 
 pub fn dlss_ready(files: &Files) -> bool {
+    if files.native && native_ready(files, verified).is_none() {
+        return false;
+    }
     let dir = files.folder();
-    files.requested().all(|p| engine(dir, p) && models(dir, p)) && receipt_matches(dir)
+    files.requested().all(|p| {
+        files.native_hint(p).is_some() || (engine(dir, p) && models(dir, p, &files.arithmetic) && receipt_matches(dir))
+    })
+}
+
+// A compatible installation can still run offline. Only setup needs to refresh it.
+// Each preset can have been built separately, even though all share one engine.
+const D4R_STAMP: &str = ".pengvin-d4r";
+
+fn d4r_stamp() -> String {
+    tool::sha256(format!("{D4R}\n{KIT}\n{}", include_str!("dlss.cpp")).as_bytes())
+}
+
+fn current_build(dir: &Path) -> bool {
+    fs::read_to_string(dir.join(D4R_STAMP)).is_ok_and(|saved| saved == d4r_stamp())
+}
+
+fn current_variants(dir: &Path, preset: Active, cards: &[Arithmetic]) -> bool {
+    preset.variants(cards).iter().all(|name| current_build(&dir.join(name)))
+}
+
+pub(super) fn dlss_current(files: &Files) -> bool {
+    let dir = files.folder();
+    dlss_ready(files) && (files.native_only() || (current_build(dir)
+        && binary(&dir.join(ENGINE))
+        && files.requested().all(|p| files.native_hint(p).is_some() || current_variants(dir, p, &files.arithmetic))))
 }
 
 pub fn cache(dir: &Path) -> PathBuf {
@@ -173,10 +238,10 @@ fn kernels(cache: &Path) -> bool {
     let Ok(stamp) = fs::read_to_string(cache.join("setup-done.txt")) else {
         return false;
     };
-    let Ok(modules) = fs::read_to_string(cache.join(format!("modules-{}.txt", &FG_HASH[..16]))) else {
+    let Ok(modules) = fs::read_to_string(cache.join(format!("modules-{}.txt", &FG.sha256[..16]))) else {
         return false;
     };
-    stamp.lines().any(|line| line.starts_with(FG_HASH))
+    stamp.lines().any(|line| line.starts_with(FG.sha256))
         && !modules.is_empty()
         && modules.lines().all(|line| {
             let mut fields = line.split_whitespace();
@@ -225,7 +290,7 @@ impl Mma {
 }
 
 pub fn dlssg_ready(dir: &Path) -> bool {
-    dlssg::library_in(dir).is_some_and(|lib| verified(&lib, FG_HASH))
+    dlssg::library_in(dir).is_some_and(|lib| verified(&lib, FG.sha256))
         && Mma::of(&gpus()).installed(&cache(dir))
         && binary(&dir.join(NVML))
         && binary(&dir.join("nvxrt/libVkLayer_nvxrt.so"))
@@ -364,7 +429,7 @@ fn build_models(
     let zip = work.join("kit.zip");
     fetch(
         KIT,
-        "a9c2e455c8eca286cd11bae73061411a2668e9505365b831375331765b4733df",
+        "82cd057afe0f066de3603f4e613eb19c7440b9457cc3275b1a1e26d34e338d26",
         &zip,
         reporter,
     )?;
@@ -393,7 +458,13 @@ fn build_models(
     reporter.installing("Preparing NVIDIA DLSS and NGX…");
     run(
         Command::new("bash")
-            .args(["install.sh", "--no-engine"])
+            .args([
+                "install.sh",
+                "--no-engine",
+                "--no-fg",
+                "--no-fsr-rr",
+                "--no-optipatcher",
+            ])
             .current_dir(work)
             .env("TMPDIR", work),
         reporter,
@@ -412,6 +483,18 @@ fn build_models(
     }
     reporter.installing("Preparing the DLSS model…");
     let model_tools = src.join("packaging/model_tools.py");
+    let stubs = work.join("stubs");
+    let stubbed = !matches!(preset, Active::E | Active::F);
+    if stubbed {
+        run(
+            Command::new("python3")
+                .arg(&model_tools)
+                .arg("stub-ptx")
+                .arg(work.join("d4r/nvngx_dlss.dll"))
+                .arg(&stubs),
+            reporter,
+        )?;
+    }
     let windows = |path: &Path| format!("Z:{}", path.to_string_lossy().replace('/', "\\"));
     let steam = proton
         .ancestors()
@@ -452,7 +535,8 @@ fn build_models(
             .env("D4R_CUDA_TRACE", windows(&capture.join("cuda.log")))
             .env("D4R_CUDA_VERBOSE", "1")
             .env("D4R_CUDA_REPLAY_DUMP_DIR", capture.join("replay"))
-            .env("D4R_CUDA_REPLAY_DUMP_LIMIT", "60"),
+            .env("D4R_CUDA_REPLAY_DUMP_LIMIT", "60")
+            .envs(stubbed.then_some(("D4R_CUDA_REPLACE_DIR", &stubs))),
         reporter,
     )?;
     run(
@@ -460,7 +544,8 @@ fn build_models(
             .arg(&model_tools)
             .arg("capture")
             .arg(&capture)
-            .arg(if preset.pwin() { "k" } else { preset.folder() }),
+            .arg(if preset.pwin() { "k" } else { preset.folder() })
+            .args(stubbed.then_some("--stubbed")),
         reporter,
     )?;
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -487,7 +572,7 @@ fn build_models(
             reporter,
         )?;
     }
-    for name in preset.variants() {
+    for name in preset.variants(&[]) {
         let mut compile = match preset {
             Active::E | Active::F => {
                 let mut cmd = script("compile_sr_e.py");
@@ -507,7 +592,9 @@ fn build_models(
             }
             _ => {
                 let mut cmd = script("compile_m.py");
-                cmd.arg(&capture).arg(stage.join(&name));
+                cmd.arg(&capture)
+                    .arg(stage.join(&name))
+                    .env("M_RELAXED", "1");
                 cmd
             }
         };
@@ -532,10 +619,31 @@ fn manifest(src: &Path, dir: &Path, reporter: &Reporter) -> Result<(), Failure> 
     )
 }
 
+fn ray_options(preset: Active, card: Arithmetic) -> &'static [(&'static str, &'static str)] {
+    match (preset, card) {
+        (Active::RayF, Arithmetic::Fp8) => &[("D4R_RR_GFX11", "0"), ("D4R_RR_POST_3_2", "1")],
+        (_, Arithmetic::Fp8) => &[("D4R_RR_GFX11", "0")],
+        (Active::RayF, Arithmetic::Half) => &[
+            ("D4R_RR_GFX11", "1"),
+            ("D4R_RR_ULTRA", "1"),
+            ("D4R_RR_POST_3_2", "1"),
+        ],
+        (_, Arithmetic::Half) => &[("D4R_RR_GFX11", "1")],
+        (_, Arithmetic::Dot2) => &[
+            ("D4R_RR_GFX10", "1"),
+            ("D4R_RR_GFX10_INT8", "1"),
+            ("D4R_RR_G10_QK16", "enc0 dec0_0 dec0_1"),
+            ("D4R_RR_G10_ACC16", "enc3 enc4 enc5 dec4_0 dec4_1 dec3_0 dec3_1"),
+            ("D4R_RR_POST_3_2", "1"),
+        ],
+    }
+}
+
 fn build_ray(
     work: &Path,
     stage: &Path,
     preset: Active,
+    cards: &[Arithmetic],
     reporter: &Reporter,
 ) -> Result<(), Failure> {
     let (revision, digest) = if preset.legacy_ray() {
@@ -569,7 +677,8 @@ fn build_ray(
         )?;
     }
     reporter.installing("Building DLSS Ray Reconstruction…");
-    for name in preset.variants() {
+    for &card in cards.iter().filter(|&&card| preset.runs_on(card)) {
+        let name = preset.variant(card);
         let out = work.join(&name);
         let mut cmd = if preset == Active::RayF {
             let mut cmd = Command::new("python3");
@@ -589,13 +698,7 @@ fn build_ray(
                 .arg(&out);
             cmd
         };
-        run(
-            cmd.env(
-                "D4R_RR_GFX11",
-                if name.ends_with("-gfx11") { "1" } else { "0" },
-            ),
-            reporter,
-        )?;
+        run(cmd.envs(ray_options(preset, card).iter().copied()), reporter)?;
         let dest = stage.join(name);
         fs::create_dir(&dest).at(dest.display())?;
         for item in fs::read_dir(&out).at(out.display())? {
@@ -624,7 +727,21 @@ fn build_engine(src: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fai
     fs::write(&header, code).at(header.display())?;
     for file in ["runtime_e.inc", "runtime_rr.inc", "runtime_rr2.inc", "runtime_rr_cnn.inc"] {
         let path = src.join("engine").join(file);
-        let code = fs::read_to_string(&path).at(path.display())?;
+        let mut code = fs::read_to_string(&path).at(path.display())?;
+        if file == "runtime_e.inc" {
+            let read = "f >> kspread;";
+            if !code.contains(read) {
+                return Err(Failure::Build(format!("Unexpected model reader in {file}")));
+            }
+            code = code.replace(read, r#"{
+                std::string text;
+                f >> text;
+                const auto end = text.data() + text.size();
+                const auto result = std::from_chars(text.data(), end, kspread);
+                if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(kspread))
+                    throw std::runtime_error("invalid kspread in e.txt");
+            }"#);
+        }
         let comparison = "!std::memcmp(&b.images, &images, sizeof(images))";
         if !code.contains(comparison) {
             return Err(Failure::Build(format!("Unexpected descriptor cache in {file}")));
@@ -636,6 +753,8 @@ fn build_engine(src: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fai
         ("dlss.cpp", include_str!("dlss.cpp")),
         ("guides.h", include_str!("guides.h")),
         ("guides.comp", include_str!("guides.comp")),
+        ("engine/capi.h", include_str!("capi.h")),
+        ("engine/capi.cpp", include_str!("capi.cpp")),
     ] {
         fs::write(src.join(name), bytes).at(name)?;
     }
@@ -660,6 +779,8 @@ fn build_engine(src: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fai
                 "-O3",
                 "-Iengine",
                 "-Ibuild/vkhip",
+                "-include",
+                "charconv",
                 "-fPIC",
                 "-shared",
                 "dlss.cpp",
@@ -681,13 +802,32 @@ fn build_engine(src: &Path, stage: &Path, reporter: &Reporter) -> Result<(), Fai
 }
 
 pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
-    if dlss_ready(files) {
+    if dlss_current(files) {
         reporter.note("DLSS is up to date.");
         return Ok(());
     }
-    tool::require("DLSS", BUILD)?;
     let dir = files.folder();
-    let needed: Vec<_> = files.requested().filter(|&p| !models(dir, p)).collect();
+    if files.native && native_ready(files, verified).is_none() {
+        reporter.installing("Downloading DLSS…");
+        fs::create_dir_all(dir).at(dir.display())?;
+        let temp = tempfile::tempdir_in(dir).at(dir.display())?;
+        for file in native_downloads(files) {
+            if verified(&dir.join(&file.name), file.sha256) {
+                continue;
+            }
+            let path = temp.path().join(&file.name);
+            fetch(&file.url, file.sha256, &path, reporter)?;
+            fs::rename(&path, dir.join(&file.name)).at(path.display())?;
+        }
+        if dlss_current(files) {
+            return Ok(());
+        }
+    }
+    tool::require("DLSS", BUILD)?;
+    let needed: Vec<_> = files.requested().filter(|&p| {
+        files.native_hint(p).is_none()
+            && (!current_variants(dir, p, &files.arithmetic) || !models(dir, p, &files.arithmetic))
+    }).collect();
     if !needed.is_empty() {
         requirements(needed.iter().any(|p| !p.ray()))?;
     }
@@ -699,7 +839,7 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     let src = unpack(
         &work,
         D4R,
-        "d7fb70b83a151d9ffcf2d81516fb8c2ae7d70f0943a0cb16ee25d0cda61fe949",
+        "ff74dc1cdbef47de31ae73e2d36143dcf9a098492e6e735bee3cf2b04ce78b2d",
         "source",
         reporter,
     )?;
@@ -707,34 +847,62 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
     if !binary(&stage.join(ENGINE)) {
         return Err(Failure::Build("DLSS engine verification failed".into()));
     }
+    let stamp = d4r_stamp();
+    fs::write(stage.join(D4R_STAMP), &stamp).at(stage.display())?;
     for preset in needed {
         if preset.ray() {
-            build_ray(&work, &stage, preset, reporter)?;
+            build_ray(&work, &stage, preset, &files.arithmetic, reporter)?;
         } else {
             build_models(&work, &stage, preset, reporter)?;
         }
-        if !models(&stage, preset) {
+        if !models(&stage, preset, &files.arithmetic) {
             return Err(Failure::Build(format!(
                 "{} verification failed",
                 preset.name()
             )));
         }
+        for name in preset.variants(&files.arithmetic) {
+            let path = stage.join(name).join(D4R_STAMP);
+            fs::write(&path, &stamp).at(path.display())?;
+        }
     }
     publish(&stage, dir)
 }
 
+fn sdk_license() -> Download {
+    Download {
+        name: "LICENSE.txt".to_owned(),
+        url: format!("{SDK}/LICENSE.txt"),
+        sha256: "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0",
+    }
+}
+
+impl SdkLibrary {
+    fn verified_in(&self, dir: &Path, verify: &impl Fn(&Path, &str) -> bool) -> bool {
+        verify(&dir.join(self.name), self.sha256)
+    }
+
+    fn download(&self) -> Download {
+        Download {
+            name: self.name.to_owned(),
+            url: format!("{SDK}/lib/Linux_x86_64/rel/{}.310.9.16", self.name),
+            sha256: self.sha256,
+        }
+    }
+}
+
+pub fn native_downloads(files: &Files) -> Vec<Download> {
+    let mut downloads = vec![sdk_license(), SR.download()];
+    if files.native_reconstruction().is_some() {
+        downloads.push(RR.download());
+    }
+    downloads
+}
+
 pub fn dlssg_downloads() -> [Download; 3] {
     [
-        Download {
-            name: "LICENSE.txt".to_owned(),
-            url: format!("{SDK}/LICENSE.txt"),
-            sha256: "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0",
-        },
-        Download {
-            name: FG.to_owned(),
-            url: format!("{SDK}/lib/Linux_x86_64/rel/{FG}.310.9.16"),
-            sha256: FG_HASH,
-        },
+        sdk_license(),
+        FG.download(),
         Download {
             name: "dlssg-amd.tar.gz".to_owned(),
             url: NVXRT.to_owned(),
@@ -773,7 +941,7 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
         &stage.join("LICENSE.txt"),
         reporter,
     )?;
-    fetch(&library.url, library.sha256, &stage.join(FG), reporter)?;
+    fetch(&library.url, library.sha256, &stage.join(FG.name), reporter)?;
     let src = unpack(&work, &source.url, source.sha256, "source", reporter)?;
     if !mma.scalar.is_empty() {
         let patch = work.join("scalar-mma.patch");
@@ -813,7 +981,7 @@ pub fn dlssg(dir: &Path, reporter: &Reporter) -> Result<(), Failure> {
     let translate = |target: &Path| {
         let mut cmd = Command::new("bash");
         cmd.arg(src.join("tools/dlssg-setup"))
-            .arg(stage.join(FG))
+            .arg(stage.join(FG.name))
             .arg(target)
             .env_remove("PTXC_SCALAR_MMA")
             .env_remove("NVXRT_T1_DIR");
@@ -855,6 +1023,114 @@ mod tests {
             boot,
             memory,
         }
+    }
+
+    #[test]
+    fn setup_refreshes_an_old_d4r_variant_without_blocking_offline_use() {
+        use pengvin_gpu::external::dlss::{Files, Preset, Reconstruction};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = Files::new(root, Preset::M, Reconstruction::Off);
+        let mut elf = [0; 20];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[16..].copy_from_slice(&[3, 0, 62, 0]);
+        fs::write(root.join(super::ENGINE), elf).unwrap();
+        for name in ["m", "m-ldr"] {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            let mut hashes = serde_json::Map::new();
+            for file in ["offsets.bin", "weights16.bin", "weights8.bin", "enc0_m.spv", "dec0_m.spv"] {
+                fs::write(path.join(file), file).unwrap();
+                hashes.insert(file.into(), super::tool::sha256(file.as_bytes()).into());
+            }
+            let model = serde_json::json!({"format": "D4RM0007", "preset": "M", "files": hashes});
+            fs::write(path.join("model.json"), model.to_string()).unwrap();
+        }
+        assert!(super::dlss_ready(&files));
+        assert!(!super::dlss_current(&files));
+        for path in [root.join("m"), root.join("m-ldr")] {
+            fs::write(path.join(super::D4R_STAMP), super::d4r_stamp()).unwrap();
+        }
+        assert!(!super::dlss_current(&files));
+        fs::write(root.join(super::D4R_STAMP), super::d4r_stamp()).unwrap();
+        assert!(super::dlss_current(&files));
+        fs::write(root.join("m-ldr").join(super::D4R_STAMP), "old").unwrap();
+        assert!(!super::dlss_current(&files));
+        assert!(super::dlss_ready(&files));
+    }
+
+    #[test]
+    fn native_ray_reconstruction_requires_both_libraries_for_sr_fallback() {
+        use pengvin_gpu::external::dlss::{Files, Preset, Reconstruction};
+        use std::path::Path;
+
+        let mut files = Files::new(Path::new("dlss"), Preset::M, Reconstruction::Off);
+        files.native = true;
+        let sr = super::native_downloads(&files);
+        let sr_only = |path: &Path, sha: &str| sr.iter().any(|d| path.ends_with(&d.name) && d.sha256 == sha);
+        assert!(!super::native_ready(&files, sr_only).unwrap().reconstruction);
+
+        files.reconstruction = Reconstruction::A;
+        assert!(!files.native_only());
+        assert!(!super::native_downloads(&files).iter().any(|d| d.name == super::RR.name));
+        assert!(super::native_ready(&files, sr_only).is_some());
+
+        files.reconstruction = Reconstruction::F;
+        assert!(files.native_only());
+        assert!(super::native_ready(&files, sr_only).is_none());
+        let rr_only = |path: &Path, _: &str| path.ends_with("libnvidia-ngx-dlssd.so");
+        assert!(super::native_ready(&files, rr_only).is_none());
+        let both = super::native_downloads(&files);
+        let saved = |path: &Path, sha: &str| both.iter().any(|d| path.ends_with(&d.name) && d.sha256 == sha);
+        assert!(super::native_ready(&files, saved).unwrap().reconstruction);
+
+        files.reconstruction = Reconstruction::Off;
+        assert!(super::native_ready(&files, saved).unwrap().reconstruction);
+    }
+
+    #[test]
+    fn ray_f_requires_post32_for_native_scaling() {
+        use pengvin_gpu::external::dlss::{Active, Arithmetic};
+        use std::fs;
+
+        for card in Arithmetic::ALL {
+            assert!(
+                super::ray_options(Active::RayF, card).contains(&("D4R_RR_POST_3_2", "1")),
+                "preset F on {card:?} must build post32.spv"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let variant = dir.path().join("rr-f-gfx10");
+        fs::create_dir(&variant).unwrap();
+        let rr_txt = "D4RR0002\npreset 6\narithmetic gfx10\n";
+        let mut hashes = serde_json::Map::new();
+        for (name, body) in [
+            ("rr.txt", rr_txt),
+            ("enc0.spv", "enc0"),
+            ("enc0-aux.bin", "aux"),
+            ("post.spv", "post"),
+        ] {
+            fs::write(variant.join(name), body).unwrap();
+            hashes.insert(name.into(), super::tool::sha256(body.as_bytes()).into());
+        }
+        fs::write(
+            variant.join("files.sha256.json"),
+            serde_json::Value::Object(hashes.clone()).to_string(),
+        )
+        .unwrap();
+        assert!(!super::models(dir.path(), Active::RayF, &[Arithmetic::Dot2]));
+
+        fs::write(variant.join("post32.spv"), "post32").unwrap();
+        hashes.insert("post32.spv".into(), super::tool::sha256(b"post32").into());
+        fs::write(
+            variant.join("files.sha256.json"),
+            serde_json::Value::Object(hashes).to_string(),
+        )
+        .unwrap();
+        assert!(super::models(dir.path(), Active::RayF, &[Arithmetic::Dot2]));
     }
 
     #[test]

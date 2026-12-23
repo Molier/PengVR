@@ -4,6 +4,7 @@ use std::fmt::Write;
 use serde_json::{Value, json};
 
 use super::frame::{FrameReport, Node, ThreadReport};
+use super::show::{by_pool, pool_name};
 use super::text::{api, clock, grouped, joined, ms, percent, percentile};
 use super::{Recording, Symbols};
 
@@ -190,7 +191,8 @@ pub fn frame(recording: &Recording, number: u64, thread: Option<&str>, depth: us
             }
             None => String::new(),
         };
-        let _ = writeln!(out, "deep     for {why}, each command alone on the card (gpu --deep --frames {}){bound}", report.frame);
+        let timing = if recording.query_stamps() { "timestamp intervals" } else { "each command alone on the card" };
+        let _ = writeln!(out, "deep     for {why}, {timing} (gpu --deep --frames {}){bound}", report.frame);
     }
     for present in &report.presents {
         let settled = match (present.first_pixel, present.settled) {
@@ -234,17 +236,11 @@ pub fn frame(recording: &Recording, number: u64, thread: Option<&str>, depth: us
     let rest: Vec<&ThreadReport> = report.threads.iter().filter(|thread| !shown.iter().any(|shown| shown.stream == thread.stream)).collect();
     let mut idle = Value::Null;
     if !rest.is_empty() && mask.is_none() {
-        let mut pools: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
-        for thread in &rest {
-            let pool = pools.entry(&thread.pool).or_default();
-            *pool = (pool.0 + 1, pool.1 + thread.cpu);
-        }
-        let mut pools: Vec<(&str, (usize, u64))> = pools.into_iter().collect();
-        pools.sort_by_key(|&(pool, (_, cpu))| (std::cmp::Reverse(cpu), pool));
+        let pools = by_pool(rest.iter().map(|thread| (thread.pool.as_str(), thread.cpu)));
         let cpu: u64 = rest.iter().map(|thread| thread.cpu).sum();
         let names: Vec<String> = pools
             .iter()
-            .map(|&(pool, (count, cpu))| format!("{pool}{} {}", if count > 1 { format!(" ×{count}") } else { String::new() }, ms(cpu)))
+            .map(|&(pool, (count, cpu))| format!("{} {}", pool_name(pool, count), ms(cpu)))
             .collect();
         let _ = writeln!(out, "\n{} more threads, {} ms of cpu between them: {}", rest.len(), ms(cpu), joined(&names, 8));
         idle = json!({

@@ -1,6 +1,7 @@
 //! Where everything of the HUD goes. Lengths are in HUD units (a pixel at 1080 rows).
 
 use pengvin_core::hud::Level;
+use pengvin_core::measurement::benchmark::BenchmarkAvailability;
 
 use super::font::{Atlas, Font};
 use super::model::Times;
@@ -26,6 +27,7 @@ const RAM_LABEL: &str = "Process RSS";
 pub(crate) struct Stats {
     pub output: (u32, u32),
     pub hdr: bool,
+    pub load: Load,
     pub card_busy_percent: Option<u32>,
     pub card_power_w: Option<f32>,
     pub card_mhz: Option<u32>,
@@ -47,10 +49,24 @@ pub(crate) struct Stats {
     pub framegen_active: Option<bool>,
     /// The frame generation AMD's DLL runs: "FSR 4.0.1" and its method, "ML".
     pub frame_generation: Option<(String, String)>,
-    /// `display.ray_tracing` as it is now, "On", "Off" or "Custom", and Custom's traced parts.
+    /// `display.ray_tracing` as it is now, "On", "Minimal" or "Custom", and Custom's traced parts.
     pub ray_tracing: (&'static str, &'static str),
+    pub ray_regeneration: Option<(&'static str, &'static str)>,
     /// The build's short revision.
     pub build: &'static str,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Load {
+    pub cpu_ms: Option<f32>,
+    pub gpu_ms: Option<f32>,
+    pub limit: Option<Side>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Cpu,
+    Gpu,
 }
 
 /// The upscaler the title's upscaling runs on, and the sizes of its last upscaling (zero before the first).
@@ -261,7 +277,7 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
         _ => 372.0,
     });
     // Drawn into a tall canvas, cut to the height the sections took.
-    let mut c = Canvas::panel(panel_w as usize, px(1000.0) as usize, PAGE, atlas);
+    let mut c = Canvas::panel(panel_w as usize, px(1080.0) as usize, PAGE, atlas);
     let (ix, iw) = (pad, panel_w - 2 * pad);
     let right = ix + iw;
     let tracking = (11.0 * 0.09 * 64.0 * scale).round() as i32;
@@ -333,9 +349,17 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
         }
     };
 
+    for (name, side, ms) in [("CPU", Side::Cpu, stats.load.cpu_ms), ("GPU", Side::Gpu, stats.load.gpu_ms)] {
+        let (fill, ink) = if stats.load.limit == Some(side) { (ACCENT, TEXT) } else { (DISABLED, MUTED) };
+        let share = f64::from(ms.unwrap_or(0.0) / times.frame_ms.max(f32::EPSILON));
+        bar(&mut c, y, name, 74.0, &[(share, fill)]);
+        amount(&mut c, &mut y, name, &ms.map_or_else(|| "-".into(), short), " ms", ink);
+    }
+
     let mut graph = None;
     let mut frame_at = None;
     if level >= Level::Frame {
+        y += px(8.0);
         let bar_w = ((1.5 * scale).round() as i32).max(2);
         let (gx, gy, gh) = (ix, y, px(64.0));
         let gw = (iw - px(30.0)) / bar_w * bar_w;
@@ -364,7 +388,7 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
                 y,
                 "Busy",
                 62.0,
-                &[(f64::from(busy) / 100.0, if busy >= 90 { WARN } else { ACCENT })],
+                &[(f64::from(busy) / 100.0, if busy >= 90 { WARN } else { DISABLED })],
             );
             amount(&mut c, &mut y, "Busy", &busy.to_string(), " %", TEXT);
             if let Some(power) = stats.card_power_w {
@@ -409,6 +433,9 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
             }
             if !stats.ray_tracing.0.is_empty() {
                 line(&mut c, "Ray tracing", stats.ray_tracing.0, stats.ray_tracing.1);
+            }
+            if let Some((state, parts)) = stats.ray_regeneration {
+                line(&mut c, "Ray regen", state, parts);
             }
             if !stats.build.is_empty() {
                 line(&mut c, "Build", stats.build, "");
@@ -458,16 +485,6 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
             _ => "-".into(),
         };
         amount(&mut c, &mut y, "Upscaler active", &active, "", TEXT);
-        let dimensions = match (stats.upscaler_active, &stats.upscaler) {
-            (Some(true), Some(run)) if run.render.0 > 0 && run.output.1 > 0 => {
-                let ((w, h), (ow, oh)) = (run.render, run.output);
-                format!("{w}×{h} to {ow}×{oh}")
-            }
-            _ => "-".into(),
-        };
-        amount(&mut c, &mut y, "Render to output", &dimensions, "", TEXT);
-        let provider = c.fit_text(Font::Value, stats.upscaler.as_ref().map_or("-", |run| run.name.as_str()), iw / 2);
-        amount(&mut c, &mut y, "Upscaler provider", &provider, "", TEXT);
         amount(&mut c, &mut y, "Frame gen configured", if stats.framegen_configured { "On" } else { "Off" }, "", TEXT);
         let generation = match (stats.framegen, stats.framegen_active) {
             (Some((FrameGen::Off, _)), _) => "Off",
@@ -547,26 +564,26 @@ pub(crate) fn frame_number_row_bounds(canvas: &Canvas, at: (i32, i32)) -> (usize
 }
 
 /// Chooses one overlay for the whole present, including its backdrop.
-pub(crate) enum BenchmarkLayer {
+#[derive(Clone, Default)]
+pub enum BenchmarkLayer {
+    #[default]
     None,
     Curtain,
-    Landing(std::sync::Arc<pengvin_loader::script_hook::BenchmarkAvailability>),
+    Landing(std::sync::Arc<BenchmarkAvailability>),
     PreparationError(std::sync::Arc<str>),
     /// The gym screens' typing test (`keyboard_events::typing`): the word to type, large.
-    Typing(pengvin_loader::keyboard_events::TypingView),
+    Typing(super::TypingView),
     Results(
         std::sync::Arc<super::results::Report>,
-        std::sync::Arc<super::results::ExportStatus>,
+        super::results::ResultsExport,
         usize,
     ),
 }
 
 pub(super) fn landing_hint(
     output: (u32, u32),
-    availability: &pengvin_loader::script_hook::BenchmarkAvailability,
+    availability: &BenchmarkAvailability,
 ) -> Canvas {
-    use pengvin_loader::script_hook::BenchmarkAvailability;
-
     let reason = match availability {
         BenchmarkAvailability::Available => None,
         BenchmarkAvailability::Unavailable(reason) => Some(reason.as_str()),
@@ -601,7 +618,7 @@ const TYPING_DIM: Colour = Colour(150, 150, 150, 255);
 ///
 /// The word is the HUD's largest type drawn larger still: smoothed between its texels, then made
 /// sharp again around half coverage. A word too wide for the picture is drawn smaller.
-pub(super) fn typing_panel(output: (u32, u32), view: pengvin_loader::keyboard_events::TypingView) -> (Canvas, Vec<u8>) {
+pub(super) fn typing_panel(output: (u32, u32), view: super::TypingView) -> (Canvas, Vec<u8>) {
     let atlas = super::font::atlas_for_rows(output.1);
     let big = super::font::atlases().last().unwrap_or(atlas);
     // Sizes are given as they are on 1440 rows.
@@ -729,25 +746,6 @@ fn edged(ink: &Canvas, radius: i32) -> Vec<u8> {
     alpha
 }
 
-impl BenchmarkLayer {
-    pub(super) fn choose(
-        curtain: bool,
-        results: impl FnOnce() -> Option<(
-            std::sync::Arc<super::results::Report>,
-            std::sync::Arc<super::results::ExportStatus>,
-            usize,
-        )>,
-    ) -> Self {
-        if curtain {
-            Self::Curtain
-        } else if let Some((report, export, focus)) = results() {
-            Self::Results(report, export, focus)
-        } else {
-            Self::None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -758,6 +756,7 @@ mod tests {
     fn full_stats() -> Stats {
         Stats {
             output: (3840, 2160),
+            load: Load { cpu_ms: Some(9.4), gpu_ms: Some(16.2), limit: Some(Side::Gpu) },
             card_busy_percent: Some(97),
             card_power_w: Some(220.0),
             card_mhz: Some(2790),
@@ -889,7 +888,7 @@ mod tests {
     /// `TYPING_PANEL_PICTURE=/file.png` also writes the panel for a look.
     #[test]
     fn the_typing_word_has_no_panel_dims_typed_letters_and_rings_the_next() {
-        use pengvin_loader::keyboard_events::TypingView;
+        use crate::hud::TypingView;
         let count = |canvas: &Canvas, colour: [u8; 3]| canvas.pixels.iter().filter(|&&p| p == colour).count();
         let (light, dim) = ([255; 3], [150; 3]);
         let view = |typed| TypingView { word: "QUADS", typed, lowering: false, waiting: false };

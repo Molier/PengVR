@@ -133,8 +133,6 @@ struct AdapterDescription {
 }
 const _: () = assert!(size_of::<AdapterDescription>() == 0x130);
 
-const AMD: u32 = 0x1002;
-
 extern "win64" fn adapter_description(_: This, out: *mut AdapterDescription) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
@@ -146,7 +144,7 @@ extern "win64" fn adapter_description(_: This, out: *mut AdapterDescription) -> 
     let (gpu_optimal, standard) = crate::console::current().title_memory();
     let description = AdapterDescription {
         name,
-        vendor: AMD,
+        vendor: pengvin_core::gpu::AMD,
         device: 0,
         subsystem: 0,
         revision: 0,
@@ -217,7 +215,7 @@ const _: () = assert!(size_of::<Mode>() == 32);
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = pengvin_loader::resolution::listed_wide().unwrap_or((3840, 2160));
+        let size = crate::frame::listed_wide().unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })

@@ -63,13 +63,24 @@
         zstd
       ];
 
+      # What `pengvin setup` builds AMD Ray Regeneration's denoiser against (apps/pengvin/src/setup/rr.rs).
+      rrLibs = with pkgs; [
+        vulkan-headers
+        vulkan-loader
+      ];
+
+      # DLSS setup needs NumPy even when the host already has python3 on PATH.
+      pythonWithNumpy = pkgs.python3.withPackages (ps: [ ps.numpy ]);
+
       # What `pengvin setup` and `pengvin run` start by name.
       runtimeTools = with pkgs; [
         experimentRust
+        _7zz
         bash
         binutils
         bison
         bubblewrap
+        cmake
         coreutils
         curl
         flex
@@ -78,10 +89,12 @@
         glslang
         gnumake
         gnutar
+        gzip
         ninja
+        patch
         pkg-config
-        python3
         systemd
+        unzip
         wayland-scanner
       ];
 
@@ -105,10 +118,12 @@
       # A RADV built by `pengvin setup` gets this runpath, so it loads without LD_LIBRARY_PATH.
       mesaRunpath = "-Wl,-rpath,${lib.makeLibraryPath mesaLibs}";
 
-      pkgConfigPath = lib.concatMapStringsSep ":" (dir: lib.makeSearchPathOutput "dev" dir mesaLibs) [
-        "lib/pkgconfig"
-        "share/pkgconfig"
-      ];
+      pkgConfigPath =
+        lib.concatMapStringsSep ":" (dir: lib.makeSearchPathOutput "dev" dir (mesaLibs ++ rrLibs))
+          [
+            "lib/pkgconfig"
+            "share/pkgconfig"
+          ];
 
       # pengvin-kernel's build.rs runs `clang -target bpf`, which nixpkgs' wrapped clang cannot do.
       bpfClang = pkgs.writeShellScriptBin "clang" ''
@@ -128,6 +143,9 @@
         cargoBuildFlags = [
           "-p"
           "pengvin"
+          "--no-default-features"
+          "--features"
+          "launcher"
         ];
         doCheck = false;
 
@@ -149,10 +167,12 @@
 
         postInstall = ''
           wrapProgram $out/bin/pengvin \
+            --prefix PATH : ${pythonWithNumpy}/bin \
             --suffix PATH : ${lib.makeBinPath runtimeTools} \
             --suffix PKG_CONFIG_PATH : ${pkgConfigPath} \
-            --suffix CPATH : ${lib.makeSearchPathOutput "dev" "include" mesaLibs} \
-            --suffix LIBRARY_PATH : ${lib.makeLibraryPath mesaLibs} \
+            --suffix CPATH : ${lib.makeSearchPathOutput "dev" "include" (mesaLibs ++ rrLibs)} \
+            --suffix LIBRARY_PATH : ${lib.makeLibraryPath (mesaLibs ++ rrLibs)} \
+            --suffix CMAKE_PREFIX_PATH : ${lib.concatMapStringsSep ":" toString rrLibs} \
             --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runLibs} \
             --prefix LDFLAGS " " "${mesaRunpath}"
         '';
@@ -169,11 +189,20 @@
       packages.${system} = {
         default = pengvin;
         inherit pengvin;
+        appimage = import ./nix/appimage.nix {
+          inherit pkgs cargoDeps rustPlatform;
+          source = self;
+        };
       };
 
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ bpfClang ] ++ runtimeTools ++ [ pkgs.spirv-tools ];
-        buildInputs = mesaLibs ++ [ pkgs.libbpf ];
+        packages = [
+          bpfClang
+          pythonWithNumpy
+        ]
+        ++ runtimeTools
+        ++ [ pkgs.spirv-tools ];
+        buildInputs = mesaLibs ++ rrLibs ++ [ pkgs.libbpf ];
 
         shellHook = ''
           export LDFLAGS="${mesaRunpath}''${LDFLAGS:+ $LDFLAGS}"

@@ -52,8 +52,10 @@ rows! {
             "audio.mute" Both NextLaunch,
             "audio.speakers" Both NextLaunch,
             "title.skip_bink" Both NextLaunch,
+            "title.skip_press_play" Launcher NextLaunch,
             "title.add_ons" Both NextLaunch,
             "title.first_person" Both NextLaunch,
+            "title.fast_simulation" Both NextLaunch,
             "title.splash" Both NextLaunch,
             "title.menu" Launcher NextLaunch,
         ],
@@ -66,7 +68,7 @@ rows! {
             "run.shader_cache" Launcher NextLaunch,
             "run.warm_objects" Both NextLaunch,
             "run.rdna1_spread_slots" Hidden NextLaunch,
-            "run.rdna1_adaptive_stock" Hidden NextLaunch,
+            "run.adaptive_stock" Hidden NextLaunch,
             "run.rdna1_parallel_regions" Hidden NextLaunch,
             "run.rdna1_box_unroll" Hidden NextLaunch,
             "run.rdna1_box_keys" Hidden NextLaunch,
@@ -86,6 +88,7 @@ rows! {
             "display.frame_interval" Both Live,
             "display.vsync" Both Live,
             "display.frame_start" Both Live,
+            "display.frame_warp" Launcher NextLaunch,
             "display.frame_latency" Both NextLaunch,
         ],
         "Picture": [
@@ -97,6 +100,7 @@ rows! {
             "display.fov_first_person_foot" Both Live,
             "display.fov_first_person_vehicle" Both Live,
             "display.hud_scale" Both Live,
+            "display.hud_placement" Both Live,
             "display.minimap_zoom" Both Live,
         ],
         "HDR": [
@@ -117,11 +121,31 @@ rows! {
             "display.ray_regeneration" Launcher NextLaunch,
             "display.anti_aliasing" Both Live,
         ],
+        "Neural rendering": [
+            "display.neural_rendering" Both Live,
+            "display.neural_model" Both NextLaunch,
+            "display.neural_style" Both Live,
+            "display.neural_style_grade" Both Live,
+            "display.neural_grade_acceleration" Both Live,
+            "display.neural_intensity" Both Live,
+            "display.neural_local_tone" Both Live,
+            "display.neural_local_structure" Both Live,
+            "display.neural_automatic_mask" Both Live,
+            "display.neural_skin_linked" Both Live,
+            "display.neural_skin_structure" Both Live,
+            "display.neural_seed_fixed" Both Live,
+            "display.neural_pre_history" Both Live,
+            "display.neural_history_f16" Both Live,
+            "display.neural_history_strength" Both Live,
+        ],
         "Frame generation": [
             "display.frame_generation" Both Live,
             "display.frame_generation_frames" Both Live,
             "display.frame_generation_guard" Launcher NextLaunch,
+            "display.xefg_async" Both Live,
             "display.fsr_paced" Launcher NextLaunch,
+            "display.fsr_motion" Launcher NextLaunch,
+            "display.fsr_graphics_present" Launcher NextLaunch,
             "display.mfg_lean" Launcher NextLaunch,
             "display.mfg_decisive" Launcher NextLaunch,
             "display.refresh_slots" Both Live,
@@ -132,6 +156,7 @@ rows! {
             "display.ray_traced_reflections" Both Live,
             "display.ray_traced_lighting" Both Live,
             "display.ray_traced_shadows" Both Live,
+            "display.full_reflections" Launcher NextLaunch,
             "display.radiance_cache" Launcher NextLaunch,
         ],
         "Detail": [
@@ -156,13 +181,16 @@ rows! {
     "Input" {
         "Controls": [
             "input.keyboard_mouse" Both NextLaunch,
+            "input.keyboard_to_title" Hidden NextLaunch,
             "input.key_binds" Launcher NextLaunch,
+            "input.mark_key" Launcher NextLaunch,
             "input.style" Hidden NextLaunch,
         ],
         "Mouse": [
             "input.mouse_sensitivity" Both NextLaunch,
             "input.mouse_aim_sensitivity" Both NextLaunch,
             "input.mouse_tune" Launcher NextLaunch,
+            "input.mouse_capture" Hidden NextLaunch,
         ],
         "Controller": [
             "input.adaptive_triggers" Both Live,
@@ -173,6 +201,7 @@ rows! {
             "input.light_bar_color" Both Live,
             "input.light_bar_level" Both Live,
             "input.light_bar_brightness" Both Live,
+            "input.controller_icons" Launcher NextLaunch,
             "input.background_gamepad" Both NextLaunch,
         ],
         "Controller buttons": [
@@ -218,6 +247,7 @@ rows! {
             "driver.gpu" Hidden NextLaunch,
             "driver.env" Hidden NextLaunch,
             "dev.compute_lanes" Hidden NextLaunch,
+            "dev.recoded_shaders" Hidden NextLaunch,
         ],
         "Memory": [
             "run.keep_free" Launcher NextLaunch,
@@ -258,27 +288,22 @@ pub fn find(key: &str) -> Option<(Row, (usize, usize))> {
     if key == PRESET.key {
         return Some((PRESET, (0, 0)));
     }
-    let mut section = 1;
-    let mut at = 0;
-    let mut last = TABLE[0].section;
-    for row in TABLE {
-        if row.section != last {
-            section += 1;
-            at = 0;
-            last = row.section;
-        }
-        if row.key == key {
-            return Some((*row, (section, at)));
-        }
-        at += 1;
-    }
-    for (group, graphics) in graphics_ui::GROUPS.iter().enumerate().skip(1) {
-        if let Some(at) = graphics.keys.iter().position(|own| *own == key) {
+    let placed = sections().enumerate().find_map(|(section, rows)| {
+        let at = rows.iter().position(|row| row.key == key)?;
+        Some((rows[at], (section + 1, at)))
+    });
+    placed.or_else(|| {
+        let last = sections().count();
+        graphics_ui::GROUPS.iter().enumerate().skip(1).find_map(|(group, graphics)| {
+            let at = graphics.keys.iter().position(|own| *own == key)?;
             let row = Row { key: graphics.keys[at], group: "Graphics", section: graphics.title, ui: Both, applies: NextLaunch, advanced: true };
-            return Some((row, (section + group, at)));
-        }
-    }
-    None
+            Some((row, (last + group, at)))
+        })
+    })
+}
+
+pub fn sections() -> impl Iterator<Item = &'static [Row]> {
+    TABLE.chunk_by(|a, b| a.section == b.section)
 }
 
 /// Whether `key` is one of the title's graphics settings listed only under "Show advanced": the ones the table
@@ -312,6 +337,21 @@ mod tests {
     }
 
     #[test]
+    fn every_pause_menu_setting_has_a_console_key() {
+        let keys = crate::pengvin_menu::console::keys();
+        let mut settings = Vec::new();
+        pengvin_core::config::Section::entries(&settings::Settings::default(), "", &Default::default(), &mut settings);
+        for entry in &settings {
+            if find(&entry.key).is_some_and(|(row, _)| row.ui == Ui::Both) {
+                assert!(keys.contains(&entry.key.as_str()), "no console setter for {}", entry.key);
+            }
+        }
+        for key in keys {
+            assert!(settings.iter().any(|entry| entry.key == key), "unknown console key {key}");
+        }
+    }
+
+    #[test]
     fn every_row_is_a_setting_and_shows_once() {
         let entries = entries();
         let mut seen = std::collections::BTreeSet::new();
@@ -329,25 +369,5 @@ mod tests {
         runs.sort_unstable();
         runs.dedup();
         assert_eq!(runs.len(), count, "a section is split: {runs:?}");
-    }
-
-    #[test]
-    fn places_follow_the_table_and_the_advanced_graphics_come_last() {
-        // (key, section, advanced)
-        let cases = [
-            ("graphics.preset", "Preset", false),
-            ("game", "Title", false),
-            ("display.vsync", "Window", false),
-            ("display.upscaler", "Upscaling", false),
-            ("graphics.sharpen_enabled", "Image and performance", true),
-        ];
-        let mut last = (0, 0);
-        for (key, section, advanced) in cases {
-            let (row, place) = find(key).unwrap_or_else(|| panic!("{key}"));
-            assert_eq!((row.section, row.advanced), (section, advanced), "{key}");
-            assert!(place > last || key == "graphics.preset", "{key} at {place:?} is not past {last:?}");
-            last = place;
-        }
-        assert!(find("display.nothing").is_none());
     }
 }

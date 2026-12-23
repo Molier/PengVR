@@ -65,8 +65,19 @@ unsafe fn thrown(p: &[usize]) -> Option<String> {
 
 /// # Safety
 /// `record` and `context` describe an exception of this thread.
-pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Context) -> String {
-    let p = &record.information[..record.count as usize];
+pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Context, reason: Option<&str>) -> String {
+    let count = (record.count as usize).min(record.information.len());
+    let p = &record.information[..count];
+    let inferred;
+    let p = if record.code == EXCEPTION_ACCESS_VIOLATION && p == [0, usize::MAX] {
+        let bytes = pengvin_linux::crash::instruction_bytes_in_page(record.address);
+        inferred = memory_access(context.rip, &context.gpr, &bytes)
+            .filter(|_| record.address == context.rip as usize)
+            .map(|(kind, at)| [usize::from(kind == Operation::Write), at as usize]);
+        inferred.as_ref().map_or(&[][..], |p| p.as_slice())
+    } else {
+        p
+    };
     let detail = match record.code {
         EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR if p.len() >= 2 => {
             let kind = match p[0] {
@@ -89,17 +100,11 @@ pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Co
     };
     let mut text = format!("[seh] {what} {:#010x} at {}{detail}\n", record.code, place(record.address as u64));
     let g = &context.gpr;
-    if let Some(why) = watchdog_reason(record, context) {
+    if let Some(why) = reason {
         let _ = writeln!(text, "  {why}");
     }
-    if record.code == EXCEPTION_ACCESS_VIOLATION && p.len() >= 2 {
-        for line in crate::script_heap::explain(record.address, p[1], context) {
-            let _ = writeln!(text, "{line}");
-        }
-        for line in crate::model_lists::explain(record.address, p[1], context) {
-            let _ = writeln!(text, "{line}");
-        }
-        for line in crate::vehicle_pool::explain(record.address, p[1], context) {
+    if record.code == EXCEPTION_ACCESS_VIOLATION && p.len() >= 2 && let Some(s) = crate::SERVICES.get() {
+        for line in (s.access_fault)(record.address, p[1], g) {
             let _ = writeln!(text, "{line}");
         }
     }
@@ -122,7 +127,9 @@ pub(crate) unsafe fn describe(what: &str, record: &ExceptionRecord, context: &Co
 
 static WATCHDOG_STACKS_DUMPED: AtomicBool = AtomicBool::new(false);
 
-fn watchdog_reason(record: &ExceptionRecord, context: &Context) -> Option<String> {
+use pengvin_linux::crash::external::{Operation, Reported, Source, Watchdog};
+
+pub(super) fn watchdog_reason(record: &ExceptionRecord, context: &Context) -> Option<(Watchdog, String)> {
     let count = (record.count as usize).min(record.information.len());
     let p = &record.information[..count];
     let written = (record.code == EXCEPTION_ACCESS_VIOLATION && p.len() >= 2 && p[0] == 1).then(|| p[1]);
@@ -131,11 +138,10 @@ fn watchdog_reason(record: &ExceptionRecord, context: &Context) -> Option<String
     }
     let (module, base) = crate::native_loader::module_at(record.address)?;
     let g = &context.gpr;
-    title_watchdog(
+    (crate::SERVICES.get()?.watchdog)(
         &module,
         record.address - base,
         &pengvin_linux::crash::instruction_bytes_in_page(record.address),
-        written,
         g[RBX],
         g[RBP],
     )
@@ -144,6 +150,40 @@ fn watchdog_reason(record: &ExceptionRecord, context: &Context) -> Option<String
 fn collect_watchdog_stacks() -> String {
     super::stacks::register();
     pengvin_linux::thread::collect::report(Some("title hang watchdog"))
+}
+
+fn memory_access(pc: u64, gpr: &[u64; 16], bytes: &[u8]) -> Option<(Operation, u64)> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, InstructionInfoFactory, OpAccess, OpKind, Register};
+
+    let instruction = Decoder::with_ip(64, bytes, pc, DecoderOptions::NONE).decode();
+    if instruction.is_invalid() || instruction.flow_control() != FlowControl::Next
+        || !instruction.op_kinds().any(|kind| kind == OpKind::Memory)
+    {
+        return None;
+    }
+    let mut info = InstructionInfoFactory::new();
+    let [operand] = info.info(&instruction).used_memory() else { return None };
+    let operation = match operand.access() {
+        OpAccess::Read => Operation::Read,
+        OpAccess::Write | OpAccess::ReadWrite => Operation::Write,
+        _ => return None,
+    };
+    let address = operand.virtual_address(0, |reg, _, _| match reg {
+        Register::DS | Register::ES | Register::SS | Register::CS => Some(0),
+        r if r.is_gpr64() || r.is_gpr32() => gpr.get(r.number()).copied(),
+        _ => None,
+    })?;
+    Some((operation, address))
+}
+
+pub fn resolve_exception_access(event: &mut Reported, instruction: impl FnOnce(u64) -> Vec<u8>) {
+    if event.source == Source::Exception && event.code == EXCEPTION_ACCESS_VIOLATION
+        && event.operation == Operation::Read && event.address == u64::MAX
+    {
+        (event.operation, event.address) = event.registers
+            .and_then(|r| memory_access(r.rip, &r.gpr, &instruction(r.rip)))
+            .unwrap_or((Operation::None, 0));
+    }
 }
 
 /// # Safety
@@ -157,15 +197,39 @@ pub(crate) unsafe fn unhandled(pointers: *const ExceptionPointers) {
     let (Some(record), Some(context)) = (unsafe { pointers.record.as_ref() }, unsafe { pointers.context.as_ref() }) else {
         return;
     };
+    let reason = watchdog_reason(record, context);
+    publish(record, context, reason.as_ref().map_or(Watchdog::None, |r| r.0));
     // SAFETY: as above.
-    let mut text = unsafe { describe("unhandled exception", record, context) };
-    text.extend(crate::script_hook::at_fault());
+    let mut text = unsafe { describe("unhandled exception", record, context, reason.as_ref().map(|r| r.1.as_str())) };
+    text.extend(crate::SERVICES.get().and_then(|s| (s.script_state)()));
     crate::crash::log_crash(&text);
     crate::crash::write_supplement();
     // Log first so the crash summary and saved ranges are on disk before signaling sibling threads.
-    if watchdog_reason(record, context).is_some() && !WATCHDOG_STACKS_DUMPED.swap(true, Ordering::AcqRel) {
+    if reason.is_some() && !WATCHDOG_STACKS_DUMPED.swap(true, Ordering::AcqRel) {
         crate::crash::log_supplement(&collect_watchdog_stacks());
     }
+}
+
+fn publish(record: &ExceptionRecord, context: &Context, watchdog: Watchdog) {
+    use pengvin_linux::crash::external::{Thrown, exception};
+    let count = (record.count as usize).min(record.information.len());
+    let p = &record.information[..count];
+    let access = matches!(record.code, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR) && p.len() >= 2;
+    let operation = match p.first() {
+        _ if !access => Operation::None,
+        Some(0) => Operation::Read,
+        Some(1) => Operation::Write,
+        _ => Operation::Execute,
+    };
+    exception(&Thrown {
+        code: record.code,
+        operation,
+        address: if access { p[1] as u64 } else { 0 },
+        watchdog,
+        gpr: &context.gpr,
+        rip: record.address as u64,
+        flags: u64::from(context.eflags),
+    });
 }
 
 /// # Safety
@@ -178,32 +242,4 @@ pub unsafe fn report_unhandled(info: *const c_void) {
 pub(crate) fn abort(why: &str) -> ! {
     eprintln!("[seh] {why} - aborting");
     pengvin_linux::sys::abort_now()
-}
-
-/// The title's hang watchdog writes to address 0 after 30 one-second ticks without a frame heartbeat or a watched entry 300 s old, via a GPU wait callback (+0x23cf683) or by itself (+0x2215c35, +0x2215da9); `rbx` and `rbp` are the watchdog's own.
-pub(crate) fn title_watchdog(
-    module: &str,
-    offset: usize,
-    bytes: &[u8],
-    written: Option<usize>,
-    rbx: u64,
-    rbp: u64,
-) -> Option<String> {
-    const STORE_TO_ZERO: [u8; 7] = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
-    let value = match offset {
-        0x23cf683 => 0x4d8b_d421u32,
-        0x2215c35 | 0x2215da9 => 0,
-        _ => return None,
-    };
-    let site_bytes = [&STORE_TO_ZERO[..], &value.to_le_bytes()[..]].concat();
-    if !module.eq_ignore_ascii_case("game_scarlett_master.exe") || written != Some(0) || !bytes.starts_with(&site_bytes) {
-        return None;
-    }
-    let why = if rbx == 0 && rbp == 0 {
-        "no frame heartbeat for 30 s".to_owned()
-    } else {
-        format!("a watched entry 300 s old (countdown {rbp})")
-    };
-    let during = if value != 0 { ", a thread in the title's GPU wait (+0x23cf6a0)" } else { "" };
-    Some(format!("the title's hang watchdog: {why}{during}; the cause is the thread that stopped, not this one"))
 }

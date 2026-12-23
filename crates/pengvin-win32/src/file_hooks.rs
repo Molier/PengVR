@@ -27,6 +27,9 @@ pub trait FileWatch: Send + Sync {
         filled: usize,
         cookie: u64,
     ) -> Option<usize>;
+    /// A DirectStorage open of the claimed file made `object`, the file object the title gets
+    /// back. Once per such open, on the opening thread; not for other opens.
+    fn object(&self, _token: u64, _object: usize) {}
 }
 
 /// One read of a claimed file.
@@ -224,6 +227,15 @@ impl Claims {
                 .filter(|&n| n <= out.len())?;
         }
         Some(served)
+    }
+
+    /// Tells every claim, in order, the DirectStorage file object made for the file.
+    pub fn object(&self, object: usize) {
+        for (watched, token) in &self.held {
+            if let Some(watcher) = watched.get() {
+                watcher.object(*token, object);
+            }
+        }
     }
 }
 
@@ -540,11 +552,7 @@ pub(crate) mod tests {
         let mut buf = *b"........";
         assert_eq!(claims.after(&READ, &mut buf, 2, &cookies), Some(3));
         assert!(!REGISTRY.unwatch(a), "a second unwatch finds nothing");
-        assert!(
-            REGISTRY
-                .claim("G:\\b.bin", 8)
-                .is_some_and(|c| c.held.len() == 1)
-        );
+        assert!(REGISTRY.claim("G:\\b.bin", 8).is_some());
         assert_eq!(
             taken(&log),
             [

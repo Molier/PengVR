@@ -6,8 +6,7 @@ Parts of `crates/pengvin-loader/src/route/downtown.rs` follow ViceHook's
 script-thread election and vehicle spawn implementation
 (<https://github.com/0x000NULL/vicehook>, MIT). ViceHook's core is not
 shipped or redistributed by PengVIn: users supply their own core and
-plugins. The entry below covers the downtown route code adapted here and
-ViceHook's SDK headers that Kerosene carries (see *Kerosene*).
+plugins. The entry below covers the downtown route code adapted here.
 
 MIT License
 
@@ -31,55 +30,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-## Kerosene
-
-`mods/kerosene/upstream/` is Kerosene 0.12.0-alpha
-(<https://github.com/ACDevkit/Kerosene>, tag `v0.12.0-alpha`, commit
-`b7ab6d319d63040d505060cc14e0655363188218`), MIT, copyright (c) 2026 ACDevkit
-and the Kerosene contributors; its licence is
-`mods/kerosene/upstream/LICENSE`. Its `include/` and `sdk/` are the tag's,
-and so is `data/` but for the line of each locale that names the menu's pad
-buttons; 28 files of its `src/` carry the Linux changes listed in
-`mods/kerosene/README.md` (*Linux changes to Kerosene's sources*).
-`mods/kerosene/compat/include/windows.h` follows the declarations of
-Kerosene's `tests/sim/shim/windows.h` (MIT).
-
-Kerosene's own third-party notes are kept unchanged in
-`mods/kerosene/upstream/release/THIRD-PARTY.txt`, as its README asks of
-rebuilds. They carry their own terms, among them:
-
-- CC BY 4.0 attribution for ScriptHook VI's GTA VI NativeDB (native names) and
-  for the GTA VI Landmarks Data by GTADB.ORG and contributors
-  (<https://map.gtadb.org>), the positions in `data/locations.txt`.
-- The attribution notice of Z-ROX (GPL-3.0-or-later), which Body Shape
-  (`src/bodyshape.cpp`) builds on through the Modmee Character Editor. Its
-  additional term under GPL-3.0 section 7(b) asks every work that takes its
-  code, tables, addresses or texts to keep the notice and to credit "KLVS and
-  Z-ROX" in its documentation and credits. PengVIn credits KLVS and Z-ROX here;
-  the notice, as Kerosene keeps it:
-
-  > Z-ROX (this menu, its features, its loader and settings window, and the
-  > tables and addresses worked out for it) is by KLVS and the Z-ROX
-  > contributors. It is built on an upstream open framework, whose own
-  > copyright and licence notices stay in place. Licence: GPL-3.0-or-later.
-  > Additional term (GPL-3.0 section 7(b): preservation of author
-  > attributions): every copy, port, translation, adaptation or other work that
-  > takes code, tables, addresses or texts from this source must keep this
-  > notice and must visibly credit "KLVS and Z-ROX" in its documentation and in
-  > its about/credits text. No exceptions.
-
-`mods/kerosene/upstream/sdk/vicehook/` is ViceHook's plug-in SDK (`inc/main.h`,
-`nativecaller.h`, `natives.h`, `types.h`, `ViceHook.def`) as Kerosene carries
-it. ViceHook's code is MIT, copyright (c) 2026 Ethan Aldrich (the text above,
-and `LICENSE` beside it); `inc/natives.h` is generated from ScriptHook VI's
-NativeDB and is CC BY 4.0 (its `NOTICE.md`; see *Native database* below).
-
-`mods/kerosene/upstream/data/pricedown/` holds PNG images of letters and their
-`metrics.txt`. Kerosene's repository says its `tools/make_pricedown_glyphs.py`
-rendered them from an installed copy of the Pricedown font (`Pricedown
-Bl.otf`). It gives no licence for the font or for the images other than the
-repository's MIT licence, so their licence status is unclear.
-
 ## Native database
 
 The native ids, names and argument layouts in `route/downtown.rs` follow the
@@ -101,6 +51,14 @@ weather IDs, an airport waypoint, and Hail precipitation research from [Kerosene
 `w_mod_misc_hail` over rainy weather, releasing only the modifier we own; no source code copied.
 The menu also uses the story wallet inventory layout documented by
 [gta6-mod-sdk](https://github.com/KillianG/gta6-mod-sdk) and VISE.
+
+## Phone apps
+
+The layout of the phone's home, its grid and its events, the steps that change the grid, and the
+title functions in `crates/pengvin-runtime/src/phone` follow the phone research and code of
+[VISE](https://github.com/letilav0/VISE). Copyright (c) 2026 letilav0. The MIT permission notice
+reproduced above applies to this work with letilav0 as the copyright holder in place of the holder
+named there.
 
 ## VISE native catalog
 
@@ -521,7 +479,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 The performance HUD comes from the native Linux build of the title by Hufflez:
 
-- `crates/pengvin-vk/src/hud/font.bin` is that build's
+- `crates/pengvin-canvas/src/font.bin` is that build's
   `native/host/gfx/perf_hud_font.bin`, unchanged, and so is the Cheat Menu's
   copy, `mods/cheat-menu/src/font.bin`;
 - the layout, palette and statistics in `crates/pengvin-vk/src/hud/` are a
@@ -568,7 +526,7 @@ denoisers' missing 1/9 in `crates/pengvin-gpu/src/d3d12x/rt_shadow_denoise.rs` (
 
 ## Inter
 
-`crates/pengvin-vk/src/hud/font.bin` and its copy `mods/cheat-menu/src/font.bin` hold glyphs of Inter rasterised as 8-bit
+`crates/pengvin-canvas/src/font.bin` and its copy `mods/cheat-menu/src/font.bin` hold glyphs of Inter rasterised as 8-bit
 coverage atlases (source: <https://github.com/rsms/inter>, SIL OFL 1.1).
 The license text is the SIL Open Font License 1.1 reproduced above under
 "Cal Sans"; it applies to these glyphs with this copyright notice:
@@ -599,6 +557,10 @@ those pads' prompts; its numbering of a Linux pad's buttons, hats and axes follo
 `src/joystick/linux/SDL_sysjoystick.c`.
 
 Copyright (C) Valve Corporation
+
+## DLSSNR-AMD
+
+Optional neural rendering uses [DLSSNR-AMD v0.1.1-alpha-hotfix](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/releases/v0.1.1-alpha-hotfix), copyright (c) 2026 mochizuki0323, under the MIT license. Setup installs the upstream license beside the adapter it builds. Model weights come from NVIDIA's `nvngx_dlssnr.dll`, which setup downloads from [RankFTW/rhi-repo](https://github.com/RankFTW/rhi-repo) or takes from the user.
 
 ## Spotify Radio
 
@@ -634,198 +596,45 @@ from VISE (<https://github.com/letilav0/VISE>, MIT license).
 (<https://github.com/fluxerapp/fluxer>, `fluxer_app/src/media/images/fluxer-logo-color.svg`,
 CC-BY-SA-4.0, copyright Fluxer Platform AB).
 
-## VI-XR core (`crates/vixr-core`)
+## RT local shadow faults (stenvro's Radicle patch)
 
-`crates/vixr-core` is the host-independent part of the VI-XR virtual-reality layer (GPL-3.0-or-later).
-These files in it are adapted from egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>,
-commit `9ead949`, GPL-3.0); each names its source file and lines in its header:
-`src/motion/grip_target.rs`, `src/motion/two_hand_grip.rs`, `src/motion/model_ik.rs`, `src/motion/arm_rig.rs`,
-`src/motion/gun_aim.rs`,
-`src/pacing/cadence.rs`, `src/pacing/prediction.rs`, `src/comfort/recenter.rs`, `src/fovea/upscale_box.rs`.
-The arm solve in `model_ik.rs`, `two_hand_grip.rs` and `arm_rig.rs` came to larp-vr from kestrel-next (GPL-3.0-or-later).
-`src/frame.rs`'s controller metadata and input-path table were checked against larp-vr's
-`crates/larp-gpu/src/vr/pad.rs` at commit `69cf12b` (GPL-3.0); no code is taken from it.
+The two fixes for ray-traced local shadows in `crates/pengvin-shader/src/spirv/{lower,mod}.rs`
+and `crates/pengvin-shader/src/spirv/rayquery/{callback,emit,mod,tsharp}.rs` are adapted from
+stenvro's Radicle patch `4c3fc095c85485a0c5fc6ac2fb3d615b31133e52` ("Fix two faults in
+ray-traced local shadows: 8x8 blocks, and plants without a shadow on RDNA 4", commits
+`7f1493f19d8baebe2eac5f787bac5bebedf79438` and `a9fab1f7867ee47c368272e9d4eb8867fca2ff50`,
+GPL-3.0-or-later, on `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b` at
+<https://iris.radicle.network/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b>), cherry-picked onto PengVIn
+main with the tests adapted to main's tree. The dynamic-flags half of the nearest-hit clearing
+is PengVIn's own addition on top of the patch.
 
-Adapted or ported from cyberpunk-vr-port (<https://github.com/dariulone/cyberpunk-vr-port>, commit
-`d0b863bac`, MIT License, Copyright (c) 2026 dariulone); each file names its source path and lines in its
-header (`vr-mod/NOTICE.md` there is the upstream notice):
-`src/comfort/body_yaw.rs`, `src/comfort/physical_crouch.rs` (idea and constants only),
-`src/haptics.rs`, `src/interact/ads.rs`, `src/interact/handedness.rs`, `src/ui/overlay.rs` (one helper
-reused), `src/stereo/aer.rs` (history design only), `src/motion/aim.rs` (filter only), `src/motion/blade.rs`,
-`src/motion/cmath.rs`, `src/motion/filter.rs`, `src/motion/fingers.rs`, `src/motion/holster.rs`,
-`src/motion/ik.rs`, `src/motion/ladder.rs`, `src/motion/ladder_hands.rs`, `src/motion/pointer.rs`,
-`src/motion/qmath.rs`, `src/motion/recoil.rs`, `src/motion/swipe.rs`, `src/motion/throw_velocity.rs`,
-`src/motion/trigger.rs`, `src/motion/vec64.rs`, `src/motion/wheel.rs`, `src/motion/wheel_range.rs`,
-`src/motion/xr.rs`, `src/motion/aim_dwell.rs`, `src/fovea/hidden.rs`.
+## CLWB writeback fault avoidance (ergolyam's Radicle patch)
 
-Design ideas and tuning numbers only (no code, no licence to reuse code under, so none is taken):
-GTAVXR — `src/comfort/physical_crouch.rs`, `src/interact/ads.rs`, `src/interact/arbiter.rs`,
-`src/interact/handoff.rs`, `src/interact/pull.rs`, `src/interact/reload.rs`, `src/motion/aim.rs`,
-`src/motion/holster.rs`, `src/motion/pointer.rs`, `src/haptics.rs`, `src/ui/wrist.rs`.
+The `patch_leaf_clwb` site patch in `crates/pengvin-loader` is adapted from ergolyam's
+Radicle patch `bb8d9758ce6d` ("Avoid repeated CLWB faults in the writeback loop", commit
+`eddfa09945dea42a17f480dbf30d3407c91c71e1`, GPL-3.0-or-later, on
+`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`), cherry-picked onto PengVIn main.
 
-## pengvin-xr (`crates/pengvin-xr`)
+## 2 MiB page refusal for small textures (daniel's Radicle patch)
 
-`crates/pengvin-xr` is VI-XR's OpenXR/Vulkan layer (GPL-3.0-or-later, own code, no code
-copied in). It depends on `openxr` (the `openxrs` project,
-<https://github.com/Ralith/openxrs>, dual MIT/Apache-2.0, copyright the openxrs
-contributors), pinned to `=0.23.0` in `Cargo.lock`, built with `default-features = false,
-features = ["loaded"]` so the OpenXR loader is dlopen'd at run time and no runtime is
-statically linked. `ash` (already used by `crates/pengvin-experiments`, same MIT/Apache-2.0
-dual licence) is reused unchanged at the version the workspace already locks.
+The `small_texture_commit` guard in `crates/pengvin-hle/src/modules/xmem.rs` is adapted from
+daniel's Radicle patch `93c508efe121` ("Refuse 2 MiB pages to textures smaller than 64 KiB",
+commit `d4e4040e2c9a9aeb26aa9022571a32876c5b9371`, GPL-3.0-or-later, on
+`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`), cherry-picked onto PengVIn main with the one conflict
+against the host-window rework resolved by keeping both guards.
 
-## VI-XR title camera (`apps/pengvin/src/vr_camera.rs`)
+## Experimental FP8 frame generation on GFX11.0 (sn0w's Radicle patch)
 
-From egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
-`crates/larp-hle/src/vrcam.rs`: the address and prologue of `CViewportGame::PropagateFromCamFrame` in title build
-1.0.2.1, the layout of the camera frame it takes, and yaw from the game with the head on top.
-Also from there: that hair is drawn from the published camera frame, and that frame's address.
-`crates/pengvin-xr/src/head.rs` tags frames through the low bits of the near plane as larp-vr's
-`crates/larp-gpu/src/vr/mod.rs` does. The code is written anew.
-
-The camera's axes (right, forward, up rows, Z up) were checked against Villain-FPS
-(<https://github.com/Villain-GH/Villain-FPS>, GPL-3.0, `src/drivecam/game.rs`) and through it fp-drivecam
-(MIT, Copyright (c) 2026 reqlay), and against LeonidaFPV (GPL-3.0, `fpvhost/fpvhost.c`). No code is taken from them.
-
-## VI-XR motion controls (`crates/vixr-play`, `crates/pengvin-xr/src/{input,overlay,interface}.rs`)
-
-Nothing is copied; methods and facts are from:
-
-- egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
-  `crates/larp-gpu/src/vr/mod.rs` and `crates/larp-hle/src/mouselook.rs`: the title's look led by the hand
-  while the picture stays with the head, and walking relative to the head.
-- jokinclown1's `vrprobe.c`: keeping the hand's share of the title's turn out of the picture's heading, and holding
-  the body's heading apart from the look (`crates/vixr-core/src/motion/steer.rs`); and that the same lever aims from a
-  vehicle. Method only.
-- bvrmods' larp-vr (GPL-3.0), `crates/larp-gpu/src/vr/pad.rs`: the Steam Frame controllers' interaction profile, how
-  its extension is asked for, and the layout as a gamepad (`crates/pengvin-xr/src/input.rs`,
-  `crates/vixr-core/src/interact/vr_pad.rs`).
-- egaliTechnology/larp-vr at the same commit, `crates/larp-gpu/src/vr/openxr.rs`: that the headset's
-  runtime gives the eyes' direction through `XR_EXT_eye_gaze_interaction` as a pose action (`input.rs`, `[vr] gaze_log`).
-- Valve's OpenXR utilities (`SteamFrameControllerProfile.cs`, BSD-3-Clause): the profile's component names, read to
-  check the ones above.
-
-- jokinclown1's `gta6-vr-mod` at `7f11c8d` (MIT License, Copyright (c) 2026 jokinclown1), `src/vrprobe.c`: the rules and
-  numbers for kneeling and for a swing that hits (`crates/vixr-core/src/interact/gesture.rs`), written anew; and the idea
-  that a raised gun presses the title's aim (`crates/vixr-play/src/lib.rs`).
-
-The hook on the title's look is PengVIn's own (`crates/rico/src/turn.rs`).
-
-- vilaherba-design's gta6-vr (<https://github.com/vilaherba-design/gta6-vr>, GPL-3.0), `vivr/src/lead.rs`: the calibration
-  with the arms held out, from which the world's scale and the reach follow (`crates/vixr-core/src/comfort/body.rs`);
-  and `twohand.rs`: the magazine taken from the belt to the gun (`crates/vixr-core/src/interact/gesture.rs`).
-
-## VI-XR arms at the hands (`apps/pengvin/src/vr_arms.rs`, `crates/vixr-core/src/motion/arm_rig.rs`)
-
-Adapted from egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
-`crates/larp-hle/src/arm_ik.rs`, `crates/larp-game/src/hooks.rs` and `apps/larp/src/hooks.rs`, which took them from
-kestrel-next (`021b70bb`, GPL-3.0-or-later): the title's two palette routines and the held things' matrix routine in build
-1.0.2.1 with their first bytes and signatures, the layouts of the skeleton and of an attachment's record, finding the arms
-from the bones, the change to them, and how a held thing is told and bound. The gun as the title's animation holds it, with
-the hand turned for its barrel to go along the controller, is the rule of bvrmods/larp-vr
-(<https://github.com/BVRMods/larp-vr>, commit `69cf12bb`, GPL-3.0), `crates/larp-hle/src/arms.rs` and `aimtarget.rs`,
-written anew; so is that a held thing goes by the player's body at the moment it is placed.
-
-A hand that loses tracking and finds it again (`crates/vixr-core/src/motion/reacquire.rs`) is adapted from
-cyberpunk-vr-port at `f5a2684` (MIT), `rust/crates/cvr-body/src/reacquire.rs`.
-
-## VI-XR gameplay ports (`docs-vixr/XR-PORTS.md`)
-
-Translated from jokinclown1's `gta6-vr-mod` (commit `7f11c8d`, MIT License, Copyright (c) 2026 jokinclown1),
-`src/vrprobe.c`; each file names the functions in its header:
-`crates/vixr-core/src/comfort/steady_view.rs` (`va_step`), `crates/vixr-core/src/comfort/roomscale.rs` (`rs_step`,
-`rs_learn`), `crates/vixr-core/src/motion/arm_calm.rs` (`tq_step`, the elbow rule and the shoulders of `aw_apply`).
-
-From bvrmods/larp-vr (commit `69cf12bb`, GPL-3.0), `crates/larp-hle/src/arms.rs`: `Votes` in
-`crates/vixr-core/src/motion/arm_calm.rs`.
-
-Gunplay. From the same `src/vrprobe.c` (MIT), as rules and numbers, written anew: a gun keeps one hold in the bone it hangs
-on (`gh_ffq`; `crates/vixr-core/src/motion/arm_rig.rs`), the picture taken from the aiming eye (`bs_frame`, `bs_glide`;
-`crates/vixr-play/src/lib.rs`), how a scope's camera is told and that its narrow picture is shown large (`bino0`; `apps/pengvin/src/vr_camera.rs`,
-`crates/pengvin-vk/src/vk/swapchain/xr.rs`), the routines of a
-round and of a reload, the body drawn under the wearer's head (`bs20_neck`, `bs20_obj`;
-`crates/vixr-core/src/comfort/own_body.rs`), the sleeves that ride on an arm (`cl71_learn`;
-`crates/vixr-core/src/motion/sleeves.rs`), and that no reload starts unasked (`hk_fireinfo`, `hk_rt`, `rt_decide`; `apps/pengvin/src/vr_shots.rs`).
-The hold learnt once and then kept is egaliTechnology/larp-vr's (`96845cc`, GPL-3.0, `place_with_anim_body`).
-Where the other hand takes the gun is the rule of REFramework (<https://github.com/praydog/REFramework>, commit
-`d8f215ac`, MIT License, Copyright (c) 2019 praydog), `RE8VR.cpp`; no code of it is copied.
-How far each kind of gun kicks back and up, and for how long, are numbers measured in the recoil animations of Valve's
-Half-Life: Alyx (`vr_shots.rs`); nothing else of that game, no code, text or asset, is here.
-
-## VI-XR background plate (`crates/pengvin-gpu/src/external/plate.comp`, `crates/vixr-core/src/stereo/plate.rs`)
-
-Filling what an eye sees past a near thing from the program's own earlier frame, reprojected and checked by depth, is the
-method of egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, GPL-3.0),
-`crates/larp-gpu/src/vr/hybrid.hlsl`. Nothing is copied; the kept background layer is ours.
-
-## VI-XR finer middle (`crates/vixr-core/src/fovea/inset.rs`, `crates/pengvin-gpu/src/external/inset.rs`)
-
-From cyberpunk-vr-port at `f5a2684` (MIT License, Copyright (c) 2026 dariulone), `rust/crates/cvr-render/src/foveated.rs`,
-`foveated_fsr.rs` and `rust/crates/cvr-gpu/src/foveated_gpu.rs`: the upscaling of a crop with the crop's move in its motion
-vectors and the jump that starts its history anew (`compute_crop_step`), and the crop's field of view. The local linear fit of
-`inset_post.comp` is the method of He, Sun and Tang, "Guided Image Filtering" (2010), written anew.
-
-Showing less of the headset's view so that the same pixels lie closer (`[vr] view_deg`, `crates/vixr-core/src/stereo/camera.rs`) is the
-field of view override of OpenXR-Toolkit (MIT License, Copyright (c) 2021-2022 Matthieu Bucchianeri, Jean-Luc Dupiot - Reality XP), `XR_APILAYER_MBUCCHIA_toolkit/layer.cpp`.
-Nothing is copied.
-
-## VI-XR comfort ports
-
-From Amusingdock25's larp-roomscale-vr (<https://github.com/Amusingdock25/larp-roomscale-vr>, commit `e5931b8`,
-GPL-3.0), `crates/larp-gpu/src/vr/`; in `crates/vixr-core/src/`: `comfort/blink.rs` (`blink.rs`),
-`comfort/crouch_eyes.rs` (`crouch.rs`), `comfort/cutscene.rs` (`play.rs`, the theatre), `ui/wrist_gaze.rs` (`play.rs`, the
-wrist panel). `comfort/step_smooth.rs` takes only a behaviour and numbers noted from Valve's Half-Life: Alyx; no code,
-text or asset of that game is here.
-
-From vivr (GTA6 VR, commit `6abf540`, GPL-3.0-or-later), `vivr/src/body.rs`: `comfort/body_follow.rs`.
-
-From reqlay's fp-drivecam (commit `648513e`, MIT License, Copyright (c) 2026 reqlay), `src/physics.rs`, `src/config.rs`,
-`src/game.rs`: `comfort/vehicle_horizon.rs`.
-
-From cyberpunk-vr-port at `d0b863bac` (MIT License, Copyright (c) 2026 dariulone): the rules and numbers of `motion/gun_hold.rs`,
-from `rust/crates/cvr-rig/src/vrik/two_hand.rs` and `cvr-body/src/hand_filter.rs`. Half the cut-off with both hands there is from
-Amusingdock25's larp-roomscale-vr at `e5931b8` (GPL-3.0), `vr/shoot.rs`, `smooth_dir`.
-
-From cyberpunk-vr-port (commit `f5a2684`, MIT License, Copyright (c) 2026 dariulone): `motion/swim.rs`
-(`rust/crates/cvr-body/src/swim.rs`), `motion/heal.rs` (`rust/crates/cvr-ffi/src/mechanics/vr_healing.rs`).
-
-## VI-XR hand interaction (`crates/vixr-core/src/interact/`)
-
-- `release.rs` `aim_toward_gaze` is translated from cyberpunk-vr-port (<https://github.com/dariulone/cyberpunk-vr-port>,
-  commit `f5a2684`, MIT License, Copyright (c) 2026 dariulone), `rust/crates/cvr-ffi/src/mechanics/weapon_combat.rs`.
-- `grab.rs` takes its grip thresholds from Amusingdock25_larp-roomscale-vr (`e5931b8`, GPL-3.0),
-  `crates/larp-gpu/src/vr/doors.rs`.
-- `strike.rs` takes PLANCK's (adamhynek, `e5f62cc`, GPL-3.0) hit thresholds and test order, and `feel.rs` HIGGS's
-  (`93bf67b`, GPL-3.0) haptic strengths; numbers only, written anew.
-- `hold.rs` `follow_velocity` is translated from Valve's SteamVR Unity Plugin
-  (<https://github.com/ValveSoftware/steamvr_unity_plugin>, commit `056c823`, BSD-3-Clause),
-  `Assets/SteamVR/InteractionSystem/Core/Scripts/Hand.cs`. Its licence:
-
-```
-Copyright (c) Valve Corporation
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without modification,
-are permitted provided that the following conditions are met
-
-1. Redistributions of source code must retain the above copyright notice, this
-list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-this list of conditions and the following disclaimer in the documentation andor
-other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its contributors
-may be used to endorse or promote products derived from this software without
-specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS AS IS AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
-ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
-(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
-ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
+The FP8 emulation for ML frame generation on RDNA 3 in `patches/mesa.patch`
+(the FP8 exposure and FP8-to-FP16 widening, here behind the `radv_fp8_emulation` option) and in
+`crates/pengvin-gpu/src/external.rs`, `crates/pengvin-hle/src/modules/fidelityfx.rs`, and
+`crates/pengvin-win32/src/vk_thunk.rs` (hiding emulated FP8 from the upscaler so it keeps
+its INT8 network) is adapted from sn0w's Radicle patch
+`bae89ce03068c7d73ac6de677cda543c420435f9` ("Enable experimental FSR ML frame generation on
+GFX11.0 with patched RADV", latest commit
+`5d9677481598947df389784e5af9d29ccf9f8362`, GPL-3.0-or-later, on
+`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b` at
+<https://iris.radicle.network/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b>), based on PengVIn main at
+`23376d0` and ported onto current main here: the host conflicts are resolved as unions with
+main's swapchain hooks and model reporting, and the six Mesa files' sections in
+`patches/mesa.patch` are regenerated from the merged Mesa tree.

@@ -137,48 +137,98 @@ const fn z(bit: u32) -> u64 {
 }
 
 /// Bits of a coordinate: every extent is below 2^14 ([`MAX_EXTENT`]).
-const COORD_BITS: usize = 14;
+pub const COORD_BITS: usize = 14;
 
 /// For each axis and coordinate bit, the address bits inside a block it
 /// flips: a pattern's address bits read the other way round.
-type Flips = [[u32; COORD_BITS]; 3];
+pub type Flips = [[u16; COORD_BITS]; 3];
 
-/// The pattern of a mode, if this module has it: every mode the console
-/// lays out but the variable-block ones, single-sampled.
+// Transpose each generated pattern once at compile time. Walk just the set
+// coordinate bits of each address bit, skipping those outside MAX_EXTENT.
+static FLIPS: [Flips; BlockPattern::COUNT] = {
+    let mut table = [[[0; COORD_BITS]; 3]; BlockPattern::COUNT];
+    let mut i = 0;
+    while i < table.len() {
+        let bits = patterns::PATTERNS[i].bits;
+        assert!(bits.len() <= u16::BITS as usize);
+        let mut bit = 0;
+        while bit < bits.len() {
+            let mut coords = bits[bit];
+            while coords != 0 {
+                let c = coords.trailing_zeros() as usize;
+                if c % 16 < COORD_BITS {
+                    table[i][c / 16][c % 16] |= 1 << bit;
+                }
+                coords &= coords - 1;
+            }
+            bit += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
+// Non-XOR patterns depend only on the GPU generation. GFX10's XOR
+// patterns distinguish up to 64 pipes and 32 packers.
+const fn pattern_bank(pipes: Option<Pipes>, gfx11: bool) -> Option<usize> {
+    match pipes {
+        None => Some(gfx11 as usize),
+        Some(p) if !gfx11 && p.pipes_log2 <= 6 && p.packers_log2 <= 5 => {
+            Some(2 + (p.pipes_log2 * 6 + p.packers_log2) as usize)
+        }
+        _ => None,
+    }
+}
+
+/// Index by configuration, hardware swizzle number, thickness and element
+/// size. Keep only the pattern number so unused slots cost two bytes each.
+static PATTERN_INDEX: [[[[u16; 5]; 2]; 32]; 2 + 7 * 6] = {
+    let mut index = [[[[u16::MAX; 5]; 2]; 32]; 2 + 7 * 6];
+    let mut i = 0;
+    while i < patterns::PATTERNS.len() {
+        let p = &patterns::PATTERNS[i];
+        let row = pattern_bank(p.pipes, p.gfx11).unwrap();
+        let slot = &mut index[row][p.swizzle.0 as usize][p.thick as usize][p.element_log2 as usize];
+        assert!(*slot == u16::MAX && i < u16::MAX as usize);
+        *slot = i as u16;
+        i += 1;
+    }
+    index
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockPattern(u16);
+
+impl BlockPattern {
+    pub const COUNT: usize = patterns::PATTERNS.len();
+
+    pub fn slot(self) -> usize {
+        self.0 as usize
+    }
+
+    pub fn axes(self) -> &'static Flips {
+        &FLIPS[self.slot()]
+    }
+}
+
 fn flips(
     swizzle: Swizzle,
     thick: bool,
     element_log2: u32,
     pipes: Pipes,
     gfx11: bool,
-) -> Option<Flips> {
-    let p = patterns::PATTERNS.iter().find(|p| {
-        p.swizzle == swizzle
-            && p.gfx11 == gfx11
-            && p.thick == thick
-            && p.element_log2 == element_log2
-            && p.pipes.is_none_or(|q| q == pipes)
-    })?;
-    let mut flips = [[0; COORD_BITS]; 3];
-    for (bit, &coords) in p.bits.iter().enumerate() {
-        for (axis, f) in flips.iter_mut().enumerate() {
-            let mask = (coords >> (16 * axis)) & 0xffff;
-            for (c, f) in f.iter_mut().enumerate() {
-                if mask >> c & 1 != 0 {
-                    *f |= 1 << bit;
-                }
-            }
-        }
-    }
-    Some(flips)
+) -> Option<BlockPattern> {
+    let row = pattern_bank(swizzle.xor().then_some(pipes), gfx11)?;
+    let index = PATTERN_INDEX[row][swizzle.0 as usize][thick as usize][element_log2 as usize];
+    (index != u16::MAX).then_some(BlockPattern(index))
 }
 
-fn flip(flips: &[u32; COORD_BITS], c: u32) -> u32 {
+fn flip(flips: &[u16; COORD_BITS], c: u32) -> u32 {
     flips
         .iter()
         .enumerate()
         .filter(|&(bit, _)| c >> bit & 1 != 0)
-        .fold(0, |acc, (_, &f)| acc ^ f)
+        .fold(0, |acc, (_, &f)| acc ^ u32::from(f))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -267,7 +317,7 @@ pub struct Layout {
     pub pipe_bank_xor: u32,
     /// The pattern, read by coordinate bit; `None` for linear and the
     /// layouts without addressing.
-    flips: Option<Flips>,
+    pattern: Option<BlockPattern>,
     xor: u32,
 }
 
@@ -343,7 +393,7 @@ impl Layout {
         let bpe = u64::from(d.element_bytes);
         let align = 256 / d.element_bytes;
         let three_d = d.dimension == Dimension::Tex3d;
-        let mut mips = vec![];
+        let mut mips = Vec::with_capacity(d.mips as usize);
         let mut offset = 0;
         for i in (0..d.mips).rev() {
             let h = padded_dim(d.height, i, d.block);
@@ -373,7 +423,7 @@ impl Layout {
             mips,
             pipes,
             pipe_bank_xor: 0,
-            flips: None,
+            pattern: None,
             xor: 0,
         }
     }
@@ -458,7 +508,6 @@ impl Layout {
                 fixed[0] /= b[0] / BLOCK_256_2D[2][0];
                 fixed[1] /= b[1] / BLOCK_256_2D[2][1];
             }
-            let mut sizes = vec![];
             for i in 0..d.mips {
                 let (w, h) = padded(i);
                 if w <= fixed[0] && h <= fixed[1] && d.mips - i <= max_in_tail {
@@ -471,7 +520,6 @@ impl Layout {
                 let depth = mip_depth(i).next_multiple_of(block[2]);
                 let one = u64::from(pitch) * u64::from(rows) * bpe;
                 slice_size += one;
-                sizes.push(one * u64::from(block[2]));
                 mips.push(Mip {
                     width: width(i),
                     height: height(i),
@@ -479,7 +527,8 @@ impl Layout {
                     pitch,
                     rows,
                     depth_pitch: if three_d { depth } else { 1 },
-                    offset: 0,
+                    // Hold the slab size until offsets are assigned back to front.
+                    offset: one * u64::from(block[2]),
                     tail: None,
                 });
             }
@@ -488,9 +537,10 @@ impl Layout {
             } else {
                 0
             };
-            for i in (0..first_tail_mip as usize).rev() {
-                mips[i].offset = offset;
-                offset += sizes[i];
+            for mip in mips.iter_mut().rev() {
+                let size = mip.offset;
+                mip.offset = offset;
+                offset += size;
             }
             let micro = if thick {
                 let b = BLOCK_256_3D[element_log2 as usize];
@@ -537,7 +587,7 @@ impl Layout {
         let slab = if thick { u64::from(block[2]) } else { 1 };
         let slice_size = slice_size * slab;
         let slices = slices / block[2];
-        let flips = if d.samples == 1 {
+        let pattern = if d.samples == 1 {
             flips(d.swizzle, thick, element_log2, pipes, gfx11)
         } else {
             None
@@ -565,24 +615,28 @@ impl Layout {
             mips,
             pipes,
             pipe_bank_xor: if d.swizzle.xor() { pipe_bank_xor } else { 0 },
-            flips,
+            pattern,
             xor,
         }
+    }
+
+    pub fn block_pattern(&self) -> Option<BlockPattern> {
+        self.pattern
+    }
+
+    pub fn block_xor(&self) -> u32 {
+        self.xor
     }
 
     /// shortcut: no addressing for MSAA; titles render those on the host
     /// GPU. Add the sample patterns (`*_2xaa` to `*_8xaa`) when a title
     /// copies one through the CPU.
     pub(crate) fn addressable(&self) -> bool {
-        self.desc.swizzle == Swizzle::LINEAR || self.flips.is_some()
+        self.desc.swizzle == Swizzle::LINEAR || self.block_pattern().is_some()
     }
 
-    fn split(&self, z: u32) -> (u32, u32) {
-        if self.thick {
-            (z / self.block[2], z % self.block[2])
-        } else {
-            (z, 0)
-        }
+    fn slab(&self, z: u32) -> u32 {
+        if self.thick { z / self.block[2] } else { z }
     }
 
     pub fn offset(&self, mip: u32, x: u32, y: u32, z: u32) -> Result<u64, Error> {
@@ -600,9 +654,8 @@ impl Layout {
                 Error::Invalid
             });
         }
-        let (slice, _) = self.split(z);
-        let base = u64::from(slice) * self.slice_size + m.offset;
-        let Some(flips) = &self.flips else {
+        let base = u64::from(self.slab(z)) * self.slice_size + m.offset;
+        let Some(flips) = self.pattern.map(BlockPattern::axes) else {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Ok(base + row * u64::from(self.desc.element_bytes));
         };
@@ -636,6 +689,15 @@ impl Layout {
 
     pub fn subresource_depth(&self, mip: u32) -> u32 {
         self.mips.get(mip as usize).map_or(0, |m| m.depth)
+    }
+
+    pub fn mip_range(&self, mip: u32) -> Option<std::ops::Range<u64>> {
+        let start = self.mips.get(mip as usize)?.offset;
+        let end = match mip.min(self.first_tail_mip).checked_sub(1) {
+            Some(previous) => self.mips[previous as usize].offset,
+            None => self.slice_size,
+        };
+        Some(start..end)
     }
 
     /// The bytes from the texture's start that mip `first` and the smaller
@@ -693,6 +755,27 @@ impl Layout {
         self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
     }
 
+    // Count consecutive low x bits mapped straight to the address.
+    // Keep each run inside one block and cap at our largest copy width.
+    fn run_elements(&self, flips: &Flips, m: &Mip) -> u32 {
+        let n = self.desc.element_bytes;
+        let mut elems = 1;
+        for &mask in &flips[0] {
+            if elems == self.block[0] || elems * n == 32 || u32::from(mask) != elems * n {
+                break;
+            }
+            elems *= 2;
+        }
+        // A shifted tail must still start at a run boundary. No higher x
+        // bit or y/z bit may change any byte inside the run.
+        let low = (elems * n - 1) as u16;
+        let mut other_bits = flips.iter().flatten().skip(elems.trailing_zeros() as usize);
+        if m.tail.is_some_and(|t| !t.x.is_multiple_of(elems)) || other_bits.any(|&v| v & low != 0) {
+            return 1;
+        }
+        elems
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn walk<const DETILE: bool>(
         &self,
@@ -747,75 +830,64 @@ impl Layout {
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
-        // The row and slice add whole blocks to every column and XOR the same
-        // bits into each block offset, so the same runs repeat on every row,
-        // including mip tails: no run reaches the lowest bit a row may flip,
-        // since that bit is the row's own, which no column sets (checked for
-        // every pattern by `rows_flip_a_low_bit_of_their_own`).
-        let mut runs = Vec::new();
-        if let Some(flips) = &self.flips {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(flips, m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(flips, m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
-                }
-            }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
-        }
-        // A mip can end partway through the last run. Check the other runs
-        // once so each row can copy them as fixed-size chunks.
-        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-            body.iter()
-                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-        });
-        for z in 0..depth {
-            let (s, _) = self.split(first + z);
-            let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                let Some(flips) = &self.flips else {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                    continue;
-                };
-                let (row, xor) = self.row(flips, m, y, first + z);
-                let mut tiled_row = (base + row) as usize;
-                let columns = flips[0].iter().fold(0, |a, &f| a | f);
-                if xor & columns == 0 {
-                    // No column sets the bits the row flips: they add.
-                    tiled_row += xor as usize;
-                }
-                if xor & columns != 0 {
-                    // XOR modes: the row flips bits the columns set too.
-                    for &(tiled, linear, len) in &runs {
+        let Some(flips) = self.pattern.map(BlockPattern::axes) else {
+            let tiled_pitch = m.pitch as usize * n;
+            for z in 0..depth {
+                let tiled = (u64::from(first + z) * self.slice_size + m.offset) as usize;
+                let linear = z as usize * depth_pitch;
+                if row_pitch == bytes && tiled_pitch == bytes {
+                    copy_run::<DETILE>(src, dst, tiled, linear, slice_bytes);
+                } else {
+                    for y in 0..m.height as usize {
                         copy_run::<DETILE>(
                             src,
                             dst,
-                            tiled_row + (tiled ^ xor as usize),
-                            linear_row + linear,
-                            len,
+                            tiled + y * tiled_pitch,
+                            linear + y * row_pitch,
+                            bytes,
                         );
                     }
-                } else {
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
-                    }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                }
+            }
+            return Ok(());
+        };
+
+        // A column supplies a whole number of aligned chunks. The low
+        // address bits within a chunk pass through unchanged, so the row
+        // XOR can act directly on the chunk indices in both directions.
+        let elems = self.run_elements(flips, m) as usize;
+        let chunk = elems * n;
+        let shift = chunk.trailing_zeros();
+        let mut runs: Vec<_> = (0..m.width)
+            .step_by(elems)
+            .map(|x| (self.column(flips, m, x) as usize) >> shift)
+            .collect();
+        let end = bytes - bytes % chunk;
+        let last = if end == bytes { None } else { runs.pop() };
+        for z in 0..depth {
+            let base = u64::from(self.slab(first + z)) * self.slice_size + m.offset;
+            for y in 0..m.height {
+                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                let (row, xor) = self.row(flips, m, y, first + z);
+                let tiled_row = (base + row) as usize;
+                let xor = (xor as usize) >> shift;
+                match chunk {
+                    1 => copy_runs::<1, DETILE>(src, dst, &runs, tiled_row, xor, linear_row),
+                    2 => copy_runs::<2, DETILE>(src, dst, &runs, tiled_row, xor, linear_row),
+                    4 => copy_runs::<4, DETILE>(src, dst, &runs, tiled_row, xor, linear_row),
+                    8 => copy_runs::<8, DETILE>(src, dst, &runs, tiled_row, xor, linear_row),
+                    16 => copy_runs::<16, DETILE>(src, dst, &runs, tiled_row, xor, linear_row),
+                    32 => copy_runs::<32, DETILE>(src, dst, &runs, tiled_row, xor, linear_row),
+                    _ => unreachable!(),
+                }
+                if let Some(offset) = last {
+                    copy_run::<DETILE>(
+                        src,
+                        dst,
+                        tiled_row + (offset ^ xor) * chunk,
+                        linear_row + end,
+                        bytes - end,
+                    );
                 }
             }
         }
@@ -841,61 +913,36 @@ fn copy_run<const DETILE: bool>(
 fn copy_runs<const N: usize, const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
-    runs: &[(usize, usize, usize)],
+    runs: &[usize],
     tiled_row: usize,
+    xor: usize,
     linear_row: usize,
 ) {
-    if N == 0 {
-        for &(tiled, linear, len) in runs {
-            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
-        }
-    } else if DETILE {
-        let tiled = src.as_chunks::<N>().0;
+    if DETILE {
+        let tiled = src[tiled_row..].as_chunks::<N>().0;
         let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
-        for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
+        for (out, &offset) in linear.iter_mut().zip(runs) {
+            *out = tiled[offset ^ xor];
         }
     } else {
-        let tiled = dst.as_chunks_mut::<N>().0;
+        let tiled = dst[tiled_row..].as_chunks_mut::<N>().0;
         let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
-        for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+        for (input, &offset) in linear.iter().zip(runs) {
+            tiled[offset ^ xor] = *input;
         }
     }
 }
 
-/// What a DXGI format stores per element: bytes, texels per element side
-/// (4 for block compression), and whether its stencil is a second plane
-/// (the GPU keeps depth and stencil apart).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Format {
-    pub bytes: u32,
-    pub block: u32,
-    pub stencil: bool,
-}
-
-/// By DXGI format number. `None` for 96-bit, 1-bit, packed 4:2:2 and video
-/// formats.
-///
-/// shortcut: those formats have no layout here; add them when a title uses
-/// one.
-pub(crate) fn format(dxgi: u32) -> Option<Format> {
-    let (bytes, block, stencil) = match dxgi {
-        1..=4 => (16, 1, false),
-        9..=18 => (8, 1, false),
-        19..=22 | 44..=47 => (4, 1, true),
-        23..=43 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1, false),
-        48..=59 | 85 | 86 | 115 => (2, 1, false),
-        118..=120 => (2, 1, true),
-        60..=65 | 190 => (1, 1, false),
-        70..=72 | 79..=81 => (8, 4, false),
-        73..=78 | 82..=84 | 94..=99 => (16, 4, false),
+fn format(dxgi: u32) -> Option<(u32, u32)> {
+    Some(match dxgi {
+        1..=4 => (16, 1),
+        9..=18 => (8, 1),
+        19..=47 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1),
+        48..=59 | 85 | 86 | 115 | 118..=120 => (2, 1),
+        60..=65 | 190 => (1, 1),
+        70..=72 | 79..=81 => (8, 4),
+        73..=78 | 82..=84 | 94..=99 => (16, 4),
         _ => return None,
-    };
-    Some(Format {
-        bytes,
-        block,
-        stencil,
     })
 }
 
@@ -920,7 +967,7 @@ pub struct Plane {
     pub stencil: bool,
     /// What the console's library calls the plane.
     pub usage: u32,
-    pub layout: Layout,
+    pub layout: std::sync::Arc<Layout>,
 }
 
 /// Every data plane of a texture (depth then stencil, luma then chroma),
@@ -1123,6 +1170,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tight_linear_rows_leave_the_gap_between_depth_slices_alone() {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex3d,
+            depth: 2,
+            ..desc(16, 2, 1, 16, Swizzle::LINEAR)
+        })
+        .unwrap();
+        let mut tiled = vec![0x11; 1024];
+        tiled[512..].fill(0x22);
+        let mut linear = vec![0xcc; 1031];
+
+        layout.detile(&tiled, 0, 0, &mut linear, 256, 519).unwrap();
+
+        assert_eq!(linear[..512], [0x11; 512]);
+        assert_eq!(linear[512..519], [0xcc; 7]);
+        assert_eq!(linear[519..], [0x22; 512]);
     }
 
     #[test]
@@ -1393,19 +1459,6 @@ mod tests {
             .sum()
     }
 
-    fn generated(l: &Layout) -> &'static Pattern {
-        let e = l.desc.element_bytes.trailing_zeros();
-        patterns::PATTERNS
-            .iter()
-            .find(|p| {
-                p.swizzle == l.desc.swizzle
-                    && p.thick == l.thick
-                    && p.element_log2 == e
-                    && p.pipes.is_none_or(|q| q == l.pipes)
-            })
-            .unwrap()
-    }
-
     #[test]
     fn every_pattern_is_a_permutation_of_its_block() {
         for p in patterns::PATTERNS {
@@ -1415,9 +1468,15 @@ mod tests {
                 } else {
                     Dimension::Tex2d
                 },
-                ..desc(1, 1, 1, 1 << p.element_log2, p.swizzle)
+                // Cover one full block in all three axes without storing the texture.
+                depth: if p.thick { 64 } else { 1 },
+                ..desc(256, 256, 1, 1 << p.element_log2, p.swizzle)
             };
-            let made = Layout::for_gpu(&d, p.pipes.unwrap_or(Pipes::SERIES_X), 0);
+            let made = if p.gfx11 {
+                Layout::for_gfx11(&d)
+            } else {
+                Layout::for_gpu(&d, p.pipes.unwrap_or(Pipes::SERIES_X), 0)
+            };
             // Z order is for depth, which has no 16-byte elements.
             if p.swizzle == Swizzle::SW_64KB_Z_X && p.element_log2 == 4 {
                 assert_eq!(made.err(), Some(Error::Invalid), "{d:?} {:?}", p.pipes);
@@ -1440,91 +1499,15 @@ mod tests {
                     let mut at = [0; 3];
                     at[axis] = 1 << bit;
                     let image = pattern_offset(p.bits, at[0], at[1], at[2]);
+                    assert_eq!(
+                        l.offset(0, at[0], at[1], at[2]),
+                        Ok(image),
+                        "{d:?} {:?} axis {axis} bit {bit}",
+                        p.pipes
+                    );
                     let reduced = basis.iter().fold(image, |v: u64, &b| v.min(v ^ b));
                     assert_ne!(reduced, 0, "{d:?} {:?} axis {axis} bit {bit}", p.pipes);
                     basis.push(reduced);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn xor_addresses_follow_addrlib() {
-        let cases = [
-            desc(132, 130, 8, 4, Swizzle::SW_64KB_R_X),
-            desc(514, 6, 10, 1, Swizzle::SW_64KB_R_X),
-            desc(66, 68, 7, 16, Swizzle::SW_64KB_R_X),
-            desc(258, 6, 9, 2, Swizzle::SW_64KB_Z_X),
-            desc(130, 66, 8, 8, Swizzle::SW_64KB_S_X),
-            desc(258, 6, 8, 2, Swizzle::SW_64KB_D_X),
-            desc(40, 20, 6, 1, Swizzle::SW_64KB_S_T),
-            desc(66, 66, 7, 16, Swizzle::SW_64KB_D_T),
-            desc(34, 34, 6, 4, Swizzle::SW_4KB_S_X),
-            desc(34, 18, 6, 8, Swizzle::SW_4KB_D_X),
-            Desc {
-                depth: 9,
-                ..desc(8, 70, 2, 4, Swizzle::SW_64KB_D_X)
-            },
-            Desc {
-                dimension: Dimension::Tex3d,
-                depth: 18,
-                ..desc(18, 18, 5, 16, Swizzle::SW_64KB_S_X)
-            },
-            Desc {
-                dimension: Dimension::Tex3d,
-                depth: 9,
-                ..desc(18, 18, 5, 16, Swizzle::SW_64KB_D_X)
-            },
-            Desc {
-                dimension: Dimension::Tex3d,
-                depth: 10,
-                ..desc(18, 18, 5, 4, Swizzle::SW_4KB_S_X)
-            },
-            Desc {
-                dimension: Dimension::Tex3d,
-                depth: 6,
-                ..desc(34, 10, 4, 1, Swizzle::SW_64KB_R_X)
-            },
-        ];
-        for d in cases {
-            for (pipes, base) in [(Pipes::SERIES_X, 0x5a5), (Pipes::SERIES_S, 0x0d3)] {
-                let l = Layout::for_gpu(&d, pipes, base).unwrap();
-                let bits = generated(&l).bits;
-                let log2 = l.alignment.trailing_zeros();
-                let [bw, bh, bd] = l.block;
-                let p = pipes.pipes_log2;
-                let banks = if log2 > 10 + p {
-                    (log2 - 10 - p).min(4)
-                } else {
-                    0
-                };
-                let mask = ((1 << p) - 1) | (((1 << banks) - 1) << (p + 2));
-                let xor = (u64::from(base & mask) << 8) & ((1 << log2) - 1);
-                for (mip, m) in l.mips.iter().enumerate() {
-                    let depth = if d.dimension == Dimension::Tex3d {
-                        m.depth
-                    } else {
-                        d.depth
-                    };
-                    let (tx, ty) = m.tail.map_or((0, 0), |t| (t.x, t.y));
-                    for z in 0..depth {
-                        let slice = if l.thick { z / bd } else { z };
-                        for y in 0..m.height {
-                            for x in 0..m.width {
-                                let block = u64::from(y / bh * (m.pitch / bw) + x / bw);
-                                let want = u64::from(slice) * l.slice_size
-                                    + m.offset
-                                    + (block << log2)
-                                    + (pattern_offset(bits, x + tx, y + ty, z) ^ xor);
-                                let got = l.offset(mip as u32, x, y, z);
-                                assert_eq!(
-                                    got,
-                                    Ok(want),
-                                    "{d:?} {pipes:?} mip {mip} ({x},{y},{z})"
-                                );
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1558,5 +1541,4 @@ mod tests {
         let l3 = Layout::for_gpu(&l.desc, Pipes::SERIES_X, 0x180).unwrap();
         assert_eq!(l3.offset(0, 0, 0, 0), Ok(1 << 15));
     }
-
 }

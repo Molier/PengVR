@@ -10,14 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use pengvin_core::bench_stats::{self, FrameSample, Present, SegmentBoundary, ShaderObjectCache};
+use pengvin_core::bench_stats::{self, Present, SegmentBoundary, ShaderObjectCache};
 use pengvin_gpu::frame::{
     PresentSample, PresentSamples, begin_present_drain, drain_present_samples, latest_present_id,
     start_present_sampling, stop_present_sampling, try_stop_present_sampling,
 };
-use pengvin_loader::script_hook::{
+use pengvin_runtime::script_hook::{
     BenchmarkExportAck, BenchmarkFlightEvent, BenchmarkFlightHooks, BenchmarkOrigin, BenchmarkResults,
-    BenchmarkRunOutcome, BenchmarkSegment, BenchmarkSessionEvent, BenchmarkSessionHooks, BenchmarkStart,
+    BenchmarkRunOutcome, BenchmarkSessionEvent, BenchmarkSessionHooks, BenchmarkStart,
     install_benchmark_flight_hooks, install_benchmark_present_id_reader,
     install_benchmark_session_hooks, restore_after_benchmark, show_benchmark_results,
     update_benchmark_results_export,
@@ -36,6 +36,8 @@ pub use pengvin_core::measurement::Progress;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum Message {
+    Diagnostic(crate::diagnostics::Runtime),
+    StartupError { step: pengvin_core::diagnostics::StartupStep },
     Coverage {
         first: bool,
         all: bool,
@@ -72,15 +74,19 @@ pub enum Message {
     },
     BenchmarkCacheOpened { cache: ShaderObjectCache },
     BenchmarkStartupTimedOut,
-    /// The title lost a run before its flush was written: the host ends that attempt with what it has.
     BenchmarkAbandoned,
     BenchmarkMenu { graphics: crate::benchmark::provenance::MenuGraphics },
     Started,
     Progress(Progress),
     Checkpoint,
+    /// The title completed a close requested for a fresh launch.
+    Restart,
     Finished,
     Failed { why: String },
     DeviceLost { why: String },
+    OutOfMemory { available_mib: u64, ram_mib: u64 },
+    FileFault { file: String, fault: pengvin_core::diagnostics::FileFault },
+    GpuFault { title: Box<pengvin_core::diagnostics::gpu::Title> },
     View(pengvin_core::measurement::view::View),
     RouteMarker { at_us: u64 },
     RouteProgress { permille: u32 },
@@ -213,6 +219,7 @@ pub fn handoff<T: DeserializeOwned>(fd: RawFd) -> Result<T, String> {
 }
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
+const DELIVERIES: u32 = 3;
 
 static SINK: OnceLock<BenchmarkSink> = OnceLock::new();
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -282,7 +289,7 @@ pub(crate) fn install_benchmark(
         return Err(std::io::Error::last_os_error().into());
     }
     let silent = presentation == ResultsPresentation::Silent;
-    pengvin_loader::script_hook::set_benchmark_results_silent(silent);
+    pengvin_runtime::script_hook::set_benchmark_results_silent(silent);
     SINK.set(BenchmarkSink {
         channel,
         ack: Mutex::new(BufReader::new(ack)),
@@ -316,6 +323,7 @@ pub(crate) fn install_benchmark(
         pengvin_gpu::d3d12x::on_shader_object_cache_opened(report_shader_object_cache_opened);
     }
     install_benchmark_session_hooks(BenchmarkSessionHooks {
+        session: super::session::flight_session,
         prepare: prepare_benchmark,
         observe_shader_object_cache: pengvin_gpu::d3d12x::shader_object_cache,
         start_present_sampling: start_run,
@@ -346,14 +354,7 @@ pub(crate) fn benchmark_title_loaded(info: &pengvin_pe::ImageInfo) -> anyhow::Re
     let Some(sink) = SINK.get() else {
         return Ok(());
     };
-    let codeview = info.codeview.as_ref().map_or_else(
-        || "no-codeview".to_owned(),
-        pengvin_pe::CodeViewInfo::symbol_key,
-    );
-    let build_id = format!(
-        "pe-{:08x}-{:08x}-{codeview}",
-        info.timestamp, info.size_of_image
-    );
+    let build_id = pengvin_runtime::script_hook::benchmark_title_build_id(info);
     if let Err(error) = sink.channel.write(&Message::BenchmarkTitle { build_id }) {
         if !sink.interactive {
             return Err(error.into());
@@ -424,7 +425,7 @@ fn prepare_on(sink: &'static BenchmarkSink) -> Result<(), String> {
         return Ok(());
     }
     let request = sink.preparations.fetch_add(1, Ordering::Relaxed);
-    match sink.acknowledgement(&format!("prepare-{request}"), || {
+    match sink.acknowledgement(&format!("prepare-{request}"), ACK_TIMEOUT, || {
         sink.channel.write(&Message::BenchmarkPrepare { request })
     }) {
         Ok(reply) if reply == "ready" => {
@@ -687,10 +688,10 @@ fn start_run(start: &BenchmarkStart<'_>) {
     let hash = state.next_route.take();
     run.rush_hour = hash
         .as_ref()
-        .is_some_and(|hash| hash.0 == pengvin_loader::script_hook::builtin_benchmark_route_hash());
+        .is_some_and(|hash| hash.0 == pengvin_runtime::script_hook::builtin_benchmark_route_hash());
     use pengvin_core::hud::Level;
     pengvin_gpu::frame::set_benchmark_uncapped(run.rush_hour);
-    pengvin_core::hud::start_flight(
+    pengvin_runtime::hud::start_flight(
         benchmark_hud_now,
         if run.rush_hour {
             Level::Mini
@@ -779,34 +780,26 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
                 BenchmarkFlightEvent::SegmentEnded { segment } => Some((segment, false)),
                 _ => None,
             } {
-                if matches!(segment, BenchmarkSegment::Measured) {
+                if matches!(segment, Segment::Measured) {
                     pengvin_gpu::frame::set_benchmark_measured(started);
                     if crate::settings::get().display.ray_regeneration {
                         use pengvin_gpu::external::rr;
                         if started {
                             rr::begin_measurement();
-                        } else if !rr::measurement_complete() {
-                            tracing::warn!("AMD Ray Regeneration did not cover the measured segment");
+                        } else if let Some(missed) = rr::end_measurement() {
+                            tracing::warn!("{missed}");
                         }
                     }
                 }
                 run.boundaries.push(SegmentBoundary {
-                    segment: match segment {
-                        BenchmarkSegment::Warmup => bench_stats::Segment::Warmup,
-                        BenchmarkSegment::Measured => bench_stats::Segment::Measured,
-                        BenchmarkSegment::Cooldown => bench_stats::Segment::Cooldown,
-                    },
+                    segment,
                     at_ns,
                     started,
                 });
             }
             let kind = match event {
-                BenchmarkFlightEvent::SegmentStarted { segment } => EventKind::SegmentStarted {
-                    segment: segment_of(segment),
-                },
-                BenchmarkFlightEvent::SegmentEnded { segment } => EventKind::SegmentEnded {
-                    segment: segment_of(segment),
-                },
+                BenchmarkFlightEvent::SegmentStarted { segment } => EventKind::SegmentStarted { segment },
+                BenchmarkFlightEvent::SegmentEnded { segment } => EventKind::SegmentEnded { segment },
                 BenchmarkFlightEvent::CameraRetaken => EventKind::CameraRetaken,
                 BenchmarkFlightEvent::RouteAborted => EventKind::RouteAborted,
                 BenchmarkFlightEvent::RunEnded { outcome } => {
@@ -854,14 +847,6 @@ fn finish_sampling(
     (samples, run.generated.unwrap_or_else(generation))
 }
 
-fn segment_of(segment: BenchmarkSegment) -> Segment {
-    match segment {
-        BenchmarkSegment::Warmup => Segment::Warmup,
-        BenchmarkSegment::Measured => Segment::Measured,
-        BenchmarkSegment::Cooldown => Segment::Cooldown,
-    }
-}
-
 fn accepted_presents(start_ns: u64, end_ns: u64) -> u64 {
     let sink = sink();
     let mut state = sink.state();
@@ -876,16 +861,6 @@ fn accepted_presents(start_ns: u64, end_ns: u64) -> u64 {
         .count() as u64
 }
 
-fn show_results_unless_silent(
-    silent: bool,
-    results: pengvin_loader::script_hook::BenchmarkResults,
-    show: impl FnOnce(pengvin_loader::script_hook::BenchmarkResults),
-) {
-    if !silent {
-        show(results);
-    }
-}
-
 fn frozen_results(
     run_id: &str,
     origin: BenchmarkOrigin,
@@ -894,14 +869,9 @@ fn frozen_results(
     hud_changes: Vec<(u64, pengvin_core::hud::Level)>,
 ) -> BenchmarkResults {
     presents.sort_unstable_by_key(|sample| sample.seq);
-    let windows: Vec<_> = [
-        bench_stats::Segment::Warmup,
-        bench_stats::Segment::Measured,
-        bench_stats::Segment::Cooldown,
-    ]
-    .into_iter()
-    .filter_map(|segment| bench_stats::segment_window(boundaries.iter().copied(), segment))
-    .collect();
+    let windows: Vec<_> = Segment::ALL.into_iter()
+        .filter_map(|segment| bench_stats::segment_window(boundaries.iter().copied(), segment))
+        .collect();
     let mut samples = Vec::new();
     for &window in &windows {
         let presents = presents.iter().map(|sample| {
@@ -914,19 +884,8 @@ fn frozen_results(
                 sample,
             )
         });
-        samples.extend(
-            bench_stats::frame_intervals(presents, window).map(|(interval, sample)| FrameSample {
-                at_ns: interval.at_ns,
-                frame_ns: interval.frame_ns,
-                sim_to_present_ns: sample.timing.sim_to_present_ns,
-                cpu_busy_ns: sample.timing.cpu_busy_ns,
-                gpu_busy_ns: sample.timing.gpu_busy_ns,
-                segment: window.segment,
-                compiles: Some(sample.urgent_compiles),
-                links: Some(sample.urgent_links),
-                hold_ns: Some(sample.hold_ns),
-            }),
-        );
+        samples.extend(bench_stats::frame_intervals(presents, window)
+            .map(|(interval, sample)| interval.sample(sample.timing, Some(sample.work()))));
     }
     BenchmarkResults {
         rush_hour: None,
@@ -972,10 +931,39 @@ fn read_ack(ack: &mut BufReader<UnixStream>, key: &str, timeout: Duration) -> io
 }
 
 impl BenchmarkSink {
-    fn acknowledgement(&self, key: &str, send: impl FnOnce() -> io::Result<()>) -> io::Result<String> {
+    fn acknowledgement(&self, key: &str, timeout: Duration, send: impl FnOnce() -> io::Result<()>) -> io::Result<String> {
         let mut ack = self.ack.lock().unwrap_or_else(|error| error.into_inner());
         send()?;
-        read_ack(&mut ack, key, ACK_TIMEOUT)
+        read_ack(&mut ack, key, timeout)
+    }
+
+    fn conclude<'s>(
+        &'s self,
+        run_id: &str,
+        message: Message,
+        writing: std::sync::MutexGuard<'s, ()>,
+        delivered: &Cell<Delivery>,
+    ) -> io::Result<String> {
+        let mut writing = Some(writing);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let turn = writing.take().unwrap_or_else(|| self.write_turn(|| {}));
+            let reply = self.acknowledgement(run_id, ACK_TIMEOUT / DELIVERIES, || {
+                let (delivery, sent) = self.channel.deliver(&outbound(run_id, message.clone()));
+                if attempt == 1 || delivery == Delivery::Partial {
+                    delivered.set(delivery);
+                }
+                drop(turn);
+                sent
+            });
+            let unanswered = reply
+                .as_ref()
+                .is_err_and(|error| matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
+            if !unanswered || attempt == DELIVERIES || delivered.get() != Delivery::Whole {
+                return reply;
+            }
+        }
     }
 }
 
@@ -988,9 +976,8 @@ fn finish_run(run_id: &str) {
     }
     let mut run = state.run.take().expect("matching benchmark run");
     let (samples, generated) = finish_sampling(&mut run, pengvin_gpu::frame_generation_running, stop_present_sampling);
-    let hud_changes = pengvin_core::hud::flight_changes();
+    let hud_changes = pengvin_runtime::hud::finish_flight();
     pengvin_gpu::frame::set_benchmark_uncapped(false);
-    pengvin_core::hud::finish_flight();
     let job = FinishJob { run, silent, samples, hud_changes, generated };
     // A silent run ends the title right after, so it flushes before that; the card waits for nobody.
     if silent {
@@ -1062,14 +1049,10 @@ fn flush_shown(job: FinishJob, card: Card, flush: impl FnOnce(FinishJob, &FlushP
     recover(card, &run_id, origin, &progress);
 }
 
-/// Ends the host's attempt when it did not get the whole flush, then a card that says how the export
-/// ended, or, when none can be shown, the flight left.
 fn recover(card: Card, run_id: &str, origin: BenchmarkOrigin, progress: &FlushProgress) {
-    let export = match progress.flush.get() {
-        Delivery::Whole => BenchmarkExportAck::Failed,
-        delivery => catch_unwind(AssertUnwindSafe(|| (card.end_lost)(run_id, delivery)))
-            .unwrap_or(BenchmarkExportAck::Failed),
-    };
+    let delivery = progress.flush.get();
+    let export = catch_unwind(AssertUnwindSafe(|| (card.end_lost)(run_id, delivery)))
+        .unwrap_or(BenchmarkExportAck::Failed);
     let empty = || BenchmarkResults {
         rush_hour: None,
         run_id: run_id.into(),
@@ -1093,12 +1076,9 @@ fn end_lost_run(run_id: &str, delivery: Delivery) -> BenchmarkExportAck {
     end_lost(sink(), run_id, delivery)
 }
 
-/// Ends a run whose flush did not reach the host whole: a partial line broke the channel's framing,
-/// so only an unwritten one can still be abandoned.
 fn end_lost(sink: &BenchmarkSink, run_id: &str, delivery: Delivery) -> BenchmarkExportAck {
     match delivery {
-        Delivery::Whole => BenchmarkExportAck::Failed,
-        Delivery::Nothing => abandon_on(sink, run_id, || {}),
+        Delivery::Whole | Delivery::Nothing => abandon_on(sink, run_id, || {}),
         Delivery::Partial => {
             strand(sink, run_id, "a partial flush broke the channel");
             BenchmarkExportAck::Failed
@@ -1106,15 +1086,9 @@ fn end_lost(sink: &BenchmarkSink, run_id: &str, delivery: Delivery) -> Benchmark
     }
 }
 
-/// Asks the host to end a run lost before its flush; without its answer, later runs are refused.
 fn abandon_on(sink: &BenchmarkSink, run_id: &str, contended: impl FnOnce()) -> BenchmarkExportAck {
     let writing = sink.write_turn(contended);
-    let send = move || {
-        let (_, sent) = sink.channel.deliver(&outbound(run_id, Message::BenchmarkAbandoned));
-        drop(writing);
-        sent
-    };
-    match sink.acknowledgement(run_id, send).as_deref() {
+    match sink.conclude(run_id, Message::BenchmarkAbandoned, writing, &Cell::default()).as_deref() {
         Ok("saved") => BenchmarkExportAck::Saved,
         Ok("failed") => BenchmarkExportAck::Failed,
         reply => {
@@ -1163,7 +1137,7 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
         let losses = std::mem::take(&mut run.focus_losses);
         sink.event(&mut run, sink.elapsed(), EventKind::FocusRun { losses });
     }
-    if let Some(window) = bench_stats::segment_window(run.boundaries.iter().copied(), bench_stats::Segment::Measured) {
+    if let Some(window) = bench_stats::segment_window(run.boundaries.iter().copied(), Segment::Measured) {
         let levels = measured_hud_levels(&hud_changes, window.start_ns, window.end_ns);
         let sampler = (!run.hud_sampler_incomplete).then(|| {
             run.hud_samples.iter().filter_map(|sample| {
@@ -1207,7 +1181,7 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
         && let Some(&measured) = results
             .windows
             .iter()
-            .find(|w| w.segment == bench_stats::Segment::Measured)
+            .find(|w| w.segment == Segment::Measured)
     {
         results.rush_hour = Some(pengvin_core::measurement::rush_hour::breakdown(
             &results.samples,
@@ -1221,7 +1195,9 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
         samples = results.samples.len(),
         "benchmark stats frozen"
     );
-    show_results_unless_silent(silent, results, show_benchmark_results);
+    if !silent {
+        show_benchmark_results(results);
+    }
     progress.shown.set(!silent);
     benchmark_frame_generation(generated);
     let payload = Message::BenchmarkFlush {
@@ -1230,13 +1206,7 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
         lost_events: run.lost,
         no_present_progress: run.no_present_progress,
     };
-    let flush = || {
-        let (delivery, sent) = sink.channel.deliver(&outbound(&run_id, payload));
-        progress.flush.set(delivery);
-        drop(writing);
-        sent
-    };
-    let reply = sink.acknowledgement(&run_id, flush);
+    let reply = sink.conclude(&run_id, payload, writing, &progress.flush);
     let acknowledgement = match (progress.flush.get(), reply) {
         (Delivery::Whole, Ok(reply)) if reply == "saved" => BenchmarkExportAck::Saved,
         (Delivery::Whole, Ok(reply)) if reply == "failed" => BenchmarkExportAck::Failed,
@@ -1407,7 +1377,7 @@ mod tests {
         run.unsent.push(Message::BenchmarkFrameGeneration { active: false });
         let writing = sink.try_writing().expect("the write turn");
         let taken = std::mem::take(&mut run.unsent);
-        let cooldown = BenchmarkFlightEvent::SegmentEnded { segment: BenchmarkSegment::Cooldown };
+        let cooldown = BenchmarkFlightEvent::SegmentEnded { segment: Segment::Cooldown };
         let ended = BenchmarkFlightEvent::RunEnded { outcome: BenchmarkRunOutcome::Completed };
 
         // Act: the script thread queues the run's end, the flush starts, then the pump writes.
@@ -1537,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_lost_before_its_whole_flush_reached_the_host_is_ended_and_one_after_it_is_not() {
+    fn a_run_lost_in_its_flush_ends_as_the_host_concluded_it() {
         static ENDED: Mutex<Vec<Delivery>> = Mutex::new(Vec::new());
         static EXPORTS: Mutex<Vec<BenchmarkExportAck>> = Mutex::new(Vec::new());
         let card = Card {
@@ -1552,7 +1522,7 @@ mod tests {
         let cases: [(Delivery, &[Delivery], BenchmarkExportAck); 3] = [
             (Delivery::Nothing, &[Delivery::Nothing], BenchmarkExportAck::Saved),
             (Delivery::Partial, &[Delivery::Partial], BenchmarkExportAck::Saved),
-            (Delivery::Whole, &[], BenchmarkExportAck::Failed),
+            (Delivery::Whole, &[Delivery::Whole], BenchmarkExportAck::Saved),
         ];
         for (flush, ended, export) in cases {
             ENDED.lock().unwrap().clear();
@@ -1711,18 +1681,6 @@ mod tests {
     }
 
     #[test]
-    fn a_card_is_the_selected_one_unless_both_slots_are_known_and_differ() {
-        let cases = [
-            ("same adapter", "0000:03:00.0", Some("0000:03:00.0"), true),
-            ("another adapter", "0000:00:02.0", Some("0000:03:00.0"), false),
-            ("the backend is not up", "0000:00:02.0", None, true),
-        ];
-        for (case, card, vulkan, want) in cases {
-            assert_eq!(same_card(card, vulkan), want, "case {case}");
-        }
-    }
-
-    #[test]
     fn acknowledgement_timeout_cannot_turn_a_late_reply_into_the_next_runs_result() {
         let (mut host, child) = UnixStream::pair().unwrap();
         let mut child = BufReader::new(child);
@@ -1733,23 +1691,6 @@ mod tests {
 
         host.write_all(b"d\nfixture-1 saved\nfixture-2 failed\n").unwrap();
         assert_eq!(read_ack(&mut child, "fixture-2", Duration::from_secs(1)).unwrap(), "failed");
-    }
-
-    #[test]
-    fn a_silent_run_never_opens_the_results_screen() {
-        let results = || pengvin_loader::script_hook::BenchmarkResults {
-            rush_hour: None,
-            run_id: "fixture-1".into(),
-            origin: BenchmarkOrigin::CommandLine,
-            samples: Vec::new(),
-            windows: Vec::new(),
-            hud_changes: Vec::new(),
-        };
-        for (silent, want) in [(true, 0), (false, 1)] {
-            let mut shown = 0;
-            show_results_unless_silent(silent, results(), |_| shown += 1);
-            assert_eq!(shown, want, "silent={silent}");
-        }
     }
 
     #[test]
@@ -1781,11 +1722,7 @@ mod tests {
                 }),
                 EventKind::SegmentStarted { segment } | EventKind::SegmentEnded { segment } => {
                     boundaries.push(SegmentBoundary {
-                        segment: match segment {
-                            Segment::Warmup => bench_stats::Segment::Warmup,
-                            Segment::Measured => bench_stats::Segment::Measured,
-                            Segment::Cooldown => bench_stats::Segment::Cooldown,
-                        },
+                        segment,
                         at_ns: event.at_ns.0,
                         started: matches!(event.kind, EventKind::SegmentStarted { .. }),
                     });
@@ -1823,7 +1760,7 @@ mod tests {
             [16_000_000, 20_000_000]
         );
         let export = stats::measured(&evidence).unwrap();
-        let hud = bench_stats::segment_stats(&report.samples, bench_stats::Segment::Measured)
+        let hud = bench_stats::segment_stats(&report.samples, Segment::Measured)
             .unwrap()
             .summary;
         assert_eq!(hud.interval_count, export.interval_count);

@@ -51,10 +51,10 @@ pub trait ConsoleSide {
     fn command_buffers(&self) -> (u64, u64, u64);
     fn lanes_stopped(&self, then: &mut dyn FnMut(&[(VkSemaphore, u64)])) -> Result<(), VkResult>;
     fn lane_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult>;
+    fn active_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult>;
     fn turn(&self, cmd: VkCommandBuffer) -> u64;
     fn now(&self) -> u64;
     fn hold(&self, cmd: VkCommandBuffer, thing: Box<dyn Send>);
-    fn retire_submitted(&self, thing: Box<dyn Send>);
     fn retire_since(&self, thing: Box<dyn Send>, born: u64);
     fn quiet(&self, timeout: Duration) -> bool;
     fn shift(&self, force: bool, place: &mut dyn FnMut() -> bool, timeout: Duration) -> Shift;
@@ -122,6 +122,11 @@ pub(crate) fn lane_points() -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
     pengvin_console_side().lane_points()
 }
 
+/// [`lane_points`], with the points of submits under way.
+pub(crate) fn active_points() -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
+    pengvin_console_side().active_points()
+}
+
 pub(crate) fn turn(cmd: VkCommandBuffer) -> u64 {
     pengvin_console_side().turn(cmd)
 }
@@ -132,10 +137,6 @@ pub(crate) fn now() -> u64 {
 
 pub(crate) fn hold<T: Send + 'static>(cmd: VkCommandBuffer, thing: T) {
     pengvin_console_side().hold(cmd, Box::new(thing));
-}
-
-pub(crate) fn retire_submitted<T: Send + 'static>(thing: T) {
-    pengvin_console_side().retire_submitted(Box::new(thing));
 }
 
 pub(crate) fn retire_since<T: Send + 'static>(thing: T, born: u64) {
@@ -250,6 +251,10 @@ mod no_console {
             Ok(Vec::new())
         }
 
+        fn active_points(&self) -> Result<Vec<(VkSemaphore, u64)>, VkResult> {
+            Ok(Vec::new())
+        }
+
         fn turn(&self, _: VkCommandBuffer) -> u64 {
             0
         }
@@ -259,8 +264,6 @@ mod no_console {
         }
 
         fn hold(&self, _: VkCommandBuffer, _: Box<dyn Send>) {}
-
-        fn retire_submitted(&self, _: Box<dyn Send>) {}
 
         fn retire_since(&self, _: Box<dyn Send>, _: u64) {}
 

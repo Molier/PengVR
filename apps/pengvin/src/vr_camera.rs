@@ -286,7 +286,7 @@ fn apply(frame: &mut Frame) {
             }
             let [x, y, z] = title.position;
             let by = crate::vr_place::steady(stands.as_ref(), [x, y, z, f32::from_bits(frame.steps)], raised, body.as_ref(), place);
-            let on_foot_fp = pengvin_loader::first_person::shown() == Some(true)
+            let on_foot_fp = pengvin_game::first_person::shown() == Some(true)
                 && !vixr_play::in_vehicle()
                 && !vixr_play::in_menu();
             let step_z = crate::vr_comfort::step_smooth(stands.as_ref(), title.position[2], raised, on_foot_fp);

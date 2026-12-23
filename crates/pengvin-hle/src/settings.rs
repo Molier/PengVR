@@ -16,9 +16,11 @@ pub struct Settings {
     pub mute: bool,
     pub speakers: Speakers,
     pub keyboard_mouse: bool,
+    pub keyboard_to_title: bool,
     pub background_gamepad: bool,
     pub mouse_sensitivity: Sensitivity,
     pub mouse_aim_sensitivity: Sensitivity,
+    pub mouse_capture: bool,
     pub fly: Option<Fly>,
     pub fly_where: bool,
     pub keys: Keys,
@@ -62,7 +64,7 @@ pub struct Keys {
 
 pengvin_core::bounded!(
     /// FSR's RCAS strength: 0 sharpens nothing, 1 the most.
-    pub struct FsrSharpness(f32) = 0.0,
+    pub struct FsrSharpness(f32) = 0.2,
     strength if (0.0..=1.0).contains(&strength),
     "a strength from 0.0 to 1.0",
     slider 0.0 ..= 1.0 by 0.05

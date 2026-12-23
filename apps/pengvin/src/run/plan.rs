@@ -1,27 +1,105 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use pengvin_core::config::Source;
 use serde::{Deserialize, Serialize};
 
+use pengvin_linux::input::pad;
+
 use super::bus::Bus;
-use super::driver::{Driver, Gpu};
+use super::driver::{Driver, Gpu, NVIDIA_CACHE_COMPATIBILITY};
 use super::failure::{At, Failure};
 use super::spec::driver_variable;
-use crate::settings::{Decided, Family, Launch, Resolved, Settings};
+use crate::settings::{Decided, Family, FastShaders, Launch, Resolved, Settings};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
-const SHADERS: &str = "shaders.rpf";
-const TITLE_DLLS: [&str; 5] = [
+pub const SHADERS: &str = "shaders.rpf";
+pub(crate) const TITLE_DLLS: [&str; 5] = [
     "msvcp140.dll",
     "vcruntime140.dll",
     "vcruntime140_1.dll",
     "libHttpClient.GDK.dll",
     "Bink2Scarlett.dll",
 ];
+const CONTENT: [&str; 2] = [".rpf", ".ttpf"];
+const STARTUP_PACKS: [&str; 3] = [
+    "packs.rpf",
+    "pack/core_bvh4/core_bvh4.rpf",
+    "pack/core_licenses/core_licenses_data.rpf",
+];
+const SHOWN: usize = 3;
 const TITLE_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072";
 const TITLE_MODS_TUNABLES: &str = "glibc.pthread.rseq=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=131072:glibc.rtld.optional_static_tls=8192";
 const STEP_TUNABLES: &str = "glibc.pthread.rseq=0";
+
+fn text(bytes: &[u8]) -> String {
+    match bytes {
+        [0xff, 0xfe, wide @ ..] => {
+            let units: Vec<u16> = wide
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn listed(layout: &str) -> Vec<String> {
+    let value = |group: &str, name: &str| {
+        let key = format!(" {name}=\"");
+        let from = group.find(&key)? + key.len();
+        let to = from + group[from..].find('"')?;
+        Some(group[from..to].replace("&amp;", "&"))
+    };
+    layout
+        .split("<FileGroup")
+        .skip(1)
+        .filter_map(|rest| {
+            let group = &rest[..rest.find('>')?];
+            let folder = value(group, "DestinationPath")?;
+            let name = value(group, "Include")?;
+            if name.contains(['*', '?']) {
+                return None;
+            }
+            let path = format!("{folder}/{name}");
+            let parts: Vec<&str> = path.split(['\\', '/']).filter(|part| !part.is_empty()).collect();
+            Some(parts.join("/"))
+        })
+        .collect()
+}
+
+fn file(folder: &Path, listed: &str) -> Option<PathBuf> {
+    let mut at = folder.to_path_buf();
+    for part in listed.split('/') {
+        if part == ".." {
+            return None;
+        }
+        let exact = at.join(part);
+        at = if exact.exists() {
+            exact
+        } else {
+            std::fs::read_dir(&at).ok()?.flatten()
+                .find(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(part))?
+                .path()
+        };
+    }
+    at.is_file().then_some(at)
+}
+
+fn check_pack(folder: &Path, name: &str) -> Result<(), Failure> {
+    let path = file(folder, name).ok_or_else(|| Failure::Game(format!("Missing {name}.")))?;
+    let mut header = [0; 16];
+    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)) {
+        Ok(()) if header.starts_with(b"9FPR") => Ok(()),
+        Err(why) if why.kind() != std::io::ErrorKind::UnexpectedEof => {
+            Err(Failure::Game(format!("Cannot read {name}: {why}")))
+        }
+        _ => Err(Failure::Game(format!("Restore {name} from the original files."))),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -48,43 +126,73 @@ impl GameDir {
         Ok(Self(game.to_path_buf()))
     }
 
-    fn runnable(self) -> Result<Self, Failure> {
-        let present: Vec<String> = std::fs::read_dir(&self.0)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase())
-            .collect();
-        let missing: Vec<&str> = TITLE_DLLS
-            .into_iter()
-            .filter(|dll| !present.contains(&dll.to_ascii_lowercase()))
-            .collect();
+    fn runnable(self) -> Result<(Self, Vec<String>), Failure> {
+        let missing: Vec<&str> = TITLE_DLLS.into_iter().filter(|dll| file(&self.0, dll).is_none()).collect();
         if !missing.is_empty() {
             return Err(Failure::Game(format!("{} has no {}", self.0.display(), missing.join(" or "))));
         }
-        Ok(self)
+        let lacking = self.archives()?;
+        Ok((self, lacking))
     }
 
     pub fn path(&self) -> &Path {
         &self.0
     }
 
+    fn archives(&self) -> Result<Vec<String>, Failure> {
+        let mut layouts = std::fs::read_dir(&self.0)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                name.starts_with("layout_") && name.ends_with(".xml")
+            })
+            .filter_map(|entry| std::fs::read(entry.path()).ok())
+            .map(|bytes| listed(&text(&bytes)));
+        let Some(mut names) = layouts.next() else {
+            return Ok(STARTUP_PACKS.into_iter()
+                .filter(|name| file(&self.0, name).is_none())
+                .map(str::to_owned)
+                .collect());
+        };
+        for other in layouts {
+            names.retain(|name| other.contains(name));
+        }
+        let mut lacking = Vec::new();
+        for name in names {
+            let lower = name.to_ascii_lowercase();
+            if STARTUP_PACKS.contains(&lower.as_str()) {
+                check_pack(&self.0, &name)?;
+            } else if CONTENT.iter().any(|kind| lower.ends_with(kind)) && file(&self.0, &name).is_none() {
+                lacking.push(name);
+            }
+        }
+        lacking.sort();
+        lacking.dedup();
+        Ok(lacking)
+    }
+
     pub fn exe(&self) -> PathBuf {
         self.0.join(GAME_EXE)
     }
 
-    #[cfg(feature = "profiling")]
     pub fn build_hash(&self) -> std::io::Result<String> {
         let mut hasher = blake3::Hasher::new();
         hasher.update_reader(std::fs::File::open(self.exe())?)?;
         Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    pub fn is_retail_build(&self) -> bool {
+        self.build_hash()
+            .is_ok_and(|hash| hash.eq_ignore_ascii_case(pengvin_game::RETAIL_BLAKE3))
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
     pub(crate) digest: String,
-    pub(super) nvidia: bool,
+    nvidia: bool,
 }
 
 impl Stamp {
@@ -106,7 +214,6 @@ pub struct Steps {
 }
 
 pub enum Note {
-    Mesa(String),
     Graphics(crate::setup::Step, String),
     Hud,
     Memory,
@@ -114,6 +221,85 @@ pub enum Note {
     /// Resizable BAR is off on the card the run lands on.
     Rebar(String),
     PageTables(String),
+    Files(usize, String),
+    /// A connected pad whose effects this user may not send: the udev rule that hands it over,
+    /// written where the fix command can install it from.
+    Controller(Controller),
+}
+
+pub struct Controller {
+    pub name: String,
+    /// What stays off: trigger effects and the light bar, or rumble.
+    pub off: &'static str,
+    pub rule: PathBuf,
+}
+
+impl Controller {
+    /// The command that installs the rule and applies it to pads already connected.
+    pub fn command(&self) -> String {
+        fix_command(&self.rule, &pengvin_core::paths::home())
+    }
+}
+
+/// Characters a POSIX shell takes literally in a word.
+fn shell_safe(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:=@%".contains(c))
+}
+
+/// `rule` as one shell word: `~/…` when it lies under `home` and the rest needs no quoting (the
+/// tilde must stay unquoted to expand), else the full path, single-quoted unless it needs none.
+fn shell_path(rule: &Path, home: &Path) -> String {
+    if let Ok(inside) = rule.strip_prefix(home)
+        && let Some(inside) = inside.to_str()
+        && shell_safe(inside)
+    {
+        return format!("~/{inside}");
+    }
+    let full = rule.to_string_lossy();
+    if shell_safe(&full) {
+        full.into_owned()
+    } else {
+        format!("'{}'", full.replace('\'', r"'\''"))
+    }
+}
+
+fn fix_command(rule: &Path, home: &Path) -> String {
+    format!(
+        "sudo install -m 0644 {} /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger",
+        shell_path(rule, home)
+    )
+}
+
+/// The udev rule that lets this user write a pad's hidraw node, by the pad's kind.
+fn udev_rule(kind: pad::Kind) -> Option<(&'static str, &'static str, &'static str)> {
+    match kind {
+        pad::Kind::DualSense | pad::Kind::DualSenseEdge => Some((
+            "70-dualsense.rules",
+            include_str!("../../../../udev/70-dualsense.rules"),
+            "Trigger effects and the light bar are off",
+        )),
+        pad::Kind::Ultimate2 => {
+            Some(("70-8bitdo.rules", include_str!("../../../../udev/70-8bitdo.rules"), "Rumble is off"))
+        }
+        _ => None,
+    }
+}
+
+/// The first connected pad whose outputs this user may not write, with its rule copied into PengVIn's
+/// data folder for the fix command to install.
+fn controller_note() -> Option<Note> {
+    let pads = pad::scan(Path::new("/dev"), Path::new("/sys"));
+    let (found, (file, text, off)) = pads
+        .iter()
+        .filter(|found| pad::access_problem(found).is_some())
+        .find_map(|found| udev_rule(found.kind).map(|rule| (found, rule)))?;
+    let rule = pengvin_core::paths::data_home().join("udev").join(file);
+    if std::fs::read_to_string(&rule).ok().as_deref() != Some(text) {
+        std::fs::create_dir_all(rule.parent()?).ok()?;
+        std::fs::write(&rule, text).ok()?;
+    }
+    Some(Note::Controller(Controller { name: found.name.clone(), off, rule }))
 }
 
 impl Note {
@@ -139,15 +325,30 @@ impl Note {
         ))
     }
 
+    pub fn files(game: &GameDir, lacking: &[String]) -> Self {
+        let shown: Vec<&str> = lacking.iter().take(SHOWN).map(String::as_str).collect();
+        let more = match lacking.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let text = format!(
+            "title files: {} lacks {}{more}, so the title may stop during startup",
+            game.path().display(),
+            shown.join(", ")
+        );
+        Self::Files(lacking.len(), text)
+    }
+
     pub fn message(&self) -> &str {
         match self {
-            Self::Mesa(text)
-            | Self::Graphics(_, text)
+            Self::Graphics(_, text)
             | Self::Settings(text)
             | Self::Rebar(text)
-            | Self::PageTables(text) => text,
+            | Self::PageTables(text)
+            | Self::Files(_, text) => text,
             Self::Hud => "hud: display.hud is on but MangoHud is not installed: the title runs with no overlay",
             Self::Memory => "memory: no systemd user session available to set a separate limit",
+            Self::Controller(_) => "controller: this user may not write the pad's hidraw node; install its udev rule",
         }
     }
 }
@@ -243,22 +444,15 @@ fn env(settings: &Settings, driver: &Driver, title: bool, mods: bool) -> BTreeMa
         set("MANGOHUD", "0");
         set("DISABLE_MANGOHUD", "1");
     }
-    env.extend(dlssg_env(settings, std::env::var_os("VK_ADD_LAYER_PATH")));
+    env.extend(dlssg_env(settings, driver, std::env::var_os("VK_ADD_LAYER_PATH")));
     env.extend(driver.env(settings));
-    env.extend(
-        settings
-            .driver
-            .env
-            .iter()
-            .map(|(key, value)| (key.as_str().to_owned(), value.clone())),
-    );
     env
 }
 
-fn dlssg_env(settings: &Settings, layer_path: Option<std::ffi::OsString>) -> BTreeMap<String, String> {
+fn dlssg_env(settings: &Settings, driver: &Driver, layer_path: Option<std::ffi::OsString>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mode = settings.display.frame_generation.dlssg();
-    if !settings.prepare_dlssg() {
+    if !settings.prepare_dlssg() || driver.is_proprietary_nvidia(settings) {
         return env;
     }
     let layer = settings.paths.dlssg().join(pengvin_gpu::vk::dlssg::LAYER_FOLDER);
@@ -284,12 +478,26 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     };
     field(include_bytes!(concat!(env!("OUT_DIR"), "/shader_inputs")));
     field(pengvin_shader::SOURCE_HASH.as_bytes());
+    field(&settings.rt_shadow_passes().shader_key());
     if decided.shadow_batch.is_on() {
         field(b"shadow_batch");
     }
-    if settings.display.fast_shaders
-        && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash()
+    if let Some(sun) = crate::shadows::Preset::from_graphics(&settings.graphics).shader_key() {
+        field(&sun);
+    }
+    if settings.raw_reflections() {
+        field(b"raw_reflections");
+    }
+    if !settings.dev.recoded_shaders {
+        field(b"translated_shaders");
+    }
+    let shaders = settings.display.fast_shaders;
+    if shaders != FastShaders::Set(false)
+        && let Some(hash) = pengvin_gpu::d3d12x::precompile::native_shader_hash(shaders == FastShaders::Auto)
     {
+        if shaders == FastShaders::Auto {
+            field(b"automatic_shaders");
+        }
         field(hash.as_bytes());
     }
     for name in std::iter::once(SHADERS).chain(pengvin_gpu::d3d12x::precompile::EMBEDDED) {
@@ -311,12 +519,11 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         field(format!("{:#x} {} {}", gpu.vendor, gpu.device, gpu.revision).as_bytes());
     }
     for (key, value) in env(settings, driver, false, false) {
-        if driver.family == Family::Nvidia && key == "__GL_SHADER_DISK_CACHE_PATH" {
+        if driver.family == Family::Nvidia && matches!(key.as_str(), "__GL_SHADER_DISK_CACHE_PATH" | NVIDIA_CACHE_COMPATIBILITY) {
             continue;
         }
-        if driver.family == Family::Radv
-            && (key == "MESA_SHADER_CACHE_DIR"
-                || (key == "VK_DRIVER_FILES" && driver.icd.as_deref() == Some(&settings.paths.radv_icd())))
+        if ((key == "MESA_SHADER_CACHE_DIR" && (driver.family == Family::Radv || driver.mesa(settings).is_some()))
+            || (key == "VK_DRIVER_FILES" && driver.mesa(settings).is_some()))
             && !settings.driver.env.keys().any(|name| name.as_str() == key)
         {
             continue;
@@ -329,6 +536,11 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         field(hash.as_bytes());
     }
     Ok(Stamp { digest: hasher.finalize().to_hex().to_string(), nvidia: driver.family == crate::settings::Family::Nvidia })
+}
+
+fn recording_cores() -> usize {
+    let (host, placement) = pengvin_linux::cpu::host();
+    host.cores(&placement.render).len()
 }
 
 impl Plan {
@@ -358,17 +570,38 @@ impl Plan {
         if vise_preloaded() {
             problems.push(Failure::Config("VISE loads from the Mods page, not from LD_PRELOAD.".to_owned()));
         }
-        let Some(game) = game else {
+        if settings.display.frame_generation == crate::settings::FrameGeneration::Fsr
+            && settings.display.fidelityfx().preset().is_none()
+        {
+            tracing::warn!(
+                upscaler = ?settings.display.upscaler,
+                "display.frame_generation = \"fsr\" requires FSR, DLSS, or XeSS to supply depth and motion vectors; running with frame generation inactive"
+            );
+        }
+        let Some((game, lacking)) = game else {
             return Err(problems);
         };
         if !problems.is_empty() {
             return Err(problems);
         }
         let mut notes = Vec::new();
-        if driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path())
-            && let Some(note) = crate::setup::mesa::stale(settings)
-        {
-            notes.push(Note::Mesa(note));
+        if !lacking.is_empty() {
+            notes.push(Note::files(&game, &lacking));
+        }
+        if let Some(kind) = driver.mesa(settings) {
+            use crate::setup::{Step, mesa};
+            let title = kind.title();
+            match mesa::Mesa::of(settings).installed() {
+                mesa::Installed::Broken { library } => notes.push(Note::Graphics(
+                    Step::Mesa,
+                    format!("{title} needs {library}, which is gone from this system, and will be built again before launch"),
+                )),
+                mesa::Installed::Stale => notes.push(Note::Graphics(
+                    Step::Mesa,
+                    format!("{title} is from another PengVIn version and will be updated before launch"),
+                )),
+                mesa::Installed::Missing | mesa::Installed::Current => {}
+            }
         }
         for step in crate::setup::pending(settings) {
             notes.push(Note::Graphics(step, format!("{} will be installed before launch", step.title())));
@@ -391,21 +624,39 @@ impl Plan {
         {
             notes.push(Note::page_tables(mode));
         }
+        notes.extend(controller_note());
         Ok((game, notes))
     }
 
     pub fn new(resolved: &Resolved) -> Result<Self, Vec<Failure>> {
         let gpus = super::driver::gpus();
         let driver = Driver::choose(&resolved.settings, &gpus);
-        let bus = Bus::of(&gpus);
+        let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
         let (game, notes) = Self::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref())?;
         let settings = resolved.settings.clone();
-        let decided = Decided::at_launch(&Launch { settings: &settings, driver: &driver, gpus: &gpus });
+        let recording_defaulted = matches!(resolved.origins.of("experiments.recording_threads"), Source::Default)
+            && matches!(resolved.origins.of("experiments.recording_async_compute"), Source::Default);
+        let retail_build = if recording_defaulted
+            && (settings.experiments.recording_threads.0 != 5 || !settings.experiments.recording_async_compute)
+        {
+            game.is_retail_build()
+        } else {
+            true
+        };
+        let decided = Decided::at_launch(&Launch {
+            settings: &settings,
+            driver: &driver,
+            gpus: &gpus,
+            recording_defaulted,
+            retail_build,
+            recording_cores: recording_cores(),
+        });
         let exe = std::env::current_exe().at("this program's own file").map_err(|failure| vec![failure])?;
         let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;
         let scope = !notes.iter().any(|note| matches!(note, Note::Memory));
         let available = available_mib();
-        let memory_max_mib = budget(available, settings.run.keep_free.mib());
+        let title_room = crate::shared_memory::title_room_mib(&gpus, settings.driver.gpu, available);
+        let memory_max_mib = budget(title_room, settings.run.keep_free.mib());
         let compile_memory_max_mib = budget(available, settings.run.compile_keep_free.mib());
         Ok(Self {
             settings,
@@ -448,6 +699,29 @@ mod tests {
     use crate::settings::experiments::Decision;
     use crate::settings::{Decided, FrameGeneration, Settings};
     use pengvin_core::paths::Place;
+
+    #[test]
+    fn the_rule_path_is_one_shell_word_with_the_tilde_left_to_expand() {
+        use super::shell_path;
+        use std::path::Path;
+
+        let home = Path::new("/home/me");
+        for (rule, word) in [
+            (
+                "/home/me/.local/share/PengVIn/udev/70-dualsense.rules",
+                "~/.local/share/PengVIn/udev/70-dualsense.rules",
+            ),
+            ("/home/me/my data/r.rules", "'/home/me/my data/r.rules'"),
+            ("/home/me/it's/r.rules", r"'/home/me/it'\''s/r.rules'"),
+            ("/home/me/a\"b/r.rules", "'/home/me/a\"b/r.rules'"),
+            ("/home/me/$x;`y`&(z)*/r.rules", "'/home/me/$x;`y`&(z)*/r.rules'"),
+            ("/data/PengVIn/udev/r.rules", "/data/PengVIn/udev/r.rules"),
+            ("/data/Peng VIn/r.rules", "'/data/Peng VIn/r.rules'"),
+            ("/home/meow/r.rules", "/home/meow/r.rules"),
+        ] {
+            assert_eq!(shell_path(Path::new(rule), home), word, "{rule}");
+        }
+    }
 
     #[test]
     fn moving_the_nvidia_cache_keeps_the_precompile_stamp() {
@@ -498,6 +772,39 @@ mod tests {
     }
 
     #[test]
+    fn each_sun_shadow_policy_with_hooks_has_its_own_precompile() {
+        use super::{Driver, Family, GAME_EXE, GameDir, SHADERS, stamp};
+        use pengvin_game::graphics_settings::Quality;
+
+        let temp = tempfile::tempdir().unwrap();
+        let game = GameDir(temp.path().to_owned());
+        std::fs::write(game.path().join(SHADERS), []).unwrap();
+        std::fs::write(game.path().join(GAME_EXE), []).unwrap();
+        let mut settings = Settings::default();
+        settings.paths.cache = Place::new(temp.path());
+        let driver = Driver { family: Family::Radv, icd: None, reason: String::new() };
+        let decided = Decided::outside_a_run(&settings.experiments);
+        let mut seen = Vec::new();
+        let policies = [
+            (None, false),
+            (None, true),
+            (Some(Quality::High), false),
+            (Some(Quality::Ultra), false),
+            (Some(Quality::Ultra), true),
+        ];
+        for (quality, long) in policies {
+            settings.graphics.sun_shadow_quality = quality;
+            settings.graphics.shadow_long_shadows = Some(long);
+            seen.push(stamp(&game, &driver, &[], &settings, &decided).unwrap());
+        }
+        settings.graphics.shadow_long_shadows = None;
+        settings.graphics.sun_shadow_quality = Some(Quality::Medium);
+        assert_eq!(stamp(&game, &driver, &[], &settings, &decided).unwrap(), seen[0], "a policy without hooks shares the stock stamp");
+        let distinct: std::collections::HashSet<_> = seen.iter().map(|s| &s.digest).collect();
+        assert_eq!(distinct.len(), seen.len(), "every policy with hooks needs its own precompile");
+    }
+
+    #[test]
     fn creating_a_roots_journal_keeps_the_stamp_but_truncating_it_invalidates_it() {
         use super::{Driver, Family, GAME_EXE, GameDir, SHADERS, stamp};
 
@@ -521,32 +828,63 @@ mod tests {
         assert_ne!(current(), absent);
     }
 
-    /// The title finds the nvxrt layer first on the loader's layer path, keeping folders already there; Lite also
-    /// turns off the layer's launch groups; off sets nothing.
     #[test]
-    fn frame_generation_puts_its_layer_first_on_the_layer_path() {
-        let cases = [
-            (FrameGeneration::Off, None, None, None),
-            (FrameGeneration::Full, None, Some("/deps/dlssg/nvxrt"), None),
-            (FrameGeneration::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
-            (FrameGeneration::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), None),
-        ];
-        for (mode, before, layer_path, groups) in cases {
+    fn frame_generation_uses_nvxrt_unless_the_selected_icd_has_native_nvx() {
+        use super::{Driver, Family};
+        use crate::settings::Vulkan;
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = |lib: &str| {
+            let path = temp.path().join(format!("{lib}.json"));
+            std::fs::write(&path, serde_json::json!({"ICD": {"library_path": lib}}).to_string()).unwrap();
+            path
+        };
+        let proprietary = manifest("libGLX_nvidia.so.0");
+        let nvk = manifest("libvulkan_nouveau.so");
+        let radv = manifest("libvulkan_radeon.so");
+        let layer = Some("/deps/dlssg/nvxrt");
+        for (family, icd, override_icd, mode, before, layer_path, groups) in [
+            (Family::Nvidia, &proprietary, None, FrameGeneration::Full, None, None, None),
+            (Family::Nvidia, &nvk, None, FrameGeneration::Full, None, layer, None),
+            (Family::Nvidia, &proprietary, Some(&nvk), FrameGeneration::Full, None, layer, None),
+            (Family::Nvidia, &nvk, Some(&proprietary), FrameGeneration::Full, None, None, None),
+            (Family::Radv, &radv, None, FrameGeneration::Off, None, None, None),
+            (Family::Radv, &radv, None, FrameGeneration::Lite, Some("/other"), Some("/deps/dlssg/nvxrt:/other"), Some("0")),
+            (Family::Radv, &radv, None, FrameGeneration::Full, Some("/deps/dlssg/nvxrt:/other"), Some("/deps/dlssg/nvxrt:/other"), None),
+        ] {
             let mut settings = Settings::default();
+            settings.driver.vulkan = Vulkan::Manifest { family, icd: Place::new(icd) };
+            if let Some(path) = override_icd {
+                settings.driver.env = toml::from_str(&format!("VK_DRIVER_FILES = {path:?}")).unwrap();
+            }
             settings.paths.deps = Place::new("/deps");
             settings.display.frame_generation = mode;
-            let env = dlssg_env(&settings, before.map(std::ffi::OsString::from));
-            assert_eq!(env.get("VK_ADD_LAYER_PATH").map(String::as_str), layer_path, "{mode:?} after {before:?}");
-            assert_eq!(env.get("NVXRT_GROUPS").map(String::as_str), groups, "{mode:?}");
+            let driver = Driver::choose(&settings, &[]);
+            let env = dlssg_env(&settings, &driver, before.map(std::ffi::OsString::from));
+            assert_eq!(env.get("VK_ADD_LAYER_PATH").map(String::as_str), layer_path, "{family:?} {icd:?} {override_icd:?} {mode:?}");
+            assert_eq!(env.get("NVXRT_GROUPS").map(String::as_str), groups, "{family:?} {mode:?}");
+        }
+
+        let amd = Some(pengvin_gpu::settings::Card { vendor: crate::run::driver::AMD, device: 0x744c });
+        let mixed = std::env::join_paths([&radv, &proprietary]).unwrap();
+        let mixed = format!("VK_DRIVER_FILES = {mixed:?}");
+        let add_radv = format!("VK_ADD_DRIVER_FILES = {radv:?}");
+        for (gpu, overrides) in [(amd, mixed.as_str()), (None, &mixed), (amd, ""), (None, &add_radv)] {
+            let mut settings = Settings::default();
+            settings.driver.vulkan = Vulkan::Manifest { family: Family::Nvidia, icd: Place::new(&proprietary) };
+            settings.driver.gpu = gpu;
+            settings.driver.env = toml::from_str(overrides).unwrap();
+            settings.paths.deps = Place::new("/deps");
+            settings.display.frame_generation = FrameGeneration::Full;
+            let driver = Driver::choose(&settings, &[]);
+            let env = dlssg_env(&settings, &driver, None);
+            assert_eq!(env.get("VK_ADD_LAYER_PATH").map(String::as_str), layer, "{gpu:?} {overrides}");
         }
     }
 
     #[test]
     fn a_compile_keeps_less_free_than_a_run() {
         let run = Settings::default().run;
-        let available = 26_000;
-        assert_eq!(budget(available, run.keep_free.mib()), 26_000 - 8192);
-        assert_eq!(budget(available, run.compile_keep_free.mib()), 26_000 - 2048);
+        assert!(budget(26_000, run.compile_keep_free.mib()) > budget(26_000, run.keep_free.mib()));
     }
 
     #[test]

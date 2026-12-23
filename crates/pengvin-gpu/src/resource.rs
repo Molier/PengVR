@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 use pengvin_formats::texture;
 
+use crate::d3d12x::textures::{self, TextureId};
 use crate::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
     guid,
@@ -104,6 +105,12 @@ const _: () = assert!(size_of::<HeapProperties>() == 20);
 const _: () = assert!(size_of::<HeapDesc>() == 48);
 const _: () = assert!(size_of::<ResourceDesc>() == 56);
 
+#[cfg(test)]
+pub(crate) fn texture_words(dimension: u32, format: u32, (w, h): (u32, u32), pieces: u16, levels: u16) -> [u32; 14] {
+    let layers = u32::from(pieces) | (u32::from(levels) << 16);
+    [dimension, 0, 0x1_0000, 0, w, 0, h, layers, format, 1, 0, 0, 0, 0]
+}
+
 const BUFFER: u32 = 1;
 pub(crate) const TEXTURE_2D: u32 = 3;
 const TEXTURE_3D: u32 = 4;
@@ -111,6 +118,7 @@ const HOST_UAV_MIN_WIDTH: u64 = 1280;
 const HOST_UAV_MIN_BYTES: u64 = 2 << 20;
 const ACCELERATION_STRUCTURE_STATE: u32 = 0x40_0000;
 const ACCELERATION_STRUCTURE_FLAG: u32 = 0x100;
+const UNORDERED_ACCESS_FLAG: u32 = 0x4;
 /// `None` for 1-bit and video formats; the console adds 116-120 and 189-191.
 pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     Some(match format {
@@ -243,6 +251,45 @@ pub(crate) fn console_linear_layout(desc: &ResourceDesc) -> Option<ConsoleLinear
         pitch_bytes,
         copy_bytes,
         buffer_bytes,
+    })
+}
+
+/// The phone camera's photo target, when the title would read its rows wrong: the layout to copy it
+/// into title memory with, rows packed (`width` texels apart) instead of at the console's linear pitch.
+///
+/// The target is 536 texels tall and as wide as the output's shape makes it: 960 at 16:9, 864 at
+/// 16:10. The title's JPEG encoder reads it straight from the target's memory with rows packed. On
+/// the console the photo is always 960 wide, whose 3840-byte rows are already the linear pitch, so
+/// the two never differ there. At 864 the pitch is 896 texels (3584 bytes), so the encoder read the
+/// rows 3456 bytes apart and saved photos came out as diagonal streaks.
+///
+/// The photo: a single-level, single-sample linear 2D RGBA8 (format 28) render target 536 tall, a
+/// multiple of 8 wide within 704..=1920 (4:3 to 32:9). `None` for every other texture, and for a
+/// photo whose rows are packed already.
+pub(crate) fn phone_photo_packed_layout(desc: &ResourceDesc) -> Option<ConsoleLinearLayout> {
+    let photo = desc.dimension == TEXTURE_2D
+        && desc.format == 28
+        && desc.height == 536
+        && desc.mip_levels <= 1
+        && desc.depth_or_array_size <= 1
+        && desc.flags & 0x1 != 0
+        && desc.width.is_multiple_of(8)
+        && (704..=1920).contains(&desc.width);
+    if !photo {
+        return None;
+    }
+    let layout = console_linear_layout(desc)?;
+    if layout.pitch_texels == layout.width {
+        return None;
+    }
+    let row_bytes = u64::from(layout.width) * u64::from(layout.element_bytes);
+    let bytes = row_bytes.checked_mul(u64::from(layout.height))?;
+    Some(ConsoleLinearLayout {
+        pitch_texels: layout.width,
+        pitch_bytes: row_bytes,
+        copy_bytes: bytes,
+        buffer_bytes: bytes,
+        ..layout
     })
 }
 
@@ -638,6 +685,16 @@ pub(crate) fn page_planner() -> Option<PagePlanner> {
 /// memory type (bits 29-32: write-combined for GPU-only heaps, cacheable otherwise); the console runtime's own choice is unknown.
 const DEFAULT_HEAP: u32 = 1;
 
+const WRITTEN_BUFFER_KEPT: u64 = 64 << 20;
+
+/// A buffer named only by a bound table is never seen in use, so residency would move it to RAM first.
+fn written_by_shaders(desc: &ResourceDesc, heap_kind: u32) -> bool {
+    desc.dimension == BUFFER
+        && heap_kind == DEFAULT_HEAP
+        && desc.flags & UNORDERED_ACCESS_FLAG != 0
+        && desc.width <= WRITTEN_BUFFER_KEPT
+}
+
 fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     const GRAPHICS_ALLOCATOR: u64 = 128 << 16;
     let pages: u64 = if info.size >= 2 << 20 { 2 } else { 1 };
@@ -769,6 +826,7 @@ struct Resource {
     backing: Backing,
     clear: Option<[u32; 5]>,
     residency: u64,
+    texture: Option<TextureId>,
     _hud_usage: Option<crate::d3d12x::usage::Charge>,
 }
 
@@ -802,7 +860,9 @@ impl Drop for Resource {
             };
             crate::host_rt::buffer_destroyed(va, self.desc.width, held);
         }
-        crate::d3d12x::textures::destroyed(va, &self.desc);
+        if let Some(texture) = self.texture {
+            textures::destroyed(texture);
+        }
     }
 }
 
@@ -812,6 +872,7 @@ fn resource<'a>(this: This) -> &'a Resource {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Made {
+    pub(crate) texture: Option<TextureId>,
     pub(crate) address: u64,
     pub(crate) desc: ResourceDesc,
 }
@@ -824,9 +885,25 @@ pub(crate) fn made(this: This) -> Option<Made> {
     }
     let r = resource(this);
     Some(Made {
+        texture: r.texture,
         address: r.data() as u64,
         desc: r.desc,
     })
+}
+
+#[inline]
+pub(crate) fn buffer_range(this: This) -> Option<(u64, u64)> {
+    if this.is_null()
+        || unsafe { *this.cast::<*const ()>() } != RESOURCE_FUNCTIONS.0.as_ptr().cast()
+    {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension != BUFFER {
+        return None;
+    }
+    let address = r.data() as u64;
+    (address != 0).then_some((address, r.desc.width))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -848,20 +925,23 @@ fn hand_out_resource(
         backing,
         clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
         residency: 0,
+        texture: None,
         _hud_usage: None,
     });
     let acceleration = state & ACCELERATION_STRUCTURE_STATE != 0 || desc.flags & ACCELERATION_STRUCTURE_FLAG != 0;
     if desc.dimension == BUFFER && desc.width != 0 {
         crate::host_rt::note_buffer_allocation(resource.data() as u64, desc.width);
     }
-    if desc.dimension == BUFFER && acceleration && desc.width != 0 {
+    let kept = desc.dimension == BUFFER && acceleration
+        || written_by_shaders(&desc, heap.kind) && crate::um::keeps_written_buffers();
+    if kept && desc.width != 0 {
         resource.residency = crate::um::keep(resource.data() as usize, desc.width as usize, crate::um::Keep::Card);
     }
     let info = footprint_with(&resource.desc, allow_host_rt_size(heap_flags));
     resource._hud_usage = info.map(|info| {
         crate::d3d12x::usage::Charge::resource(desc.dimension, desc.flags, acceleration, info.size)
     });
-    crate::d3d12x::textures::created_with_size(
+    resource.texture = textures::created_with_size(
         resource.data() as u64,
         &resource.desc,
         info.map(|f| f.size),
@@ -1141,9 +1221,9 @@ extern "win64" fn unmap(this: This, sub: u32, written: *const [usize; 2]) {
     }
     if r.desc.dimension == BUFFER {
         let [begin, end] = range.unwrap_or([0, r.desc.width as usize]);
-        crate::d3d12x::textures::rewritten(at + begin as u64, (end - begin) as u64);
-    } else {
-        crate::d3d12x::textures::subresource_written(at, &r.desc, sub);
+        textures::rewritten(at + begin as u64, (end - begin) as u64);
+    } else if let Some(texture) = r.texture {
+        textures::subresource_written(texture, sub);
     }
 }
 extern "win64" fn resource_desc(this: This, out: *mut ResourceDesc) {
@@ -1264,6 +1344,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_shader_written_buffers_of_the_card_heap_are_kept_there() {
+        let upload = 2;
+        let cases = [
+            ("written", UNORDERED_ACCESS_FLAG, 4096, DEFAULT_HEAP, BUFFER, true),
+            ("read only", 0, 4096, DEFAULT_HEAP, BUFFER, false),
+            ("in RAM", UNORDERED_ACCESS_FLAG, 4096, upload, BUFFER, false),
+            ("largest", UNORDERED_ACCESS_FLAG, 64 << 20, DEFAULT_HEAP, BUFFER, true),
+            ("too large", UNORDERED_ACCESS_FLAG, (64 << 20) + 1, DEFAULT_HEAP, BUFFER, false),
+            ("image", UNORDERED_ACCESS_FLAG, 4096, DEFAULT_HEAP, 3, false),
+        ];
+        for (name, flags, width, heap, dimension, want) in cases {
+            let desc = ResourceDesc { dimension, flags, ..buffer(width) };
+            assert_eq!(written_by_shaders(&desc, heap), want, "{name}");
+        }
+    }
+
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
         ResourceDesc {
             dimension: 3,
@@ -1273,6 +1370,67 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    /// A single-level linear 2D render target, as the phone camera makes its photo.
+    fn photo_target(width: u64, height: u32, format: u32) -> ResourceDesc {
+        ResourceDesc {
+            layout: 0x100,
+            flags: 0x1,
+            depth_or_array_size: 1,
+            ..texture(width, height, format, 1)
+        }
+    }
+
+    #[test]
+    fn non_packed_phone_photos_go_to_title_memory_packed() {
+        let cases = [
+            ("4:3", 712u64, 768u32),
+            ("16:10", 864, 896),
+            ("21:9", 1272, 1280),
+            ("32:9", 1912, 1920),
+        ];
+        for (name, width, linear_pitch) in cases {
+            let d = photo_target(width, 536, 28);
+            let linear = console_linear_layout(&d).expect("a linear target");
+            assert_eq!(
+                (linear.pitch_texels, linear.pitch_bytes),
+                (linear_pitch, u64::from(linear_pitch) * 4),
+                "{name}"
+            );
+            let packed = phone_photo_packed_layout(&d).expect("a packed photo layout");
+            let row_bytes = width * 4;
+            let total = row_bytes * 536;
+            assert_eq!(
+                (packed.width, packed.height, packed.pitch_texels, packed.pitch_bytes),
+                (width as u32, 536, width as u32, row_bytes),
+                "{name}"
+            );
+            assert_eq!((packed.copy_bytes, packed.buffer_bytes), (total, total), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_16_9_photo_and_other_targets_keep_their_place() {
+        let d = photo_target(864, 536, 28);
+        let cases = [
+            ("16:9 already packed", photo_target(960, 536, 28)),
+            ("64-aligned wide already packed", photo_target(1280, 536, 28)),
+            ("wrong height", photo_target(864, 540, 28)),
+            ("wrong format", photo_target(864, 536, 87)),
+            ("below 4:3 range", photo_target(696, 536, 28)),
+            ("above 32:9 range", photo_target(1928, 536, 28)),
+            ("not multiple of 8", photo_target(860, 536, 28)),
+            ("not a render target", ResourceDesc { flags: 0, ..d }),
+            ("depth-stencil flag", ResourceDesc { flags: 0x3, ..d }),
+            ("multi-mip", ResourceDesc { mip_levels: 2, ..d }),
+            ("multisampled", ResourceDesc { sample_count: 2, ..d }),
+            ("array", ResourceDesc { depth_or_array_size: 2, ..d }),
+            ("tiled layout", ResourceDesc { layout: 0, ..d }),
+        ];
+        for (name, other) in cases {
+            assert_eq!(phone_photo_packed_layout(&other), None, "{name}");
         }
     }
 

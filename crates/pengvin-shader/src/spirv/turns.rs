@@ -1,140 +1,12 @@
 //! No 64-bit float anywhere: NVIDIA's compiler (620.85.02, Ada) refuses a pipeline where an f64-derived value
 //! reaches an integer clamp to [-1, 1].
 
-use super::builder::SpirvBuilder as Builder;
+use super::builder::Builder;
 use super::lower::LoweringCtx;
 use super::ops::*;
 
-/// `2 pi`, Q3.61.
-const SIN_C0: u64 = 0xc90f_daa2_2168_c235;
-/// `(2 pi)^(2k+1) / (2k+1)!` for k = 1..=10, Q7.57 (index 0 unused).
-const SIN_C: [u64; 11] = [
-    0,
-    0x52ae_f398_96f9_4afb,
-    0xa335_e33b_ad57_0e92,
-    0x9969_6673_15ec_2df3,
-    0x541e_0d21_fb9e_06e4,
-    0x1e30_74fd_e887_1f62,
-    0x07a3_d0d3_4063_58cd,
-    0x016f_adb9_f155_7439,
-    0x0035_5d86_55f2_66b2,
-    0x0006_2901_0847_e552,
-    0x0000_943b_8106_a967,
-];
-/// `(2 pi)^(2k) / (2k)!` for k = 1..=10, Q7.57 (index 0 unused).
-const COS_C: [u64; 11] = [
-    0,
-    0x277a_7993_7c8b_bcb5,
-    0x81e0_f840_dad6_1d9b,
-    0xaae9_e3f1_e5ff_cfe3,
-    0x787d_41a2_46ea_ebd2,
-    0x34da_3e54_4095_1753,
-    0x0fce_9c51_bb1e_6147,
-    0x036d_c49e_8962_51e6,
-    0x0090_6316_1796_bfa5,
-    0x0012_a0c5_91af_8314,
-    0x0001_ef6e_308d_6d1c,
-];
-/// One, Q3.61.
-const ONE: u64 = 1 << 61;
-
 pub(crate) const TURNS_COSINE: u32 = 1;
 pub(crate) const TURNS_HALF: u32 = 2;
-
-fn format(half: bool) -> (i32, i32) {
-    if half { (11, -14) } else { (24, -126) }
-}
-
-/// `n`, a non-negative f32 of at most 1/8, as `m * 2^e` with `m` below 2^24 (`m` 0 for 0).
-fn parts(n: f32) -> (u32, i32) {
-    let bits = n.to_bits();
-    if bits & 0x7f80_0000 == 0 {
-        return (0, 0);
-    }
-    (bits & 0x7f_ffff | 0x80_0000, ((bits >> 23) & 0xff) as i32 - 150)
-}
-
-/// `X * 2^-k`, `X` non-zero, rounded to nearest even with `p` significant bits, as the value's
-/// f32 (an f16's value is one f32 holds exactly). Below the least normal exponent `emin` an f16 is
-/// subnormal and an f32 is zero, as the card flushes it.
-fn round(x: u128, k: i32, half: bool) -> f32 {
-    let (p, emin) = format(half);
-    let e = 127 - x.leading_zeros() as i32 - k;
-    if e < emin && !half {
-        return 0.0;
-    }
-    let quantum = e.max(emin) - (p - 1);
-    let s = quantum + k;
-    let q = (x >> s) as u32;
-    let rest = x & ((1u128 << s) - 1);
-    let half_way = 1u128 << (s - 1);
-    let q = if rest > half_way || (rest == half_way && q & 1 == 1) { q + 1 } else { q };
-    if half {
-        q as f32 * f32::from_bits(((quantum + 127) as u32) << 23)
-    } else {
-        f32::from_bits((((e - emin) as u32) << 23).wrapping_add(q))
-    }
-}
-
-fn series(m: u32, e: i32, cosine: bool, half: bool) -> f32 {
-    if m == 0 && !cosine {
-        return 0.0;
-    }
-    let m = u64::from(m);
-    let shift = 2 * e + 64;
-    let u = match shift {
-        _ if m == 0 => 0,
-        0.. => (m * m) << shift,
-        -63..0 => (m * m) >> -shift,
-        _ => 0,
-    };
-    let c = if cosine { &COS_C } else { &SIN_C };
-    let mul = |b: u64, u: u64| u128::from(b) * u128::from(u);
-    let mut b = c[10];
-    for k in (1..10).rev() {
-        b = c[k] - (mul(b, u) >> 64) as u64;
-    }
-    let r = if cosine { ONE } else { SIN_C0 } - (mul(b, u) >> 60) as u64;
-    if cosine { round(u128::from(r), 61, half) } else { round(u128::from(m) * u128::from(r), 61 - e, half) }
-}
-
-/// `v_sin` (`cosine` false) or `v_cos` of `angle` turns, `angle` a finite f32, or an f16's value
-/// with `half`. An f32 angle comes flushed: the card takes a subnormal angle for a zero.
-pub(crate) fn turns_fixed(angle: f32, cosine: bool, half: bool) -> f32 {
-    if !angle.is_finite() {
-        return f32::NAN;
-    }
-    let turn = angle - angle.round_ties_even();
-    let size = turn.abs();
-    if !cosine {
-        if angle == 0.0 {
-            return angle;
-        }
-        let v = if size <= 0.125 {
-            let (m, e) = parts(size);
-            series(m, e, false, half)
-        } else if size < 0.375 {
-            let (m, e) = parts(0.25 - size);
-            series(m, e, true, half)
-        } else {
-            let (m, e) = parts(0.5 - size);
-            series(m, e, false, half)
-        };
-        // A zero comes out positive, as the f64 lowering's did.
-        if v != 0.0 && turn < 0.0 { -v } else { v }
-    } else if size <= 0.125 {
-        let (m, e) = parts(size);
-        series(m, e, true, half)
-    } else if size < 0.375 {
-        let left = 0.25 - size;
-        let (m, e) = parts(left.abs());
-        let v = series(m, e, false, half);
-        if v != 0.0 && left < 0.0 { -v } else { v }
-    } else {
-        let (m, e) = parts(0.5 - size);
-        -series(m, e, true, half)
-    }
-}
 
 fn ds_split(v: f64) -> (f32, f32) {
     let hi = v as f32;
@@ -145,10 +17,11 @@ fn ds_split(v: f64) -> (f32, f32) {
 /// Taylor coefficients for `cos(2*pi*s)` and `sin(2*pi*s) / s` on `s in [0, 1/8]`,
 /// split into double-single `(hi, lo)` pairs (zero `f64`, zero `u64`, zero 128-bit integer ops).
 ///
-/// Relies on single-rounded `GLSL.std.450 Fma` (NVIDIA FFMA / AMD V_FMA_F32) and f32 RNE; stays
-/// within `<= 1 ULP` of `turns_fixed` across all normal f32 angles (363 reduced args in `(0, 1/8]`
-/// differ by 1 ULP from `turns_fixed`), and rounds `TURNS_HALF` results to exact `f16` RNE inside
-/// the helper so callers under 16-bit `RoundingModeRTZ` convert losslessly.
+/// Relies on single-rounded `GLSL.std.450 Fma` (NVIDIA FFMA / AMD V_FMA_F32) and f32 RNE.
+/// Stays within 1 ULP of `turns_fixed` across all normal f32 angles. In `(0, 1/8]`,
+/// 362 reduced arguments differ by 1 ULP (65 sine, 297 cosine).
+/// The helper rounds `TURNS_HALF` results to `f16` RNE so callers under 16-bit
+/// `RoundingModeRTZ` convert losslessly.
 fn turns_ds_coeffs() -> ([(f32, f32); 7], [(f32, f32); 7]) {
     let tau = std::f64::consts::TAU;
     let mut fact = 1.0f64;
@@ -193,38 +66,11 @@ impl Emit<'_> {
     fn fma(&mut self, a: u32, b: u32, c: u32) -> u32 {
         self.b.glsl(self.f32_ty, GLSL_FMA, &[a, b, c])
     }
-    fn two_sum(&mut self, a: u32, b: u32) -> (u32, u32) {
-        let s = self.fop(OP_F_ADD, a, b);
-        let v = self.fop(OP_F_SUB, s, a);
-        let sv = self.fop(OP_F_SUB, s, v);
-        let ea = self.fop(OP_F_SUB, a, sv);
-        let eb = self.fop(OP_F_SUB, b, v);
-        let e = self.fop(OP_F_ADD, ea, eb);
-        (s, e)
-    }
-    fn fast_two_sum(&mut self, a: u32, b: u32) -> (u32, u32) {
-        let s = self.fop(OP_F_ADD, a, b);
-        let sa = self.fop(OP_F_SUB, s, a);
-        let e = self.fop(OP_F_SUB, b, sa);
-        (s, e)
-    }
     fn two_prod(&mut self, a: u32, b: u32) -> (u32, u32) {
         let p = self.fop(OP_F_MUL, a, b);
         let np = self.b.emit_res(OP_F_NEGATE, self.f32_ty, &[p]);
         let e = self.fma(a, b, np);
         (p, e)
-    }
-    fn ds_mul(&mut self, a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
-        let (p, e) = self.two_prod(a.0, b.0);
-        let e = self.fma(a.1, b.0, e);
-        let e = self.fma(a.0, b.1, e);
-        self.fast_two_sum(p, e)
-    }
-    fn ds_add(&mut self, a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
-        let (s, e) = self.two_sum(a.0, b.0);
-        let e = self.fop(OP_F_ADD, e, a.1);
-        let e = self.fop(OP_F_ADD, e, b.1);
-        self.fast_two_sum(s, e)
     }
     fn pick_f(&mut self, cond: u32, a: f32, b: f32) -> u32 {
         let ca = self.b.const_f32(a);
@@ -266,7 +112,7 @@ impl Emit<'_> {
 
         // For tiny angles (< 2^-27), n^2 < 2^-54 so higher Taylor terms cannot affect f32
         // rounding (even at double-single precision) and squaring n directly would produce
-        // subnormal intermediates in two_prod / ds_mul. Zero the squaring operand before two_prod
+        // subnormal intermediates in the polynomial. Zero the squaring operand before two_prod
         // and scale s up by 2^56 during the final product so every intermediate stays strictly
         // normal (or exact zero) across all f32 exponents.
         let tiny_cut = self.b.const_f32_bits(0x3200_0000); // 2^-27
@@ -279,24 +125,33 @@ impl Emit<'_> {
         let u = self.two_prod(u_arg, u_arg);
 
         let (cos_c, sin_c) = turns_ds_coeffs();
-        let mut pf = self.pick_f(use_cos, cos_c[6].0, sin_c[6].0);
+        let mut q = self.pick_f(use_cos, cos_c[6].0, sin_c[6].0);
         for k in (3..=5).rev() {
             let ck = self.pick_f(use_cos, cos_c[k].0, sin_c[k].0);
-            pf = self.fma(pf, u.0, ck);
-        }
-        let mut q = (pf, fzero);
-        for k in (0..=2).rev() {
-            let ck = (
-                self.pick_f(use_cos, cos_c[k].0, sin_c[k].0),
-                self.pick_f(use_cos, cos_c[k].1, sin_c[k].1),
-            );
-            let qu = self.ds_mul(q, u);
-            q = self.ds_add(qu, ck);
+            q = self.fma(q, u.0, ck);
         }
 
-        let cos_val = self.fop(OP_F_ADD, q.0, q.1);
-        let (sp, sep) = self.two_prod(s_scaled, q.0);
-        let slo = self.fma(s_scaled, q.1, sep);
+        // The coefficients alternate and |c[k+1]/c[k]| <= 20. With u <= 1/64,
+        // |q * u.0| <= 20/64 * |hi| and the signs oppose, so hi - sum is exact
+        // by Sterbenz's lemma. Two FMAs recover the residual of the fused sum
+        // and fold in the low part of u.
+        let mut error: Option<u32> = None;
+        for k in (0..=2).rev() {
+            let hi = self.pick_f(use_cos, cos_c[k].0, sin_c[k].0);
+            let lo = self.pick_f(use_cos, cos_c[k].1, sin_c[k].1);
+            let sum = self.fma(q, u.0, hi);
+            let diff = self.fop(OP_F_SUB, hi, sum);
+            let residual = self.fma(q, u.0, diff);
+            let residual = self.fma(q, u.1, residual);
+            let local = self.fop(OP_F_ADD, residual, lo);
+            error = Some(error.map_or(local, |prev| self.fma(prev, u.0, local)));
+            q = sum;
+        }
+        let error = error.expect("three compensated Horner steps");
+
+        let cos_val = self.fop(OP_F_ADD, q, error);
+        let (sp, sep) = self.two_prod(s_scaled, q);
+        let slo = self.fma(s_scaled, error, sep);
         let sin_raw = self.fop(OP_F_ADD, sp, slo);
         let sin_dn = self.fop(OP_F_MUL, sin_raw, scale_dn);
         let sin_val = self.b.select(f32_ty, small, sin_dn, sin_raw);
@@ -392,60 +247,6 @@ impl LoweringCtx<'_> {
 mod tests {
     use super::*;
     use crate::spirv::builder::StructKind;
-    use crate::gfx10::exec::num::{f16_to_f32, f64_to_f16};
-
-    fn turns_in_f64(wide: f64, cosine: bool) -> f64 {
-        const SINE_SERIES: [f64; 11] = [
-            1.0 / 51_090_942_171_709_440_000.0,
-            -1.0 / 121_645_100_408_832_000.0,
-            1.0 / 355_687_428_096_000.0,
-            -1.0 / 1_307_674_368_000.0,
-            1.0 / 6_227_020_800.0,
-            -1.0 / 39_916_800.0,
-            1.0 / 362_880.0,
-            -1.0 / 5_040.0,
-            1.0 / 120.0,
-            -1.0 / 6.0,
-            1.0,
-        ];
-        let turn = wide - wide.round_ties_even();
-        let size = turn.abs();
-        let near = if cosine {
-            0.25 - size
-        } else {
-            let half = if turn < 0.0 { -0.5 } else { 0.5 };
-            let near = if size > 0.25 { half - turn } else { turn };
-            if wide == 0.0 { wide } else { near }
-        };
-        let x = near * std::f64::consts::TAU;
-        let square = x * x;
-        let mut sum = SINE_SERIES[0];
-        for term in &SINE_SERIES[1..] {
-            sum = sum * square + term;
-        }
-        x * sum
-    }
-
-    #[test]
-    fn the_integer_turns_are_the_64_bit_lowerings_bits_over_every_binary16() {
-        let mut wrong = Vec::new();
-        for cosine in [false, true] {
-            for x in 0..1u16 << 15 {
-                for x in [x, x | 0x8000] {
-                    if x & 0x7c00 == 0x7c00 {
-                        continue;
-                    }
-                    let a = f16_to_f32(x);
-                    let want = f64_to_f16(turns_in_f64(f64::from(a), cosine), false);
-                    let got = f64_to_f16(f64::from(turns_fixed(a, cosine, true)), false);
-                    if got != want {
-                        wrong.push(format!("cosine {cosine} {x:#06x}: {got:#06x}, the 64-bit lowering {want:#06x}"));
-                    }
-                }
-            }
-        }
-        assert!(wrong.is_empty(), "{} differ\n{}", wrong.len(), wrong[..wrong.len().min(16)].join("\n"));
-    }
 
     /// Compute kernel: `data[i]` (`base + i` when `flags` has no bit 4) is the angle's f32 bits, replaced by the result; push constants `(base, flags)`, buffer at set 0 binding 0.
     pub(crate) fn kernel() -> Vec<u32> {

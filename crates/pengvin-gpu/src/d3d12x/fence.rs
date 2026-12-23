@@ -122,14 +122,8 @@ pub(crate) fn track_submitted_fences(fences: Vec<FenceRef>, point: Option<(VkSem
     if let Some(point) = point
         && let Some(w) = watcher()
     {
-        let first = {
-            let mut incoming = w.incoming.lock().unwrap_or_else(|e| e.into_inner());
-            incoming.push(SubmittedFences { _fences: fences, point });
-            incoming.len() == 1
-        };
-        if first {
-            wake(w);
-        }
+        let mut incoming = w.incoming.lock().unwrap_or_else(|e| e.into_inner());
+        incoming.push(SubmittedFences { _fences: fences, point });
     } else {
         super::sync::retire_submitted(fences);
     }
@@ -175,6 +169,10 @@ impl WatchState {
         points
     }
 
+    fn signal_due(&self) -> bool {
+        self.fences.iter().any(|f| fence(f.ptr as This).submitted_value.load(Ordering::Acquire) > f.seen)
+    }
+
     fn take_completed_submissions(&mut self, mut complete: impl FnMut(VkSemaphore, u64) -> bool) -> Vec<SubmittedFences> {
         self.submissions.extract_if(.., |entry| complete(entry.point.0, entry.point.1)).collect()
     }
@@ -206,11 +204,22 @@ extern "C" fn stop_watcher_at_exit() {
     }
 }
 
+pub(crate) fn watched() -> Option<pengvin_core::diagnostics::gpu::Fences> {
+    let watcher = WATCHER.get()?.as_ref()?;
+    let count = |len: usize| len.min(u32::MAX as usize) as u32;
+    let state = watcher.state.try_lock().ok()?;
+    let incoming = watcher.incoming.try_lock().ok()?;
+    Some(pengvin_core::diagnostics::gpu::Fences {
+        watched: count(state.fences.len()),
+        submissions: count(state.submissions.len() + incoming.len()),
+    })
+}
+
 fn watcher() -> Option<&'static Watcher> {
     WATCHER
         .get_or_init(|| {
             let vk = backend::get()?;
-            let wake = vk.create_timeline_semaphore(0)?;
+            let wake = vk.ctx.create_timeline_semaphore(0).ok()?;
             match pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Present, "pengvin-fences", 0, watch_loop) {
                 Ok(handle) => {
                     // SAFETY: `stop_watcher_at_exit` has C linkage and joins the watcher thread
@@ -229,7 +238,7 @@ fn watcher() -> Option<&'static Watcher> {
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not start the fence watcher");
-                    vk.destroy_semaphore(wake);
+                    vk.ctx.destroy_semaphore(wake);
                     None
                 }
             }
@@ -282,12 +291,14 @@ fn watch_loop() {
         if w.stopping.load(Ordering::Acquire) {
             break;
         }
-        let (mut points, lanes) = {
+        let (mut points, lanes, signal_due) = {
             let mut state = w.state.lock().unwrap_or_else(|e| e.into_inner());
             state.submissions.append(&mut *w.incoming.lock().unwrap_or_else(|e| e.into_inner()));
-            (state.begin_wait((w.wake, next_wake)), state.fences.len() + 1)
+            let signal_due = state.signal_due();
+            (state.begin_wait((w.wake, next_wake)), state.fences.len() + 1, signal_due)
         };
-        if !vk.wait_semaphores(&points, true, u64::MAX) {
+        let waited = if signal_due { &points[..lanes] } else { &points[..] };
+        if !vk.wait_semaphores(waited, true, u64::MAX) {
             super::report_failure("fence watcher: vkWaitSemaphores failed", false);
             return;
         }
@@ -314,7 +325,7 @@ fn watch_loop() {
         };
         drop(finished);
         for sem in retired {
-            vk.destroy_semaphore(sem);
+            vk.ctx.destroy_semaphore(sem);
         }
         if w.stopping.load(Ordering::Acquire) {
             break;
@@ -354,15 +365,15 @@ pub(crate) extern "win64" fn create(
         return object::S_FALSE;
     }
     let sem = match backend::get() {
-        Some(vk) => match vk.create_timeline_semaphore(initial) {
-            Some(s) => s,
-            None => return E_OUTOFMEMORY,
+        Some(vk) => match vk.ctx.create_timeline_semaphore(initial) {
+            Ok(s) => s,
+            Err(_) => return E_OUTOFMEMORY,
         },
         None => VK_NULL_HANDLE,
     };
     let Some(at) = FENCE_ARENA.alloc(FENCE_SLOT, FENCE_SLOT) else {
         if let Some(vk) = backend::get() {
-            vk.destroy_semaphore(sem);
+            vk.ctx.destroy_semaphore(sem);
         }
         return E_OUTOFMEMORY;
     };
@@ -418,7 +429,7 @@ extern "win64" fn fence_release(this: This) -> u32 {
             if let Some(sem) = sem
                 && let Some(vk) = backend::get()
             {
-                vk.destroy_semaphore(sem);
+                vk.ctx.destroy_semaphore(sem);
             }
         }
     }
@@ -468,6 +479,7 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
             && let Some(vk) = backend::get()
         {
             return wait_for_fence_value(f, value, || {
+                let _waiting = crate::frame_cost::wait();
                 if !vk.wait_semaphores(&[(f.semaphore, value)], false, u64::MAX) {
                     return None;
                 }
@@ -541,7 +553,8 @@ pub(crate) fn wait_polled(address: u64, target: u64) -> bool {
             "title fence polls: recognized",
             target.saturating_sub(f.value.load(Ordering::Acquire))
         );
-        wait_signaled(f, target)
+        let submitted = f.submitted_value.load(Ordering::Acquire) >= target;
+        crate::frame_cost::poll(address, target, submitted, || wait_signaled(f, target))
     });
     if waited {
         pengvin_probe::tally!("title fence polls: signaled", 1);

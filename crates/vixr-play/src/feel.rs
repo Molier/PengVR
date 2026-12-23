@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use pengvin_linux::input::report::Trigger;
-use pengvin_loader::haptics;
+use pengvin_game::haptics;
 use vixr_core::haptics::Wave;
 use vixr_core::motion::trigger::trigger::{TriggerEvent, TriggerProfile, WeaponTrigger};
 

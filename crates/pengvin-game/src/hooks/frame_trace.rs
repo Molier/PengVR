@@ -1,4 +1,5 @@
-use super::{Check, Checks, Function};
+use super::Function;
+use super::{checks, rel32};
 
 #[derive(Debug, Clone, Copy)]
 pub struct FrameTrace {
@@ -6,11 +7,13 @@ pub struct FrameTrace {
     /// sub rsp, 0x30`) a detour displaces. The title's pace wait (`0x9ef0f0`) calls it with phase 0xb on the thread
     /// that begins each frame, before the frame begins.
     pub mark: Function,
+    pub render_wait: [(usize, &'static [u8]); 2],
 }
 
-impl Checks for FrameTrace {
-    fn checks(&self, group: &'static str, out: &mut Vec<Check>) {
-        let Self { mark } = self;
-        mark.push(group, "mark", out);
+checks! { FrameTrace { mark, render_wait } }
+
+impl FrameTrace {
+    pub fn render_wait_counters(&self) -> [usize; 2] {
+        self.render_wait.map(|(rva, code)| rel32(rva + code.len(), code, 3))
     }
 }

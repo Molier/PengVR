@@ -1,6 +1,7 @@
 use crate::{model::Config, storage};
 use anyhow::{Context, Result, ensure};
-use pengvin_core::measurement::{self, Route, Task};
+use pengvin_core::measurement::{self, Task};
+use pengvin_core::mesa::Driver;
 
 use crate::display::Display;
 use std::{
@@ -13,11 +14,20 @@ use tokio::process::Command;
 
 type InstallProfile = fn(&Path, &Path, Option<(&[u8], &[u8])>) -> std::io::Result<()>;
 
+const ENVIRONMENT: [&str; 6] = [
+    "--setenv",
+    "HOME",
+    "/home/experiment",
+    "--setenv",
+    "LANG",
+    "C.UTF-8",
+];
+
 #[derive(Clone)]
 pub struct Profile {
     pub install_profile: InstallProfile,
     pub gpu: Option<[u32; 2]>,
-    pub nvidia: bool,
+    pub mesa: Option<Driver>,
     pub game: PathBuf,
     pub shader_cache: PathBuf,
     pub deps: PathBuf,
@@ -35,15 +45,51 @@ impl Profile {
             ensure!(
                 crate::radv::available(self)
                     && plan.recipe == crate::radv::recipe()
-                    && plan.upstream == pengvin_core::radv::COMMIT,
+                    && plan.upstream == pengvin_core::mesa::COMMIT,
                 "This experiment needs the local Mesa checkout and build tools."
             );
         }
-        for index in 0..experiment.plan.variants.len() {
-            let config = self.benchmark_config(experiment, &experiment.config(index))?;
+        if let Some(driver) = self.mesa {
+            self.mesa_manifest(driver, study.radv.is_some())?;
+        }
+        for settings in experiment.configs() {
+            let config = self.benchmark_config(experiment, &settings)?;
             (self.check_graphics)(&config, &self.deps)?;
         }
         Ok(())
+    }
+    fn mesa_manifest(&self, driver: Driver, custom: bool) -> Result<serde_json::Value> {
+        let (label, library) = match driver {
+            Driver::Radv => ("RADV", "libvulkan_radeon.so"),
+            Driver::Nvk => ("NVK", "libvulkan_nouveau.so"),
+        };
+        let path = self.deps.join(driver.icd());
+        let repair = || format!("Patched {label} needs repair");
+        let bytes = fs::read(&path).with_context(|| format!("Patched {label} is not installed"))?;
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).with_context(repair)?;
+        let name = manifest["ICD"]["library_path"].as_str().with_context(repair)?;
+        if custom {
+            ensure!(driver == Driver::Radv, "This experiment requires RADV.");
+            manifest["ICD"]["library_path"] = "/libvulkan_radeon.so".into();
+        } else {
+            let root = self.deps.canonicalize()?;
+            let install = root.join(driver.install_dir());
+            let library = [
+                path.parent().unwrap().join(name),
+                install.join("lib").join(library),
+                install.join("lib64").join(library),
+            ]
+            .into_iter()
+            .filter_map(|file| file.canonicalize().ok())
+            .find(|file| file.starts_with(&install) && file.is_file())
+            .with_context(repair)?;
+            manifest["ICD"]["library_path"] = Path::new("/deps")
+                .join(library.strip_prefix(root)?)
+                .to_string_lossy()
+                .into_owned()
+                .into();
+        }
+        Ok(manifest)
     }
     fn mount_deps(
         &self,
@@ -52,40 +98,14 @@ impl Profile {
         radv: Option<&crate::radv::Artifact>,
     ) -> Result<()> {
         bind(cmd, "--ro-bind-try", &self.deps, "/deps");
-        if !self.nvidia {
-            let icd = "mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json";
-            let path = self.deps.join(icd);
-            let mut manifest: serde_json::Value =
-                serde_json::from_slice(&fs::read(&path).context("RADV manifest unavailable")?)?;
-            if let Some(artifact) = radv {
-                let local = work.join("radeon.json");
-                manifest["ICD"]["library_path"] = "/libvulkan_radeon.so".into();
-                fs::write(&local, serde_json::to_vec(&manifest)?)?;
-                bind(cmd, "--ro-bind", local, Path::new("/deps").join(icd));
-                bind(cmd, "--ro-bind", &artifact.binary, "/libvulkan_radeon.so");
-                return Ok(());
-            }
-            let name = manifest["ICD"]["library_path"]
-                .as_str()
-                .context("Invalid RADV manifest")?;
-            let root = self.deps.canonicalize()?;
-            let library = [
-                path.parent().unwrap().join(name),
-                root.join("mesa-inst/lib/libvulkan_radeon.so"),
-                root.join("mesa-inst/lib64/libvulkan_radeon.so"),
-            ]
-            .into_iter()
-            .filter_map(|file| file.canonicalize().ok())
-            .find(|file| file.starts_with(root.join("mesa-inst")) && file.is_file())
-            .context("RADV library unavailable")?;
-            manifest["ICD"]["library_path"] = Path::new("/deps")
-                .join(library.strip_prefix(root)?)
-                .to_string_lossy()
-                .into_owned()
-                .into();
-            let local = work.join("radeon.json");
+        if let Some(driver) = self.mesa {
+            let manifest = self.mesa_manifest(driver, radv.is_some())?;
+            let local = work.join("mesa.json");
             fs::write(&local, serde_json::to_vec(&manifest)?)?;
-            bind(cmd, "--ro-bind", local, Path::new("/deps").join(icd));
+            bind(cmd, "--ro-bind", local, Path::new("/deps").join(driver.icd()));
+            if let Some(artifact) = radv {
+                bind(cmd, "--ro-bind", &artifact.binary, "/libvulkan_radeon.so");
+            }
         }
         Ok(())
     }
@@ -144,10 +164,6 @@ fn bwrap(mut cmd: Command) -> Command {
         "/nix/store",
         "/run/current-system",
         "/opt/cuda",
-    ] {
-        bind(&mut cmd, "--ro-bind-try", path, path);
-    }
-    for path in [
         "/etc/ld.so.cache",
         "/etc/alternatives",
         "/etc/vulkan",
@@ -201,13 +217,7 @@ fn nix_rust() -> Option<PathBuf> {
 
 fn base_compiler(build: Option<&Path>, channel: &str, reserve: u64) -> Result<(Command, u64)> {
     let (mut cmd, limit) = limited(reserve, 0, false)?;
-    cmd.args([
-        "--setenv",
-        "HOME",
-        "/home/experiment",
-        "--setenv",
-        "LANG",
-        "C.UTF-8",
+    cmd.args(ENVIRONMENT).args([
         "--setenv",
         "CARGO_HOME",
         "/build/cargo",
@@ -379,7 +389,7 @@ pub fn radv(
     bind(&mut cmd, "--ro-bind", patch, "/mesa.patch");
     bind(&mut cmd, "--bind", root, "/work");
     let jobs = build_jobs(limit, 4);
-    cmd.args(["--setenv","HOME","/home/experiment","--setenv","LANG","C.UTF-8","--chdir","/work","--","sh","-ec",r#"
+    cmd.args(ENVIRONMENT).args(["--chdir","/work","--","sh","-ec",r#"
 export PATH="/venv/bin:$PATH"
 mkdir source
 cd source
@@ -390,7 +400,7 @@ shift
 /venv/bin/python -m mesonbuild.mesonmain setup /work/build /work/source --wrap-mode=nodownload --prefix=/deps/mesa-inst "$@"
 ninja -C /work/build -j "$jobs" src/amd/vulkan/libvulkan_radeon.so
 strip --strip-debug -o /work/libvulkan_radeon.so /work/build/src/amd/vulkan/libvulkan_radeon.so
-"#,"radv",&jobs]).args(pengvin_core::radv::OPTIONS).arg(format!("-Dradv-build-id={}",&key[..40])).stdout(Stdio::piped());
+"#,"radv",&jobs]).args(pengvin_core::mesa::Driver::Radv.meson(&key[..40])).stdout(Stdio::piped());
     Ok(cmd)
 }
 
@@ -445,15 +455,7 @@ fn limited(reserve: u64, swap: u64, benchmark: bool) -> Result<(Command, u64)> {
             .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists()),
         "Experiments require a systemd user session."
     );
-    let available = fs::read_to_string("/proc/meminfo")?
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("MemAvailable:")?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
+    let available = crate::hardware::meminfo("MemAvailable:")
         .context("available memory unknown")?
         / 1024;
     let limit = available.saturating_sub(reserve);
@@ -485,13 +487,7 @@ fn sandbox_command(profile: &Profile, launch: bool) -> Result<Command> {
         (profile.compile_keep_free, 0)
     };
     let (mut cmd, _) = limited(reserve, swap, true)?;
-    cmd.args([
-        "--setenv",
-        "HOME",
-        "/home/experiment",
-        "--setenv",
-        "LANG",
-        "C.UTF-8",
+    cmd.args(ENVIRONMENT).args([
         "--setenv",
         "WAYLAND_DISPLAY",
         "wayland-0",
@@ -542,7 +538,7 @@ pub fn benchmark(
     );
     for item in fs::read_dir("/dev")?.flatten() {
         let name = item.file_name();
-        if name == "dri" || (profile.nvidia && name.to_string_lossy().starts_with("nvidia")) {
+        if name == "dri" || (profile.mesa.is_none() && name.to_string_lossy().starts_with("nvidia")) {
             bind(&mut cmd, "--dev-bind", item.path(), item.path());
         }
     }
@@ -595,20 +591,8 @@ pub fn benchmark(
             match phase {
                 Phase::Verify(_) | Phase::Update(_) => Task::Prepare,
                 Phase::Native(_, scenario, diagnostics, gpu, shaders) => {
-                    use crate::model::Scenario::*;
-                    let route = match scenario {
-                        RushHour => Route::RushHour,
-                        Downtown | ShaderReplay => Route::Downtown,
-                        Stability => Route::Stability,
-                        Spin => Route::Spin,
-                        Aiming => Route::Aim,
-                        Streaming => Route::Flight,
-                        Visual => Route::Visual,
-                        Tour => Route::Tour,
-                        _ => anyhow::bail!("invalid gameplay route"),
-                    };
                     Task::Gameplay {
-                        route,
+                        route: scenario.route().context("invalid gameplay route")?,
                         diagnostics,
                         gpu,
                         shaders: shaders.to_vec(),

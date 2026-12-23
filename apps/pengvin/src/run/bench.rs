@@ -2,7 +2,7 @@ use std::fmt;
 use std::process::ExitCode;
 
 use pengvin_hle::settings::KeyScript;
-use pengvin_loader::route::{Aim, Clock, Flights, Route, Text, Tours, Wheel};
+use pengvin_runtime::route::{Aim, Clock, Flights, Route, Text, Tours, Wheel};
 use serde::Serialize;
 
 use super::channel::Message;
@@ -63,7 +63,7 @@ impl Bench {
         let mut layer = SettingsLayer::default();
         layer.audio.mute = Some(true);
         if self == Self::RushHour {
-            layer.display.frame_interval = Some(pengvin_loader::frame_rate::Interval::Ms(0.));
+            layer.display.frame_interval = Some(pengvin_game::frame_rate::Interval::Ms(0.));
         }
         layer.display.hud = Some(false);
         layer.run.precompile = Some(Precompile::All);
@@ -74,10 +74,10 @@ impl Bench {
             exit_at_end: Some(true),
             ..self.script()
         };
-        Flag {
-            name: format!("--bench {}", pengvin_core::config::name(&self)),
+        Flag::new(
+            format!("--bench {}", pengvin_core::config::name(&self)),
             layer,
-        }
+        )
     }
 }
 

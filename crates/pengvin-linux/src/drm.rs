@@ -1,12 +1,14 @@
 use std::fs::File;
 use std::mem::size_of;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
 /// `_IOW('d', 0x45, struct drm_amdgpu_info)` from `<drm/amdgpu_drm.h>`.
 const DRM_IOCTL_AMDGPU_INFO: libc::c_ulong = 0x4020_6445;
 const AMDGPU_INFO_DEV_INFO: u32 = 0x16;
 const DRM_AMDGPU_INFO_DEVICE_SIZE: usize = 448;
+const AMDGPU_INFO_DEVICE_IDS_FLAGS: usize = 136;
+const AMDGPU_IDS_FLAGS_FUSION: u64 = 0x1;
 
 /// Standard DRM KMS ioctls from `<drm/drm.h>` and `<drm/drm_mode.h>`.
 const DRM_IOCTL_MODE_GETRESOURCES: libc::c_ulong = 0xc040_64a0;
@@ -19,6 +21,26 @@ const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
 const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_PROP_NAME_LEN: usize = 32;
 const DRM_DISPLAY_MODE_LEN: usize = 32;
+
+pub fn nouveau_vram_used(fd: RawFd) -> Option<u64> {
+    const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
+    const NOUVEAU_GETPARAM_VRAM_USED: u64 = 19;
+    let mut query = [NOUVEAU_GETPARAM_VRAM_USED, 0];
+    let result = unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) };
+    (result == 0).then_some(query[1])
+}
+
+/// Asks the Nouveau module behind `fd` for PengVIn's placement version (`patches/nvidia/nouveau.patch`).
+/// `Ok` means the module is the patched one: it answers 0 until the client sets up its address space.
+/// The standard module refuses the query with `EINVAL`. Any other error is returned as its errno.
+pub fn nouveau_place_version(fd: RawFd) -> Result<u64, i32> {
+    const DRM_IOCTL_NOUVEAU_GETPARAM: libc::c_ulong = 0xc010_6440;
+    const NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE: u64 = 0x5056_4701;
+    let mut query = [NOUVEAU_GETPARAM_PENGVIN_GEM_PLACE, 0];
+    // SAFETY: `query` is the `struct drm_nouveau_getparam` the ioctl reads and writes, and it outlives the call.
+    let result = unsafe { libc::ioctl(fd, DRM_IOCTL_NOUVEAU_GETPARAM, query.as_mut_ptr()) };
+    if result == 0 { Ok(query[1]) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) }
+}
 
 #[repr(C)]
 struct DrmAmdgpuInfo {
@@ -48,7 +70,17 @@ pub fn amdgpu_device_info_at_pci(pci_slot: &str) -> Option<AmdgpuDeviceInfo> {
     let node = render_node_for_pci(Path::new("/sys/class/drm"), pci_slot)?;
     let dev_path = Path::new("/dev/dri").join(node);
     let file = File::open(dev_path).ok()?;
-    query_amdgpu_dev_info(&file)
+    let raw = query_amdgpu_dev_info(&file)?;
+    // SAFETY: `raw` is 448 bytes (>= `size_of::<AmdgpuDeviceInfo>()`) and `AmdgpuDeviceInfo` is plain `u32` fields.
+    Some(unsafe { raw.as_ptr().cast::<AmdgpuDeviceInfo>().read_unaligned() })
+}
+
+pub fn amdgpu_shares_ram_at_pci(pci_slot: &str) -> Option<bool> {
+    let node = render_node_for_pci(Path::new("/sys/class/drm"), pci_slot)?;
+    let file = File::open(Path::new("/dev/dri").join(node)).ok()?;
+    let raw = query_amdgpu_dev_info(&file)?;
+    let flags = raw.get(AMDGPU_INFO_DEVICE_IDS_FLAGS..AMDGPU_INFO_DEVICE_IDS_FLAGS + 8)?;
+    Some(u64::from_ne_bytes(flags.try_into().ok()?) & AMDGPU_IDS_FLAGS_FUSION != 0)
 }
 
 fn render_node_for_pci(sysfs_drm: &Path, pci_slot: &str) -> Option<String> {
@@ -83,7 +115,7 @@ fn render_node_for_pci(sysfs_drm: &Path, pci_slot: &str) -> Option<String> {
     None
 }
 
-fn query_amdgpu_dev_info(file: &File) -> Option<AmdgpuDeviceInfo> {
+fn query_amdgpu_dev_info(file: &File) -> Option<[u8; DRM_AMDGPU_INFO_DEVICE_SIZE]> {
     let mut raw = [0u8; DRM_AMDGPU_INFO_DEVICE_SIZE];
     let info = DrmAmdgpuInfo {
         return_pointer: raw.as_mut_ptr() as u64,
@@ -94,11 +126,7 @@ fn query_amdgpu_dev_info(file: &File) -> Option<AmdgpuDeviceInfo> {
     // SAFETY: `file` is an open DRM render node, `info` is a valid `drm_amdgpu_info`,
     // and the kernel writes at most `raw.len()` bytes into `raw`.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), DRM_IOCTL_AMDGPU_INFO as _, &raw const info) };
-    if rc < 0 {
-        return None;
-    }
-    // SAFETY: `raw` is 448 bytes (>= `size_of::<AmdgpuDeviceInfo>()`) and `AmdgpuDeviceInfo` is plain `u32` fields.
-    Some(unsafe { raw.as_ptr().cast::<AmdgpuDeviceInfo>().read_unaligned() })
+    (rc >= 0).then_some(raw)
 }
 
 #[repr(C)]

@@ -9,11 +9,11 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
     crate::fly::start(base);
-    pengvin_loader::route::set_graphics_stamp(pengvin_gpu::upscaler::scene_stamp);
-    pengvin_loader::route::set_counters(|| {
+    pengvin_runtime::route::set_graphics_stamp(pengvin_gpu::upscaler::scene_stamp);
+    pengvin_runtime::route::set_counters(|| {
         (pengvin_gpu::presents(), pengvin_gpu::um::unshown_reaches())
     });
-    pengvin_loader::route::set_stretch_end(|| {
+    pengvin_runtime::route::set_stretch_end(|| {
         pengvin_gpu::close_compile_window();
         crate::modules::audio::census::log();
     });
@@ -34,6 +34,7 @@ static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 pub fn set_image_path(base: usize, path: &Path) {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     pengvin_probe::image(base, 0, &path.to_string_lossy());
+    pengvin_linux::crash::external::image(base as u64, std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()));
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|(b, _)| *b != base);
     paths.push((base, path));

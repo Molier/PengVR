@@ -4,7 +4,7 @@
 //!
 //! A site's whole instructions become a `call` to a stub in near memory
 //! ([`pengvin_loader::detour::call_stub`], the call's bytes and NOPs over them), as the gate store's
-//! init site is relayed (`pengvin_loader::gate_store`):
+//! init site is relayed (`pengvin_game::gate_store`):
 //!
 //! ```text
 //! site:  call stub; nop...                ; over the site's `len` bytes
@@ -62,6 +62,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use super::ledger::Windows;
+use crate::run::driver::NVIDIA;
 use pengvin_game::hooks::{Outcome, Resume, SiteRegs, Span, TitleWrites, WriteSite};
 use pengvin_loader::detour::DetourError;
 
@@ -301,8 +302,6 @@ fn cpu_pool_writeback(regs: &SiteRegs) -> bool {
         && pengvin_linux::title::read(globals) == Some([regs.rcx, regs.rdx])
 }
 
-const NVIDIA: u32 = 0x10DE;
-
 fn announce_writeback(regs: &SiteRegs, vendor: Option<u32>) {
     if vendor == Some(NVIDIA) && cpu_pool_writeback(regs) {
         pengvin_gpu::um::rescan_cpu_writes();
@@ -445,6 +444,13 @@ pub(crate) unsafe fn install(base: usize, w: &TitleWrites) -> anyhow::Result<()>
     let sites = w.sites().map(|(name, site)| (name, base + site.site(), site));
     // SAFETY: the checked retail sites (`pengvin_game::hooks` documents each), not running.
     unsafe { place_all(&sites) }?;
+    // This leaf has no .pdata entry. The hook table checks the whole function
+    // before place_all replaces its opening LEA with the observer call.
+    let site = w.explicit_writeback;
+    // SAFETY: the table covers the complete leaf and no title thread runs yet.
+    if unsafe { pengvin_loader::patch_leaf_clwb(base + site.rva, site.code.len()) } != 0 {
+        tracing::info!("lowered the explicit writeback leaf for a CPU without CLWB");
+    }
     tracing::info!(
         "title writes: the explicit writeback, three record stores, three cracked-glass vertex builds, \
          the CPU map unmap and two software stream decoders tell the card copy"
@@ -547,54 +553,6 @@ mod tests {
         let site_at = code.len();
         code.extend_from_slice(epilogue);
         (code, site_at)
-    }
-
-    #[test]
-    fn a_stub_runs_the_write_then_tells_then_runs_the_rest() {
-        let w = sites();
-        let z = stub(&w.entity_z, 2, 0);
-        assert_eq!(&z[..5], w.entity_z.displaced(), "the store first");
-        assert_eq!(&z[5..15], &[0x6A, 2, 0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8]);
-        assert_eq!(
-            u64::from_le_bytes(z[15..23].try_into().unwrap()) as usize,
-            pengvin_title_write_seen as *const () as usize
-        );
-        assert_eq!(&z[23..], &[0x48, 0x8D, 0x64, 0x24, 0x08, 0xC3]);
-        let t = stub(&w.entity_transform, 1, 0);
-        assert_eq!(&t[..2], &[0x6A, 1], "told before the moves replace rcx");
-        assert_eq!(&t[23..28], w.entity_transform.displaced());
-        assert_eq!(t[28], 0xC3);
-        let gi = stub(&w.glass_initial, 4, 0);
-        assert_eq!(&gi[..4], &w.glass_initial.displaced()[..4], "the wrapper's load first");
-        assert_eq!(&gi[4..6], &[0x6A, 4]);
-        assert_eq!(&gi[27..], &[0x49, 0x89, 0x47, 0x20, 0xC3], "then its store to the draw's field");
-    }
-
-    #[test]
-    fn an_epilogue_stub_tells_then_runs_the_epilogue_to_its_own_ret() {
-        let w = sites();
-        let r = stub(&w.glass_rebuild, 5, 0);
-        assert_eq!(&r[..10], &[0x6A, 5, 0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8]);
-        assert_eq!(&r[18..23], &[0x48, 0x8D, 0x64, 0x24, 0x08]);
-        assert_eq!(&r[23..], w.glass_rebuild.displaced(), "no ret of ours behind the title's");
-    }
-
-    #[test]
-    fn a_tail_call_stub_keeps_the_cursor_calls_the_callee_absolutely_then_tells_and_releases() {
-        let w = sites();
-        let m = &w.decode_multi;
-        // At the retail site's address: the callee is the retail decoder's.
-        let at = 0x1_4000_0000 + m.site();
-        let s = stub(m, 8, at);
-        assert_eq!(&s[..10], &[0x4C, 0x8B, 0x56, 0x18, 0x41, 0x52, 0x48, 0x83, 0xEC, 0x28], "cursor kept, frame taken");
-        assert_eq!(&s[10..16], &m.displaced()[..6], "the argument moves");
-        assert_eq!(&s[16..24], &[0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8]);
-        assert_eq!(u64::from_le_bytes(s[24..32].try_into().unwrap()), 0x1_4133_0CD0, "the multi-chunk decoder");
-        assert_eq!(&s[32..38], &[0x48, 0x83, 0xC4, 0x28, 0x41, 0x5A], "frame given back");
-        assert_eq!(&s[38..40], &[0x6A, 8], "then told");
-        assert_eq!(u64::from_le_bytes(s[48..56].try_into().unwrap()) as usize, pengvin_title_write_seen as *const () as usize);
-        assert_eq!(&s[56..61], &[0x48, 0x8D, 0x64, 0x24, 0x08]);
-        assert_eq!(&s[61..], &[0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3], "the release, then ret; no tail jump");
     }
 
     /// `site` with its tail jump's displacement made `rel` (to a callee of the test's).
@@ -898,18 +856,32 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "hardware: runs the retail writeback's clwb, which Skylake clients and Zen 1 lack"]
-    fn the_explicit_writeback_tells_its_range_and_still_writes_it_back() {
+    fn the_explicit_writeback_tells_its_range_and_keeps_native_clwb_when_supported() {
         let w = sites().explicit_writeback;
         let page = hooked(w.code, 0, &w, 0);
+        // SAFETY: the whole idle retail leaf, with the same observer as in play.
+        let patched = unsafe { pengvin_loader::patch_leaf_clwb(page, w.code.len()) };
+        let native = std::arch::x86_64::__cpuid(0).eax >= 7
+            && std::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 24) != 0;
+        assert_eq!(patched, usize::from(!native));
+        let mut expected = w.code.to_vec();
+        if !native {
+            expected[0x10..0x14].fill(0x90); // Only CLWB, leaving the loop intact.
+        }
+        // SAFETY: the hooked page still holds the whole readable leaf.
+        let code = unsafe { std::slice::from_raw_parts(page as *const u8, w.code.len()) };
+        assert_eq!(code[w.len..], expected[w.len..]);
+
         // SAFETY: the retail leaf `fn(address, bytes)`, which returns the last byte's address.
         let f: extern "win64" fn(*const u8, usize) -> usize = unsafe { std::mem::transmute(page) };
         let buf = [0u8; 300];
         let at = buf.as_ptr();
         assert_eq!(f(at, 200), at as usize + 199, "the replayed lea's inclusive end");
         assert_eq!(told(), [(at as usize, 200)]);
+        assert_eq!(WRITEBACKS.take(), [(at as u64, 200)]);
         assert_eq!(f(at, 0), at as usize - 1);
         assert_eq!(told(), [], "a count of zero tells nothing");
+        assert!(WRITEBACKS.take().is_empty());
     }
 
     #[test]

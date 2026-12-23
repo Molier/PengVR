@@ -1,7 +1,8 @@
-use super::shadow_tests::{VERTEX, compile, handle};
+use super::shadow_tests::{VERTEX, handle};
+use crate::compile_glsl as compile;
 use super::{BoundAttachment, CommandList, NativeImageHandle, PendingClear, absorb_pending_clears, backend, clear_attachment, clears_in_one_pass};
 use crate::vk::ffi::*;
-use crate::vk::harness::{Held, Runner, Seen, Shader, compute_to_host};
+use crate::vk::harness::{Held, Runner, Seen, Shader};
 use crate::vk::{NativeImage, NativeImageDesc};
 
 const CHECKER: &str = r#"#version 460
@@ -36,7 +37,7 @@ fn texel(colour: [f32; 4]) -> u32 {
     colour.iter().rev().fold(0, |word, &channel| word << 8 | (channel * 255.0) as u32)
 }
 
-fn target(view: u64, image: u64, width: u32, height: u32, layers: u32, samples: u32) -> BoundAttachment {
+pub(super) fn target(view: u64, image: u64, width: u32, height: u32, layers: u32, samples: u32) -> BoundAttachment {
     BoundAttachment {
         va: image,
         native: Some(NativeImageHandle {
@@ -79,7 +80,7 @@ fn depth(att: BoundAttachment, depth: f32, stencil: u32) -> PendingClear {
         att,
         depth: true,
         aspect: VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
-        value: backend::VkClearValue { depth_stencil: backend::VkClearDepthStencilValue { depth, stencil } },
+        value: backend::VkClearValue { depthStencil: backend::VkClearDepthStencilValue { depth, stencil } },
     }
 }
 
@@ -99,7 +100,7 @@ fn a_pass_takes_the_pending_clears_of_its_own_targets_and_leaves_the_rest_in_ord
     assert_eq!(taken[..3], [Some(RED), Some(GREEN), None]);
     let (aspect, value) = depth_clear.expect("the bound depth target's clear");
     assert_eq!(aspect, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
-    assert_eq!(unsafe { value.depth_stencil.stencil }, 7);
+    assert_eq!(unsafe { value.depthStencil.stencil }, 7);
     assert_eq!(pending.iter().map(|pc| pc.att.view).collect::<Vec<_>>(), [300, 400]);
 
     let mut twice = vec![colour(rtv0, RED)];
@@ -128,6 +129,64 @@ fn one_clear_pass_holds_only_targets_of_one_shape_each_image_once() {
 }
 
 #[test]
+fn packed4_reuses_only_an_uninterrupted_native_clear() {
+    use super::{textures::{PACKED4_DXGI, Packed4Target}, whole_rect};
+    use crate::vk::VkContext;
+
+    let ctx = VkContext::global().unwrap();
+    let runner = Runner::new(ctx).unwrap();
+    let native = runner.written(NativeImageDesc::tex2d(PACKED4_DXGI, 2, 1, 1), &[0; 4]).unwrap();
+    let proxy = runner.written(NativeImageDesc::render_target(28, 2, 1), &[0; 8]).unwrap();
+    let range = VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+    let format = proxy.format_info.vk_format;
+    let view = proxy.create_custom_view(VK_IMAGE_VIEW_TYPE_2D, format, VkComponentMapping::default(), range).unwrap();
+    let att = BoundAttachment {
+        native: Some(handle(&native)),
+        dxgi_format: PACKED4_DXGI,
+        packed4: Some(Packed4Target { proxy: handle(&proxy), view, format, scratch: 0, scratch_va: 0, packed_at: 0 }),
+        ..target(view, 0, 2, 1, 1, 1)
+    };
+
+    for interrupted in [false, true] {
+        let mut unpack_requested = false;
+        ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+            let mut list = CommandList::new_boxed(0);
+            list.cmd = cmd;
+            list.rtvs[1] = Some(att);
+            list.rtv_count = 2;
+            let yellow = VkClearColorValue { float32: YELLOW };
+            unsafe { (ctx.dev.cmd_clear_color_image)(cmd, proxy.image, VK_IMAGE_LAYOUT_GENERAL, &yellow, 1, &range) };
+            ctx.memory_barrier(cmd);
+            let value = colour(att, if interrupted { RED } else { GREEN }).value;
+            assert!(clear_attachment(&mut list, att, false, VK_IMAGE_ASPECT_COLOR_BIT, value, &[whole_rect(2, 1)]));
+            if interrupted {
+                // Give each image a distinct colour so replaying the red clear on either is visible.
+                let blue = VkClearColorValue { float32: BLUE };
+                unsafe { (ctx.dev.cmd_clear_color_image)(cmd, native.image, VK_IMAGE_LAYOUT_GENERAL, &blue, 1, &range) };
+                ctx.memory_barrier(cmd);
+                list.barrier_point();
+            }
+
+            // Leave the proxy untouched on LOAD so a stray flush remains visible.
+            list.begin_pass(ctx, |_, _| {
+                unpack_requested = true;
+                false
+            });
+            unsafe { (ctx.dev.cmd_end_rendering)(cmd) };
+            ctx.memory_barrier(cmd);
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(unpack_requested, interrupted);
+        let packed = if interrupted { 0xf00fu16 } else { 0xf0f0 };
+        assert_eq!(runner.read_image(&native).unwrap(), packed.to_le_bytes().repeat(2));
+        let expected = if interrupted { YELLOW } else { GREEN };
+        assert_eq!(runner.read_image(&proxy).unwrap(), texel(expected).to_le_bytes().repeat(2));
+    }
+    unsafe { (ctx.dev.destroy_image_view)(ctx.device, view, std::ptr::null()) };
+}
+
+#[test]
 #[ignore = "hardware: RADV with the backend's device extensions and glslangValidator"]
 fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
     let vk = backend::get().expect("D3D12 backend");
@@ -151,14 +210,9 @@ fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
             .create_image_view(
                 image.image,
                 VK_IMAGE_VIEW_TYPE_2D,
-                image.format_info.vk_format as u32,
+                image.format_info.vk_format,
                 backend::VkComponentMapping::default(),
-                backend::VkImageSubresourceRange {
-                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    level_count: 1,
-                    layer_count: 1,
-                    ..Default::default()
-                },
+                backend::VkImageSubresourceRange::whole(VK_IMAGE_ASPECT_COLOR_BIT, 1, 1),
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                 0.0,
                 false,
@@ -171,7 +225,7 @@ fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
             width,
             height,
             dxgi_format: 28,
-            format: image.format_info.vk_format as u32,
+            format: image.format_info.vk_format,
             mip: 0,
             first_layer: 0,
             layer_count: 1,
@@ -238,7 +292,7 @@ fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
         for set in &sets[2..] {
             runner.record_native(cmd, &compute, set, groups)?;
         }
-        compute_to_host(ctx, cmd);
+        ctx.compute_to_host(cmd);
         Ok(())
     })
     .unwrap();
@@ -256,8 +310,5 @@ fn deferred_clears_land_before_the_compute_and_the_pass_recorded_after_them() {
         assert_eq!(got, want, "the pass's own target at ({x},{y})");
     }
     assert!(seen[3].iter().all(|&got| got == texel(YELLOW)), "a clear of a target the pass does not bind was lost");
-    for log in logs {
-        ctx.destroy_buffer_alloc(log);
-    }
     runner.destroy_drawn(draw);
 }

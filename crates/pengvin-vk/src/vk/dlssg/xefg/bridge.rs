@@ -210,7 +210,7 @@ unsafe extern "win64" fn heap(dev: Obj, desc: *const u32, _: usize, out: *mut Ob
         return FAIL;
     }
     let o = make(methods!(9: start, 10: start), dev);
-    let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*dev).data });
     let base = data.views.len();
     data.views.resize(base + n, 0);
     unsafe {
@@ -291,7 +291,7 @@ unsafe extern "win64" fn resource(
     if !matches!(d.dimension, 1 | 3) || d.width > u32::MAX as u64 || d.mips != 1 {
         return FAIL;
     }
-    let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*dev).data });
     let index = data.tensors.len();
     data.tensors.push(Tensor {
         size: [d.width as u32, d.height],
@@ -327,7 +327,7 @@ unsafe extern "win64" fn placeholder(dev: Obj, _: usize, _: usize, out: *mut Obj
     0
 }
 unsafe extern "win64" fn view(dev: Obj, res: Obj, _: *const u32, dest: usize) {
-    let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*dev).data });
     if let Some(slot) = data.views.get_mut(dest) {
         *slot = if res.is_null() {
             0
@@ -342,7 +342,7 @@ unsafe extern "win64" fn writable(o: Obj, res: Obj, _: Obj, d: *const u32, dest:
     unsafe { view(o, res, d, dest) }
 }
 unsafe extern "win64" fn uniform(dev: Obj, a: *const u64, dest: usize) {
-    let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*dev).data });
     let address = unsafe { *a };
     if address as u32 != 0 {
         data.failed = true;
@@ -355,7 +355,7 @@ unsafe extern "win64" fn uniform(dev: Obj, a: *const u64, dest: usize) {
     }
 }
 unsafe extern "win64" fn copy_views(dev: Obj, n: u32, d: usize, s: usize, _: u32) {
-    let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*dev).data });
     let n = n as usize;
     if d.max(s).saturating_add(n) <= data.views.len() {
         data.views.copy_within(s..s + n, d)
@@ -453,7 +453,7 @@ unsafe extern "win64" fn bind(o: Obj, p: Obj) {
 }
 unsafe extern "win64" fn dispatch(o: Obj, x: u32, y: u32, z: u32) {
     let o = unsafe { &*o };
-    let mut data = o.data.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(&o.data);
     let Some(kernel) = o.kernel.clone() else {
         data.failed = true;
         return;
@@ -489,7 +489,7 @@ unsafe extern "win64" fn clear(
     _: u32,
     _: usize,
 ) {
-    let mut data = unsafe { (*o).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*o).data });
     if unsafe { *v } != 0 {
         data.failed = true
     } else {
@@ -497,7 +497,7 @@ unsafe extern "win64" fn clear(
     }
 }
 unsafe extern "win64" fn buffer(o: Obj, dst: Obj, d: usize, src: Obj, s: usize, n: usize) {
-    let mut data = unsafe { (*o).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*o).data });
     let bytes = unsafe { &(*src).upload };
     if d != 0 || s.saturating_add(n) > bytes.len() {
         data.failed = true;
@@ -518,7 +518,7 @@ unsafe extern "win64" fn texture(
     s: *const Obj,
     _: usize,
 ) {
-    let mut data = unsafe { (*o).data.lock() }.unwrap_or_else(|e| e.into_inner());
+    let mut data = lock(unsafe { &(*o).data });
     let Some(target) = data.tensors.get_mut(unsafe { (**d).index }) else {
         data.failed = true;
         return;
@@ -658,7 +658,7 @@ impl Model {
             null_mut(),
         );
         {
-            let mut data = unsafe { (*dev).data.lock() }.unwrap_or_else(|e| e.into_inner());
+            let mut data = lock(unsafe { &(*dev).data });
             data.views.push(0);
             data.tensors.resize_with(8, Tensor::default);
         }
@@ -722,35 +722,26 @@ impl Model {
         }
         Ok(model)
     }
-    fn frame(&self, base: usize, v: &Prepare) -> Frame {
+    fn frame(&self, base: usize, v: &Prepare, view: M4) -> Frame {
         let input = |index: usize, size| Region {
             resource: self.external[base + index],
             origin: [0; 2],
             size,
         };
-        let flags = v.upscaler_flags;
-        let (fov, near, far) =
-            if v.fov > 0.0001 && v.fov < 3.13 && v.near > 0. && v.far > 0. && v.near != v.far {
-                (v.fov, v.near, v.far)
-            } else {
-                (std::f32::consts::FRAC_PI_3, 0.1, 10000.)
-            };
         let size = self.size.map(|n| n as f32);
-        let projection = view_to_clip(
-            fov,
-            size[0] / size[1],
-            near.min(far),
-            near.max(far),
-            flags & FFX_DEPTH_INVERTED != 0,
-            flags & FFX_DEPTH_INFINITE != 0,
-        );
+        let aspect = size[0] / size[1];
+        let projection = projection(v, aspect).unwrap_or_else(|| view_to_clip(
+            std::f32::consts::FRAC_PI_3, aspect, 0.1, 10000.0,
+            v.upscaler_flags & FFX_DEPTH_INVERTED != 0,
+            v.upscaler_flags & FFX_DEPTH_INFINITE != 0,
+        ));
         Frame {
             color: input(0, self.size),
             depth: input(1, self.render),
             motion: input(2, self.render),
             ui: Region::default(),
             scene: Region::default(),
-            view: IDENTITY,
+            view,
             projection,
             size,
             jitter: v.jitter,
@@ -759,7 +750,7 @@ impl Model {
         }
     }
     pub fn recycle(&mut self, mut ops: Vec<Op>) {
-        let mut data = unsafe { (*self.device).data.lock() }.unwrap_or_else(|e| e.into_inner());
+        let mut data = lock(unsafe { &(*self.device).data });
         data.recycled
             .extend(ops.drain(..).filter(|op| matches!(op, Op::Run(_))));
         data.ops = ops;
@@ -768,25 +759,39 @@ impl Model {
         &mut self,
         before: &Prepare,
         current: &Prepare,
-    ) -> Result<(Vec<Op>, Vec<Tensor>), String> {
+    ) -> Result<Option<(Vec<Op>, Vec<Tensor>)>, String> {
+        let views = before.camera.zip(current.camera).and_then(|(prev, now)| {
+            let origin = now[0];
+            Some([invert(&view_to_world(&prev, origin))?, invert(&view_to_world(&now, origin))?])
+        }).unwrap_or([IDENTITY; 2]);
         let args = Execute {
-            pair: [self.frame(0, before), self.frame(3, current)],
+            pair: [self.frame(0, before, views[0]), self.frame(3, current, views[1])],
             outputs: &self.external[6],
             bases: &[0; 2],
             count: 1,
             reserved: [0; 7],
         };
         let code = unsafe { (self.execute)(self.handle, self.list, &args) };
-        let mut data = unsafe { (*self.device).data.lock() }.unwrap_or_else(|e| e.into_inner());
-        if code != 0 || data.failed || data.ops.is_empty() {
-            return Err(format!("XeFG: invalid dispatch ({code})"));
+        lock(unsafe { &(*self.device).data }).finish(code)
+    }
+}
+
+impl Data {
+    fn finish(&mut self, code: i32) -> Result<Option<(Vec<Op>, Vec<Tensor>)>, String> {
+        if code != 0 || self.failed {
+            return Err(format!("XeFG: invalid dispatch ({code}, bridge failed: {})", self.failed));
         }
-        let tensors = if data.tensors.len() > 8 {
-            data.tensors.split_off(8)
+        // On a camera cut XeFG can succeed without recording any work.
+        // Leave initial tensor uploads pending until the first real dispatch.
+        if self.ops.is_empty() {
+            return Ok(None);
+        }
+        let tensors = if self.tensors.len() > 8 {
+            self.tensors.split_off(8)
         } else {
             vec![]
         };
-        Ok((std::mem::take(&mut data.ops), tensors))
+        Ok(Some((std::mem::take(&mut self.ops), tensors)))
     }
 }
 impl Drop for Model {
@@ -805,4 +810,18 @@ impl Drop for Model {
 }
 pub fn factory_address() -> usize {
     factory as *const () as usize
+}
+
+#[test]
+fn a_skipped_pair_preserves_uploads_for_the_next_dispatch_but_errors_still_fail() {
+    let mut data = Data::default();
+    data.tensors.resize_with(9, Tensor::default);
+    assert!(data.finish(0).unwrap().is_none());
+    data.ops.push(Op::Clear(8));
+    let (ops, uploads) = data.finish(0).unwrap().unwrap();
+    assert!(matches!(ops.as_slice(), [Op::Clear(8)]));
+    assert_eq!(uploads.len(), 1);
+    assert!(data.finish(-1).is_err());
+    data.failed = true;
+    assert!(data.finish(0).is_err());
 }

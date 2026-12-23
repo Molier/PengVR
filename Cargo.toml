@@ -4,7 +4,6 @@ members = [
     "crates/*",
     "apps/*",
     "mods/cheat-menu",
-    "mods/kerosene",
     "mods/radio-volume",
     "mods/spotify-radio",
     "mods/sdk",
@@ -14,11 +13,11 @@ members = [
     "mods/wasted-extender",
 ]
 # Fixtures are standalone crates built on demand by integration tests;
-# example-mod stays standalone to demonstrate out-of-tree native mod builds.
-exclude = ["tests/fixtures", "mods/example-mod"]
+# the example mods stay standalone to demonstrate out-of-tree native mod builds.
+exclude = ["tests/fixtures", "mods/example-mod", "mods/phone-app"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -27,10 +26,13 @@ publish = false
 [workspace.dependencies]
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
 # Internal crates
+pengvin-link = { path = "crates/pengvin-link", default-features = false }
 pengvin-experiments = { path = "crates/pengvin-experiments" }
+pengvin-canvas = { path = "crates/pengvin-canvas" }
 pengvin-core = { path = "crates/pengvin-core" }
 pengvin-pe = { path = "crates/pengvin-pe" }
 pengvin-loader = { path = "crates/pengvin-loader" }
+pengvin-runtime = { path = "crates/pengvin-runtime" }
 pengvin-mod = { path = "crates/pengvin-mod" }
 pengvin-hle = { path = "crates/pengvin-hle" }
 pengvin-gpu = { path = "crates/pengvin-gpu" }
@@ -41,16 +43,18 @@ pengvin-game = { path = "crates/pengvin-game" }
 pengvin-win32 = { path = "crates/pengvin-win32" }
 pengvin-linux = { path = "crates/pengvin-linux" }
 rico = { path = "crates/rico" }
-pengvin-probe = { path = "crates/pengvin-probe" }
 pengvin-xr = { path = "crates/pengvin-xr" }
 vixr-play = { path = "crates/vixr-play" }
-pengvin-profile = { path = "crates/pengvin-profile" }
-pengvin-gui = { path = "crates/pengvin-gui" }
+pengvin-probe = { path = "crates/pengvin-probe" }
+pengvin-profile = { path = "crates/pengvin-profile", default-features = false }
+pengvin-gui = { path = "crates/pengvin-gui", default-features = false }
 
 # External crates
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "tiff"] }
 # Pure-Rust font outlines for the DirectWrite slice's text rasterization
 # (pengvin-win32); already transitive via the GUI stack.
 ab_glyph = "0.2"
+bytemuck = { version = "1.25", features = ["derive"] }
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -71,6 +75,7 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 # DirectStorage's zlib streams. Its build script only compiles libdeflate's C
 # files with cc (no network, no processes).
 libdeflater = "=1.26.1"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 # BCPack, AVX2 with a scalar fallback (MIT OR Apache-2.0). Its output must stay the decoder's own.
 fast-bcpack = "=0.2.0"
 # The splash logo; text and raster images off, it is paths only.
@@ -85,8 +90,7 @@ rustc-demangle = "0.1.28"
 tempfile = "3.27.0"
 sha1 = "0.10.7"
 sha2 = "0.10.9"
-# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
-opus-pure = "0.2.4"
+kodecs-opus = "0.2.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -106,24 +110,41 @@ todo = "warn"
 unimplemented = "warn"
 let_underscore_future = "warn"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 # Dependencies (hashing, parsing) are hot paths when chewing through
 # gigabytes of game data; keep them fast even in debug builds.
 opt-level = 2
-
-# Kerosene's load test checks the library as it ships: only optimised code keeps a
-# thread-local's address across a script fiber's move to another thread.
-[profile.dev.package.kerosene]
-opt-level = 2
+debug = false
 
 [profile.release]
 debug = "line-tables-only"
-lto = "thin"
+
+[profile.release.package."*"]
+codegen-units = 1
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 1
+
+[profile.release.package.pengvin-experiments]
+opt-level = 1
+
+[profile.release.package.pengvin-gui]
+opt-level = "s"
+debug = false
+
+[profile.release.package.pengvin-link]
+opt-level = 1
 
 [profile.quick]
 inherits = "release"
 lto = "off"
 incremental = true
+
+[profile.quick.package.pengvin-gui]
+opt-level = 1
 
 # The profiling build: release code generation plus the probes
 # (`cargo profiling run --profiling`), in its own folder.

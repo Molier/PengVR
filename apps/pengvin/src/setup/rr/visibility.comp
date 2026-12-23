@@ -2,18 +2,53 @@
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform texture2D filtered;
-layout(binding = 1) uniform texture2D noisy;
+layout(binding = 1) uniform texture2D held;
+layout(binding = 2) uniform texture2D linearDepth;
+layout(binding = 3) uniform texture2D noisy;
 layout(binding = 4, r16ui) uniform uimage2D shadow;
 
+const int REACH = 2;
+
 void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(p, imageSize(shadow)))) return;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), size = imageSize(shadow);
+    if (any(greaterThanEqual(p, size))) return;
     uint mask = imageLoad(shadow, p).r;
-    if ((mask & 0xf00u) == 0u) return;
-    float source = texelFetch(noisy, p, 0).r;
-    float clean = texelFetch(filtered, p, 0).r;
-    if (isnan(clean) || isinf(clean)) return;
-    float light = clamp(clean, max(0.0, source - 0.2), min(1.0, source + 0.2));
-    uint encoded = uint(round(sqrt(light) * 255.0));
-    imageStore(shadow, p, uvec4((mask & 0xff00u) | encoded));
+    float shown = texelFetch(held, p, 0).z;
+    if (shown <= 0.0) return;
+    // The filter keeps each pixel on one surface: when the title shows the other one, the pixels around it have its light.
+    // A tent weighs the four turns in which the pixels of a square were traced alike.
+    float light = 0.0, weights = 0.0, sum = 0.0, squares = 0.0, count = 0.0, other = -1.0, best = 1e9;
+    for (int y = -REACH; y <= REACH; ++y) {
+        for (int x = -REACH; x <= REACH; ++x) {
+            ivec2 q = p + ivec2(x, y);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size)) || texelFetch(held, q, 0).y < 0.0) continue;
+            float z = texelFetch(linearDepth, q, 0).x, clean = texelFetch(filtered, q, 0).r, apart = abs(1.0 - shown * z);
+            if (z <= 0.0 || isnan(clean) || isinf(clean)) continue;
+            float weight = float(max(2 - abs(x), 0) * max(2 - abs(y), 0));
+            if (apart > 0.02) {
+                if (weight > 0.0 && apart < best) {
+                    other = clean;
+                    best = apart;
+                }
+                continue;
+            }
+            float ray = texelFetch(noisy, q, 0).r;
+            sum += ray;
+            squares += ray * ray;
+            count += 1.0;
+            light += weight * clean;
+            weights += weight;
+        }
+    }
+    if (weights > 0.0) {
+        // The filter lets light leak between a leaf and what is behind it.
+        float mean = sum / count, spread = sqrt(max(squares / count - mean * mean, 0.0));
+        light = clamp(light / weights, mean - spread, mean + spread);
+    } else if (mask > 0xffu && other >= 0.0) {
+        light = other;
+    } else {
+        return;
+    }
+    uint encoded = uint(round(sqrt(clamp(light, 0.0, 1.0)) * 255.0));
+    imageStore(shadow, p, uvec4(max(mask & 0xff00u, 0x100u) | encoded));
 }

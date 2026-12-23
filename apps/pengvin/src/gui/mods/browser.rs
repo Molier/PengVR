@@ -1,15 +1,16 @@
 //! Community Mod Browser UI controller for the Mods page.
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pengvin_gui::slint::{Image, ModelRc, VecModel};
+use pengvin_gui::slint::{Image, ModelRc};
 use pengvin_gui::{BrowserDep, BrowserMod, BrowserSource, BrowserStatus, ModEntry};
 
 use super::icon;
 use super::super::{App, post, s, view};
+use super::{byline, count, kept};
 use crate::mod_browser::{
     self, Catalog, CatalogMod, CatalogSnapshot, InstallMode, ModStatus, Origin, SourceKind,
     dependents_of_cached, resolve_install_plan_cached, scan_statuses, sources,
@@ -32,6 +33,16 @@ pub(super) struct BrowserState {
     pub file_problem: String,
     /// The icons the catalog gives its mods, decoded once per catalog.
     pub icons: HashMap<String, Image>,
+}
+
+/// What an install from the catalog does.
+#[derive(Clone, Copy)]
+enum Action {
+    Install(InstallMode),
+    /// Over the one in the folder, which keeps its switch.
+    Update,
+    /// In place of PengVIn's old build of Kerosene ([`mod_browser::migrate_old_kerosene`]).
+    MoveKerosene,
 }
 
 /// What a load's thread works from.
@@ -107,43 +118,33 @@ fn to_browser_mod(
     installed: &[ModEntry],
     icon: Option<&Image>,
 ) -> BrowserMod {
-    let status = match statuses.get(&item.id) {
+    let key = item.key();
+    let status = match statuses.get(&key) {
         Some(ModStatus::Installed { .. } | ModStatus::OtherSource { .. }) => BrowserStatus::Installed,
         Some(ModStatus::UpdateAvailable { .. }) => BrowserStatus::Update,
         _ => BrowserStatus::Available,
     };
-    let managed = statuses.get(&item.id).is_some_and(ModStatus::managed);
+    let managed = statuses.get(&key).is_some_and(ModStatus::managed);
 
     let requires_summary = item
         .requires
         .iter()
-        .map(|dep_id| {
-            snapshot
-                .catalog
-                .get(dep_id)
-                .map_or(dep_id.as_str(), |dep| dep.name.as_str())
-        })
+        .map(|id| snapshot.catalog.dependency(item, id).map_or(id.as_str(), |dep| dep.name.as_str()))
         .collect::<Vec<_>>()
         .join(", ");
 
-    let missing_deps_count = if has_root {
-        resolve_install_plan_cached(&snapshot.catalog, &item.id, statuses)
-            .map(|plan| i32::try_from(plan.missing_deps.len()).unwrap_or(i32::MAX))
-            .unwrap_or(0)
+    let missing_deps_count = count(if has_root {
+        resolve_install_plan_cached(&snapshot.catalog, &key, statuses).map_or(0, |plan| plan.missing_deps.len())
     } else {
-        i32::try_from(item.requires.len()).unwrap_or(i32::MAX)
-    };
+        item.requires.len()
+    });
 
     let version_label = if item.version.is_empty() {
         String::new()
     } else {
         format!("v{}", item.version)
     };
-    let byline = [item.author.as_str(), version_label.as_str()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("  /  ");
+    let byline = byline([item.author.as_str(), version_label.as_str()]);
 
     BrowserMod {
         id: s(&item.id),
@@ -181,7 +182,8 @@ fn to_browser_mod(
             .map(|origin| origin.label.as_str())
             .unwrap_or_default()),
         managed,
-        other_source: matches!(statuses.get(&item.id), Some(ModStatus::OtherSource { .. })),
+        other_source: matches!(statuses.get(&key), Some(ModStatus::OtherSource { .. })),
+        key: s(key),
         ..tile(installed, &item.id, &item.name, icon)
     }
 }
@@ -209,7 +211,7 @@ fn tile(installed: &[ModEntry], id: &str, name: &str, icon: Option<&Image>) -> B
 
 impl App {
     pub(super) fn browser_source(&self) -> SourceKind {
-        SourceKind::pick(self.state.borrow().diagnostics)
+        SourceKind::GtaHub
     }
 
     pub(super) fn browser_open(&self) {
@@ -221,43 +223,38 @@ impl App {
         if needs_load {
             self.browser_refresh();
         } else {
-            self.refresh_browser_statuses();
-            self.show_browser(None);
+            self.rescan_browser(None);
         }
     }
 
     /// Re-scans installed status for all catalog mods from `shelf.root` into the in-memory cache.
-    pub(super) fn refresh_browser_statuses(&self) {
-        let mut shelf = self.mods.borrow_mut();
-        let statuses = match (shelf.browser.snapshot.as_ref(), shelf.root.as_deref()) {
-            (Some(snapshot), Some(root)) => scan_statuses(&snapshot.catalog, root),
-            _ => HashMap::new(),
-        };
-        shelf.browser.statuses = statuses;
+    pub(super) fn rescan_browser(&self, select_key: Option<String>) {
+        self.refresh_shelf(None, select_key);
     }
 
-    /// Called when Developer settings are toggled so the browser switches between Radicle and GitHub.
-    pub(crate) fn browser_source_changed(&self) {
-        let ui = self.mods_ui();
-        let source = self.browser_source();
-        ui.set_browser_source(s(source.label()));
-        if ui.get_browsing() {
-            self.browser_refresh();
-        } else {
+    pub(super) fn refresh_shelf(&self, installed: Option<String>, catalog: Option<String>) {
+        {
             let mut shelf = self.mods.borrow_mut();
-            shelf.browser.snapshot = None;
-            shelf.browser.statuses.clear();
+            let statuses = match (shelf.browser.snapshot.as_ref(), shelf.root.as_deref()) {
+                (Some(snapshot), Some(root)) => scan_statuses(&snapshot.catalog, root),
+                _ => HashMap::new(),
+            };
+            shelf.browser.statuses = statuses;
         }
+        self.mark_updates();
+        self.show_mods(installed);
+        self.show_browser(catalog);
     }
 
     /// Reloads the catalog and the added sources. Allowed while a load runs: this one replaces it.
     pub(super) fn browser_refresh(&self) {
         let source = self.browser_source();
-        let load = self.browser_start_load(source);
-        std::thread::spawn(move || {
-            let snapshot = mod_browser::fetch_all(source, &load.links, load.prune, &load.cancel);
-            post(move |app| app.browser_loaded(load.id, snapshot, load.file_problem));
-        });
+        let BrowserLoad { id, links, prune, file_problem, cancel } = self.browser_start_load(source);
+        self.off_thread(
+            false,
+            move || mod_browser::fetch_all(source, &links, prune, &cancel),
+            move |app, snapshot| app.browser_loaded(id, snapshot, file_problem),
+        );
     }
 
     /// Starts a load from `source`: stops the load it replaces, reads the sources file, and lists
@@ -287,44 +284,46 @@ impl App {
         for link in &links {
             listed.add_failed(link.clone(), String::new());
         }
-        let rows: Vec<BrowserSource> = listed.origins.iter().map(to_browser_source).collect();
-        ui.set_browser_added_count(i32::try_from(links.len()).unwrap_or(i32::MAX));
-        ui.set_browser_sources(ModelRc::new(VecModel::from(rows)));
+        self.show_sources(&listed.origins);
         BrowserLoad { id, links, prune, file_problem, cancel }
+    }
+
+    fn show_sources(&self, origins: &[Origin]) {
+        let ui = self.mods_ui();
+        ui.set_browser_added_count(count(origins.len().saturating_sub(1)));
+        ui.set_browser_sources(view::model(origins.iter().map(to_browser_source).collect()));
     }
 
     /// Saves a GitHub, GTAHub or Radicle link as an added source, then reloads the catalog with it. Allowed
     /// while a load runs: the reload replaces it.
     pub(super) fn browser_add_source(&self, input: &str) {
-        let ui = self.mods_ui();
-        if ui.get_build_busy() {
-            return;
-        }
-        let file = self.mods.borrow().browser.sources_file();
-        match sources::add_to(&file, input) {
-            Ok(_) => {
-                ui.set_browser_source_problem(s(""));
-                ui.set_browser_source_input(s(""));
-                self.browser_refresh();
-            }
-            Err(why) => ui.set_browser_source_problem(s(format!("{why:#}"))),
+        if self.edit_sources(|file| sources::add_to(file, input).map(drop)) {
+            self.mods_ui().set_browser_source_input(s(""));
         }
     }
 
     /// Removes an added source and reloads. Allowed while a load runs (its row is listed as the load
     /// starts), so a source whose seed hangs can be removed without editing the file.
     pub(super) fn browser_remove_source(&self, key: &str) {
+        self.edit_sources(|file| sources::remove_from(file, key));
+    }
+
+    fn edit_sources(&self, edit: impl FnOnce(&Path) -> anyhow::Result<()>) -> bool {
         let ui = self.mods_ui();
         if ui.get_build_busy() {
-            return;
+            return false;
         }
         let file = self.mods.borrow().browser.sources_file();
-        match sources::remove_from(&file, key) {
+        match edit(&file) {
             Ok(()) => {
                 ui.set_browser_source_problem(s(""));
                 self.browser_refresh();
+                true
             }
-            Err(why) => ui.set_browser_source_problem(s(format!("{why:#}"))),
+            Err(why) => {
+                ui.set_browser_source_problem(s(format!("{why:#}")));
+                false
+            }
         }
     }
 
@@ -352,9 +351,7 @@ impl App {
         let categories = snapshot.catalog.categories();
         ui.set_browser_source(s(snapshot.source.label()));
         ui.set_browser_commit(s(short_commit(&snapshot.commit)));
-        let rows: Vec<BrowserSource> = snapshot.origins.iter().map(to_browser_source).collect();
-        ui.set_browser_added_count(i32::try_from(rows.len().saturating_sub(1)).unwrap_or(i32::MAX));
-        ui.set_browser_sources(ModelRc::new(VecModel::from(rows)));
+        self.show_sources(&snapshot.origins);
         // With nothing listed, say why: the built-in catalog's problem, else the first source's.
         let problem = if snapshot.catalog.mods.is_empty() {
             snapshot
@@ -367,7 +364,7 @@ impl App {
             ""
         };
         ui.set_browser_error(s(problem));
-        ui.set_browser_categories(view::strings(categories.iter().map(String::as_str)));
+        ui.set_browser_categories(view::strings(&categories));
         ui.set_browser_category(0);
         {
             let mut shelf = self.mods.borrow_mut();
@@ -376,53 +373,46 @@ impl App {
                 .catalog
                 .mods
                 .iter()
-                .filter_map(|item| Some((item.id.clone(), icon::Icon::from_catalog(&item.icon)?.image())))
+                .filter_map(|item| Some((item.key(), icon::Icon::from_catalog(&item.icon)?.image())))
                 .filter(|(_, image)| image.size().width > 0)
                 .collect();
             shelf.browser.snapshot = Some(snapshot);
         }
-        self.refresh_browser_statuses();
-        self.mark_updates();
-        self.show_mods(None);
-        self.show_browser(None);
+        self.rescan_browser(None);
     }
 
-    /// Filters and renders the browser list purely from the cached catalog and status map.
-    pub(super) fn show_browser(&self, select_id: Option<String>) {
+    fn browser_search(&self) -> (String, Option<String>) {
         let ui = self.mods_ui();
-        let query = ui.get_browser_query().to_lowercase();
-        let cat_idx = usize::try_from(ui.get_browser_category()).unwrap_or(0);
+        let at = usize::try_from(ui.get_browser_category()).unwrap_or(0);
+        let category = if at > 0 { self.mods.borrow().browser.categories.get(at).cloned() } else { None };
+        (ui.get_browser_query().to_lowercase(), category)
+    }
+
+    /// Filters and renders the browser list purely from the cached catalog and status map, choosing
+    /// the entry `select_key` ([`CatalogMod::key`]) when given.
+    pub(super) fn show_browser(&self, select_key: Option<String>) {
+        let ui = self.mods_ui();
+        let (query, category) = self.browser_search();
         let shelf = self.mods.borrow();
         let Some(snapshot) = shelf.browser.snapshot.as_ref() else {
             return;
         };
         let has_root = shelf.root.is_some();
-        let category = if cat_idx > 0 {
-            shelf.browser.categories.get(cat_idx).map(String::as_str)
-        } else {
-            None
-        };
 
         let shown: Vec<BrowserMod> = snapshot
             .catalog
             .mods
             .iter()
-            .filter(|item| matches_browser(item, &query, category))
-            .map(|item| to_browser_mod(snapshot, item, &shelf.browser.statuses, has_root, &shelf.all, shelf.browser.icons.get(&item.id)))
+            .filter(|item| matches_browser(item, &query, category.as_deref()))
+            .map(|item| to_browser_mod(snapshot, item, &shelf.browser.statuses, has_root, &shelf.all, shelf.browser.icons.get(&item.key())))
             .collect();
 
-        let wanted = select_id.unwrap_or_else(|| ui.get_browser_chosen().id.to_string());
-        let chosen = shown
-            .iter()
-            .find(|item| item.id.as_str() == wanted)
-            .or_else(|| shown.first())
-            .cloned()
-            .unwrap_or_default();
-
-        if chosen.id != ui.get_browser_chosen().id {
+        let wanted = select_key.unwrap_or_else(|| ui.get_browser_chosen().key.to_string());
+        let chosen = kept(&shown, |item| item.key.as_str() == wanted);
+        if chosen.key != ui.get_browser_chosen().key {
             ui.set_browser_removing(s(""));
         }
-        ui.set_browser_items(ModelRc::new(VecModel::from(shown)));
+        ui.set_browser_items(view::model(shown));
         ui.set_browser_chosen(chosen);
         drop(shelf);
         self.fill_browser_relations();
@@ -430,7 +420,7 @@ impl App {
 
     pub(super) fn fill_browser_relations(&self) {
         let ui = self.mods_ui();
-        let chosen_id = ui.get_browser_chosen().id.to_string();
+        let chosen_key = ui.get_browser_chosen().key.to_string();
         let shelf = self.mods.borrow();
         let Some(snapshot) = shelf.browser.snapshot.as_ref() else {
             ui.set_browser_deps(ModelRc::default());
@@ -440,71 +430,74 @@ impl App {
         };
         let deps: Vec<BrowserDep> = snapshot
             .catalog
-            .get(&chosen_id)
+            .entry(&chosen_key)
             .map(|item| {
                 item.requires
                     .iter()
                     .map(|dep_id| {
-                        let dep_entry = snapshot.catalog.get(dep_id);
+                        let dep_entry = snapshot.catalog.dependency(item, dep_id);
                         let name = dep_entry.map_or(dep_id.as_str(), |d| d.name.as_str());
+                        let key = dep_entry.map_or_else(|| dep_id.clone(), CatalogMod::key);
                         let installed = shelf
                             .browser
                             .statuses
-                            .get(dep_id)
+                            .get(&key)
                             .is_some_and(ModStatus::is_installed);
-                        BrowserDep { id: s(dep_id), name: s(name), installed }
+                        BrowserDep { key: s(key), id: s(dep_id), name: s(name), installed }
                     })
                     .collect()
             })
             .unwrap_or_default();
 
-        let rev = dependents_of_cached(&snapshot.catalog, &chosen_id, &shelf.browser.statuses);
+        let rev = dependents_of_cached(&snapshot.catalog, &chosen_key, &shelf.browser.statuses);
         let has_installed_dependents = rev.iter().any(|d| d.installed);
         let required_by: Vec<BrowserDep> = rev
             .into_iter()
-            .map(|d| BrowserDep { id: s(d.id), name: s(d.name), installed: d.installed })
+            .map(|d| BrowserDep { key: s(d.key), id: s(d.id), name: s(d.name), installed: d.installed })
             .collect();
 
-        ui.set_browser_deps(ModelRc::new(VecModel::from(deps)));
-        ui.set_browser_required_by(ModelRc::new(VecModel::from(required_by)));
+        ui.set_browser_deps(view::model(deps));
+        ui.set_browser_required_by(view::model(required_by));
         ui.set_browser_has_installed_dependents(has_installed_dependents);
     }
 
-    pub(super) fn browser_select_id(&self, id: &str) {
-        let ui = self.mods_ui();
-        let visible = {
-            let shelf = self.mods.borrow();
-            let query = ui.get_browser_query().to_lowercase();
-            let cat_idx = usize::try_from(ui.get_browser_category()).unwrap_or(0);
-            let category = if cat_idx > 0 {
-                shelf.browser.categories.get(cat_idx).map(String::as_str)
-            } else {
-                None
-            };
-            shelf
-                .browser
-                .snapshot
-                .as_ref()
-                .and_then(|snap| snap.catalog.get(id))
-                .is_some_and(|item| matches_browser(item, &query, category))
-        };
+    pub(super) fn browser_select_id(&self, key: &str) {
+        let (query, category) = self.browser_search();
+        let visible = self
+            .mods
+            .borrow()
+            .browser
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.catalog.entry(key))
+            .is_some_and(|item| matches_browser(item, &query, category.as_deref()));
         if !visible {
+            let ui = self.mods_ui();
             ui.set_browser_query(s(""));
             ui.set_browser_category(0);
         }
-        self.show_browser(Some(id.to_owned()));
+        self.show_browser(Some(key.to_owned()));
     }
 
-    /// Installs the catalog's `id` over the one in the folder, which keeps its switch.
-    pub(super) fn browser_update(&self, id: &str) {
-        self.browser_install(id, None);
+    /// Installs the catalog entry `key` over the one in the folder, which keeps its switch.
+    pub(super) fn browser_update(&self, key: &str) {
+        self.browser_run(key, Action::Update);
     }
 
-    /// Installs the catalog's `id` in `mode`, or, without one, updates it.
-    pub(super) fn browser_install(&self, id: &str, mode: Option<InstallMode>) {
+    /// Installs the catalog entry `key`, Kerosene, in place of PengVIn's old build of it.
+    pub(super) fn browser_move_kerosene(&self, key: &str) {
+        self.browser_run(key, Action::MoveKerosene);
+    }
+
+    /// Installs the catalog entry `key` ([`CatalogMod::key`]) in `mode`, or, without one, updates it.
+    pub(super) fn browser_install(&self, key: &str, mode: Option<InstallMode>) {
+        self.browser_run(key, mode.map_or(Action::Update, Action::Install));
+    }
+
+    fn browser_run(&self, key: &str, action: Action) {
         // While sources are fetched, an install would wait on the build lock behind them.
         let ui = self.mods_ui();
-        if !self.app().get_free() || ui.get_build_busy() || ui.get_browser_loading() {
+        if !self.app().get_free() || ui.get_browser_loading() {
             return;
         }
         let (snapshot, root) = {
@@ -514,44 +507,44 @@ impl App {
         let (Some(snapshot), Some(root)) = (snapshot, root) else {
             return;
         };
-        let target_id = id.to_owned();
-        let name = snapshot.catalog.get(id).map_or(id, |item| item.name.as_str());
+        let target_key = key.to_owned();
+        let shown = target_key.clone();
+        let name = snapshot.catalog.entry(key).map_or(key, |item| item.name.as_str());
         ui.set_working(s(format!("Installing {name}…")));
         ui.set_build_busy(true);
         ui.set_browser_status(s("Preparing installation…"));
         self.app().set_message(s(""));
-        std::thread::spawn(move || {
-            let progress = |msg: String| post(move |app| app.mods_ui().set_browser_status(s(msg)));
-            let result = match mode {
-                Some(mode) => mod_browser::install_mod(&snapshot, &target_id, &root, mode, progress),
-                None => mod_browser::update_mod(&snapshot, &target_id, &root, progress),
-            }
-            .map_err(|why| format!("{why:#}"));
-            post(move |app| {
+        self.off_thread(
+            false,
+            move || {
+                let progress = |msg: String| post(move |app| app.mods_ui().set_browser_status(s(msg)));
+                match action {
+                    Action::Install(mode) => mod_browser::install_mod(&snapshot, &target_key, &root, mode, progress),
+                    Action::Update => mod_browser::update_mod(&snapshot, &target_key, &root, progress),
+                    Action::MoveKerosene => mod_browser::migrate_old_kerosene(&snapshot, &target_key, &root, progress),
+                }
+                .map_err(|why| format!("{why:#}"))
+            },
+            move |app, result| {
                 let ui = app.mods_ui();
                 ui.set_build_busy(false);
                 ui.set_working(s(""));
                 ui.set_browser_status(s(""));
                 match result {
                     Ok(names) => {
-                        let done = if mode.is_some() { "Installed" } else { "Updated" };
+                        let done = if matches!(action, Action::Install(_)) { "Installed" } else { "Updated" };
                         app.app().set_success(s(format!("{done} {}.", names.join(", "))));
-                        app.refresh_browser_statuses();
                         app.fill_mods(None);
-                        app.show_browser(Some(target_id));
                     }
-                    Err(why) => {
-                        app.app().set_message(s(why));
-                        app.refresh_browser_statuses();
-                        app.show_browser(Some(target_id));
-                    }
+                    Err(why) => app.app().set_message(s(why)),
                 }
-            });
-        });
+                app.rescan_browser(Some(shown));
+            },
+        );
     }
 
     pub(super) fn browser_remove(&self, id: &str) {
-        if !self.app().get_free() || self.mods_ui().get_build_busy() {
+        if !self.app().get_free() {
             return;
         }
         self.mods_ui().set_browser_removing(s(""));
@@ -561,13 +554,10 @@ impl App {
         match mod_browser::remove_mod(&root, id) {
             Ok(()) => {
                 self.app().set_success(s(format!("Removed {id}.")));
-                self.refresh_browser_statuses();
                 self.fill_mods(None);
-                self.show_browser(Some(id.to_owned()));
+                self.rescan_browser(None);
             }
-            Err(why) => {
-                self.app().set_message(s(format!("{why:#}")));
-            }
+            Err(why) => self.app().set_message(s(format!("{why:#}"))),
         }
     }
 

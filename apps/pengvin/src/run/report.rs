@@ -104,6 +104,8 @@ impl Event {
 
 pub enum Said {
     Installing(String),
+    /// The running step's text as its progress moves (a download's percent and speed): shown, not logged.
+    Progress(String),
     Event(Event),
     Output(Vec<u8>),
 }
@@ -189,6 +191,13 @@ impl Reporter {
         match &self.sink {
             Sink::Listener(listener) => listener(Said::Installing(stage.to_owned())),
             _ => self.note(stage),
+        }
+    }
+
+    /// The running step's text as its progress moves, for a window; a terminal has the tool's own bar.
+    pub fn progress(&self, text: &str) {
+        if let Sink::Listener(listener) = &self.sink {
+            listener(Said::Progress(text.to_owned()));
         }
     }
 
@@ -307,7 +316,7 @@ impl Reporter {
                     let _ = writeln!(out, "{xid}");
                 }
                 if let Some(cause) = cause {
-                    let _ = writeln!(out, "GPU device lost: {}", cause.message());
+                    let _ = writeln!(out, "{}", cause.said());
                 }
             }
             Event::BenchmarkEnded {
@@ -337,6 +346,21 @@ impl Reporter {
             Event::Phase { .. } | Event::Shaders(_) | Event::Building { .. } => {}
         }
         let _ = out.flush();
+    }
+
+    pub(crate) fn log_build(&self, mut log: &std::fs::File) {
+        let dirty = if crate::revision::DIRTY == Some(true) {
+            " (dirty)"
+        } else {
+            ""
+        };
+        let line = format!(
+            "PengVIn        version={} commit={}{dirty}\n",
+            env!("CARGO_PKG_VERSION"),
+            crate::revision::SHORT,
+        );
+        let _ = log.write_all(line.as_bytes());
+        self.output(line.as_bytes());
     }
 
     pub fn output(&self, bytes: &[u8]) {
@@ -395,13 +419,5 @@ mod tests {
         drop(sub);
         reporter.event(Event::Shaders(sample));
         assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn progress_window_only_allowed_on_terminal_sink() {
-        assert!(Reporter::new(false).allows_progress_window());
-        assert!(!Reporter::new(true).allows_progress_window());
-        assert!(!Reporter::to(|_| {}).allows_progress_window());
-        assert!(!Reporter::recording().allows_progress_window());
     }
 }

@@ -1,4 +1,5 @@
 
+use crate::spirv::cfg::Cond;
 use std::collections::HashMap;
 
 /// What one key emitted: `instructions` are its SPIR-V instructions (not words: an instruction takes one word or
@@ -20,17 +21,18 @@ impl std::ops::AddAssign for Count {
     }
 }
 
-pub(crate) type Key = (&'static str, &'static str);
-pub type Tally = HashMap<Key, Count>;
+#[cfg(feature = "op-tally")]
+pub(crate) type Key = (Cond, &'static str);
+pub type Tally = HashMap<(std::borrow::Cow<'static, str>, &'static str), Count>;
 
 pub const OUTSIDE: &str = "(outside an instruction)";
 pub const FUNCTION: &str = "(outlined function)";
 pub const OP: &str = "op";
 
 /// The tally's rows, largest first by blocks or by instructions (the other breaks a tie, then the names).
-fn sorted(tally: &Tally, by_blocks: bool) -> Vec<((&'static str, &'static str), Count)> {
+fn sorted(tally: &Tally, by_blocks: bool) -> Vec<((&str, &'static str), Count)> {
     let size = |c: &Count| if by_blocks { (c.blocks, c.instructions) } else { (c.instructions, c.blocks) };
-    let mut rows: Vec<_> = tally.iter().map(|(&key, &count)| (key, count)).collect();
+    let mut rows: Vec<_> = tally.iter().map(|((op, helper), &count)| ((op.as_ref(), *helper), count)).collect();
     rows.sort_by(|a, b| size(&b.1).cmp(&size(&a.1)).then(a.0.cmp(&b.0)));
     rows
 }
@@ -52,9 +54,9 @@ mod on {
 
     thread_local! {
         pub(super) static COUNTING: Cell<bool> = const { Cell::new(false) };
-        pub(super) static OP: Cell<&'static str> = const { Cell::new(super::OUTSIDE) };
+        pub(super) static OP: Cell<super::Cond> = const { Cell::new(super::Cond::Op(super::OUTSIDE)) };
         pub(super) static HELPER: Cell<Option<&'static str>> = const { Cell::new(None) };
-        pub(super) static TALLY: RefCell<super::Tally> = RefCell::new(super::Tally::new());
+        pub(super) static TALLY: RefCell<std::collections::HashMap<super::Key, super::Count>> = RefCell::default();
     }
 }
 
@@ -74,7 +76,9 @@ pub fn take() -> Tally {
     #[cfg(feature = "op-tally")]
     {
         on::COUNTING.with(|c| c.set(false));
-        on::TALLY.with(|t| std::mem::take(&mut *t.borrow_mut()))
+        on::TALLY.with(|t| {
+            t.borrow_mut().drain().map(|((op, helper), count)| ((op.name(), helper), count)).collect()
+        })
     }
     #[cfg(not(feature = "op-tally"))]
     Tally::new()
@@ -89,7 +93,7 @@ pub(crate) fn current() -> Option<Key> {
 }
 
 #[cfg(feature = "op-tally")]
-pub(crate) fn record_module(words: &[u32], owners: &[Key]) {
+pub(crate) fn record_module(words: &[u32], owners: &[Option<Key>]) {
     use super::ops::{OP_BRANCH_CONDITIONAL, OP_FUNCTION_CALL, OP_LABEL, OP_SWITCH};
     on::TALLY.with(|t| {
         let mut t = t.borrow_mut();
@@ -98,7 +102,8 @@ pub(crate) fn record_module(words: &[u32], owners: &[Key]) {
         while at < words.len() {
             let opcode = words[at] & 0xffff;
             let len = (words[at] >> 16) as usize;
-            let count = t.entry(owners[k]).or_default();
+            let Some(owner) = owners[k] else { return };
+            let count = t.entry(owner).or_default();
             count.instructions += 1;
             match opcode {
                 OP_LABEL => count.blocks += 1,
@@ -115,29 +120,34 @@ pub(crate) fn record_module(words: &[u32], owners: &[Key]) {
 
 /// What the module's instructions are charged to, restored when it drops.
 #[must_use]
-pub(crate) struct OpGuard(#[cfg(feature = "op-tally")] (&'static str, Option<&'static str>));
+pub(crate) struct OpGuard(#[cfg(feature = "op-tally")] (Cond, Option<&'static str>));
 
 #[inline(always)]
 pub(crate) fn op(name: &'static str) -> OpGuard {
-    within(name, None)
+    within(Cond::Op(name), None)
 }
 
 /// Code that opens blocks outside any instruction: charged to `helper` under the GFX op `name` that owns it (a
 /// branch, or `OUTSIDE`).
 #[inline(always)]
 pub(crate) fn structure(name: &'static str, helper: &'static str) -> OpGuard {
-    within(name, Some(helper))
+    within(Cond::Op(name), Some(helper))
 }
 
 /// A helper function's body, emitted the first time something calls it: charged to the function, not to the
 /// op that happened to call first.
 #[inline(always)]
 pub(crate) fn function(helper: &'static str) -> OpGuard {
-    within(FUNCTION, Some(helper))
+    within(Cond::Op(FUNCTION), Some(helper))
 }
 
 #[inline(always)]
-fn within(_name: &'static str, _helper: Option<&'static str>) -> OpGuard {
+pub(crate) fn branch(cond: Cond) -> OpGuard {
+    within(cond, Some("if"))
+}
+
+#[inline(always)]
+fn within(_name: Cond, _helper: Option<&'static str>) -> OpGuard {
     #[cfg(feature = "op-tally")]
     {
         let before = (on::OP.with(|o| o.replace(_name)), on::HELPER.with(|h| h.replace(_helper)));

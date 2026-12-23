@@ -39,13 +39,13 @@ struct Stats {
 
 impl Second {
     /// Gives up the context; the caller keeps it until no list holds it.
-    pub(super) fn retire(&mut self) -> Option<Amd> {
+    pub(super) fn retire(&mut self) -> Option<Retired> {
         self.last = None;
-        self.amd.take().map(|(amd, _)| amd)
+        self.amd.take().map(|(amd, _)| Retired::Amd(amd))
     }
 
     /// Records the box's upscaling behind the title's and hands it to the present. `settings` are what the title's was given.
-    pub(super) fn record(&mut self, host: &Host, u: &Upscale, title: &DispatchUpscale, settings: [u32; 10], create: CreateUpscale, fsr3: bool, retired: &mut Vec<Amd>) {
+    pub(super) fn record(&mut self, host: &Host, u: &Upscale, title: &DispatchUpscale, settings: [u32; 10], create: CreateUpscale, fsr3: bool, retired: &mut Vec<Retired>) {
         let made = match xr_inset::wanted() {
             Some(ctx) => self.make(host, ctx, u, title, settings, create, fsr3, retired),
             None => {
@@ -71,7 +71,7 @@ impl Second {
         settings: [u32; 10],
         create: CreateUpscale,
         fsr3: bool,
-        retired: &mut Vec<Amd>,
+        retired: &mut Vec<Retired>,
     ) -> Result<Option<xr_inset::Inset>, String> {
         if create.flags & DISPLAY_RESOLUTION_MOTION != 0 {
             return Err("the motion vectors are the output's size".into());
@@ -104,7 +104,7 @@ impl Second {
         let input = |i: &Image| Resource { resource: i.image as usize as *mut c_void, description: i.description, state: COMMON };
         let none = Resource { resource: null_mut(), description: [0; 8], state: COMMON };
         let mut dispatch = DispatchUpscale {
-            list: u.cmd as *mut c_void,
+            list: pengvin_gpu::vk::tape::driver(u.cmd) as *mut c_void,
             resources: [
                 input(&cut.color),
                 input(&cut.depth),

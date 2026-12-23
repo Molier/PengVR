@@ -1,10 +1,11 @@
 mod arena;
 mod benchmark;
 mod census;
-#[cfg(feature = "launcher")]
-mod dev_builds;
+mod diagnostics;
 mod fg_replay;
 mod frame_trace;
+#[cfg(feature = "frame-work")]
+mod frame_work;
 mod glass_scene;
 mod graphics_ui;
 #[cfg(feature = "launcher")]
@@ -15,7 +16,8 @@ mod inspect;
 #[cfg(feature = "launcher")]
 mod install;
 mod light;
-mod mips;
+mod logging;
+use pengvin_game::mips;
 #[cfg(feature = "launcher")]
 mod mod_browser;
 #[cfg(feature = "launcher")]
@@ -24,26 +26,32 @@ mod mods_folder;
 mod openxbl;
 mod pengvin_menu;
 mod playtime;
+mod policy;
+#[cfg(feature = "profiling")]
 mod profiling;
+mod replay;
 mod revision;
 mod run;
 mod settings;
 mod setup;
 mod shaders;
+mod shared_memory;
 mod slot2;
 #[cfg(feature = "launcher")]
 mod space;
 mod stream_pager;
 mod shadows;
+mod frame_input;
 mod title;
 mod upscaler_replay;
 mod tree_lod;
 mod vignette;
 mod vr_arms;
-mod vr_shots;
 mod vr_camera;
 mod vr_comfort;
 mod vr_place;
+mod vr_shots;
+mod world_markers;
 
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -70,6 +78,10 @@ enum Command {
 Settings come from ~/.config/PengVIn/config.toml, then its [profile.NAME], then the flags.
 Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game files, 14 another run holds the lock, 15 the bench's route did not finish, 130 interrupted.")]
     Run(run::Args),
+    #[command(about = "Review diagnostic permissions and manage reports.")]
+    Diagnostics(diagnostics::Cli),
+    /// Send a command to the title with dev.console_socket enabled, or read lines from stdin.
+    Console(run::console::Args),
     /// Run the scripted benchmark and export its evidence.
     Benchmark(benchmark::cli::Cli),
     #[command(about = "Run a measurement request inside the isolated runtime.")]
@@ -83,6 +95,8 @@ Exit codes: the title's own; 2 config, 10 a tool failed, 11 driver, 13 game file
 Exit codes: 2 config, 10 a tool failed, 12 something to install first, 14 another setup holds the lock, 20 fetch, 30 the Mesa checkout, 40 build."
     )]
     Setup(setup::Args),
+    /// Switch the NVIDIA card between Nouveau, for NVK, and NVIDIA's driver without a reboot.
+    Driver(run::nouveau::Args),
     /// Open the launcher: play, the settings of each profile, the logs, setup and updates in a window.
     #[cfg(feature = "launcher")]
     Gui(gui::Args),
@@ -96,6 +110,7 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     #[cfg(feature = "launcher")]
     Update,
     /// What a run recorded with --profiling: with no command, the recordings there are.
+    #[cfg(feature = "profiling")]
     Profiling(profiling::Cli),
     #[command(about = "Read a .pvlight capture, or list local captures.")]
     Light(light::Cli),
@@ -103,6 +118,9 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     FgReplay(fg_replay::Args),
     /// Offline deterministic A/B replay of captured pre-upscale HDR inputs across upscalers.
     UpscalerReplay(upscaler_replay::Args),
+    #[cfg(feature = "frame-work")]
+    #[command(about = "Replay frame work offline. Only presentation needs a GPU.")]
+    FrameWork(frame_work::Args),
     /// Compile shaders without running the title, or look into them.
     Shaders {
         #[command(flatten)]
@@ -161,7 +179,13 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     Ask(gui::ask::Args),
     #[command(hide = true)]
     #[cfg(feature = "launcher")]
+    PickSave(gui::pick::Args),
+    #[command(hide = true)]
+    #[cfg(feature = "launcher")]
     ShadersProgress,
+    #[command(hide = true)]
+    #[cfg(feature = "launcher")]
+    ProbeDlssnr { card: Option<String> },
     #[command(hide = true)]
     Title {
         #[arg(long)]
@@ -217,18 +241,13 @@ fn maps_the_title() -> bool {
         .is_some_and(|command| command == "title" || command == "bind")
 }
 
-/// The commands that `unshare` their network, which needs a single thread: they start the log
-/// writer once they have.
-fn isolates_its_network() -> bool {
-    std::env::args_os()
-        .nth(1)
-        .is_some_and(|command| command == "title" || command == "step")
-}
-
 fn main() -> ExitCode {
     let helper = std::env::args_os().nth(1);
     if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
         pengvin_win32::steam_overlay::serve();
+    }
+    if helper.as_ref().is_some_and(|command| command == pengvin_linux::host_sockets::HELPER) {
+        pengvin_linux::host_sockets::serve();
     }
     if helper.is_some_and(|command| command == pengvin_linux::programs::HELPER) {
         let offline = std::env::args_os().nth(2);
@@ -236,14 +255,11 @@ fn main() -> ExitCode {
         pengvin_linux::programs::serve(offline);
     }
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
-    let _logging = pengvin_core::logging::init();
-    if !isolates_its_network() {
-        pengvin_core::logging::start_writer();
-    }
-    pengvin_linux::sys::register_exit_flush(pengvin_core::logging::flush);
+    let _logging = crate::logging::init();
+    pengvin_linux::sys::register_exit_flush(crate::logging::flush);
     pengvin_linux::crash::register_log_pending(
-        pengvin_core::logging::pending_flag(),
-        pengvin_core::logging::pending_bytes(),
+        crate::logging::pending_flag(),
+        crate::logging::pending_bytes(),
     );
     if let Some(Err(why)) = window {
         tracing::error!("{why}");
@@ -275,18 +291,25 @@ fn game(resolved: &settings::Resolved) -> Result<run::plan::GameDir> {
 static CHANNEL: std::sync::OnceLock<run::channel::Channel> = std::sync::OnceLock::new();
 
 fn device_lost(why: &str) {
-    pengvin_loader::constant_heap::at_device_loss();
+    pengvin_game::constant_heap::at_device_loss();
     if let Some(channel) = CHANNEL.get() {
         channel.send(&run::channel::Message::DeviceLost { why: why.to_owned() });
     }
 }
 
-fn route_ended(end: &pengvin_loader::route::End) {
-    use pengvin_loader::route::End;
+fn route_ended(end: &pengvin_runtime::route::End) {
+    use pengvin_runtime::route::End;
+    #[cfg(feature = "frame-work")]
+    let capture = pengvin_gpu::d3d12x::work::drain();
     if let Some(channel) = CHANNEL.get() {
         channel.flush_instruments();
         channel.send(&match end {
-            End::Done => run::channel::Message::RouteDone,
+            #[cfg(feature = "frame-work")]
+            End::Done if capture.is_err() => run::channel::Message::RouteLost { why: capture.unwrap_err() },
+            End::Done => match pengvin_gpu::external::rr::shortfall() {
+                Some(why) => run::channel::Message::RouteLost { why },
+                None => run::channel::Message::RouteDone,
+            },
             End::Lost(why) => run::channel::Message::RouteLost { why: why.clone() },
         });
     }
@@ -307,14 +330,22 @@ fn installed(done: Result<(), run::failure::Failure>) -> ExitCode {
 }
 
 fn dispatch(command: Command) -> Result<ExitCode> {
+    match &command {
+        Command::Title { .. } | Command::Step { .. } | Command::FgReplay(_) => {}
+        #[cfg(feature = "frame-work")]
+        Command::FrameWork(_) => {}
+        _ => { crate::logging::start_writer(); }
+    }
     match command {
         #[cfg(feature = "launcher")]
         Command::Experiments(cli) => {
-            pengvin_experiments::run(cli, benchmark::cli::services(None))?;
+            pengvin_experiments::run(cli, benchmark::cli::services(None, Vec::new()))?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::Measure { request } => return benchmark::cli::measure(request),
         Command::Run(args) => return Ok(run::run(args)),
+        Command::Diagnostics(cli) => { cli.run()?; return Ok(ExitCode::SUCCESS); }
+        Command::Console(args) => return run::console::client(args),
         Command::FgReplay(args) => {
             fg_replay::run(args)?;
             return Ok(ExitCode::SUCCESS);
@@ -323,14 +354,30 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             upscaler_replay::run(args)?;
             return Ok(ExitCode::SUCCESS);
         }
+        #[cfg(feature = "frame-work")]
+        Command::FrameWork(args) => {
+            frame_work::run(args)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Benchmark(cli) => return benchmark::cli::run(cli),
         Command::Setup(args) => return Ok(setup::run(args)),
+        Command::Driver(args) => return Ok(run::nouveau::switch(args)),
         #[cfg(feature = "launcher")]
         Command::Gui(args) => return Ok(gui::run(args)),
         #[cfg(feature = "launcher")]
         Command::Ask(args) => return Ok(gui::ask::run(&args)),
         #[cfg(feature = "launcher")]
+        Command::PickSave(args) => return Ok(gui::pick::run(&args)),
+        #[cfg(feature = "launcher")]
         Command::ShadersProgress => return Ok(gui::shaders::window()),
+        #[cfg(feature = "launcher")]
+        Command::ProbeDlssnr { card } => {
+            let mut settings = pengvin_gpu::settings::Settings::for_tools();
+            settings.card = card.map(pengvin_gpu::settings::Card::try_from).transpose().map_err(anyhow::Error::msg)?;
+            pengvin_gpu::settings::install(settings);
+            let supported = pengvin_gpu::vk::VkContext::select()?.supports_dlssnr()?;
+            return Ok(if supported { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        }
         #[cfg(feature = "launcher")]
         Command::Install(args) => {
             let done = install::install(&args).map(|installed| {
@@ -349,7 +396,13 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Update => {
             let updated = gui::preferences::Preferences::load()
                 .and_then(|prefs| {
-                    install::update(&run::Reporter::new(false), prefs.update_channel(), None, prefs.clean_builds())
+                    install::update(
+                        &run::Reporter::new(false),
+                        prefs.update_channel(),
+                        prefs.update_source(),
+                        None,
+                        prefs.clean_builds(),
+                    )
                 })
                 .map(|updated| match updated {
                     install::Updated::To(commit) => println!("update: commit {commit} is installed"),
@@ -357,6 +410,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 });
             return Ok(installed(updated));
         }
+        #[cfg(feature = "profiling")]
         Command::Profiling(cli) => return profiling::run(cli),
         Command::Light(cli) => light::read(cli)?,
         Command::Shaders { config, command } => {
@@ -405,9 +459,12 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Title { handoff_fd, channel_fd, title_args } => {
             let handoff: run::TitleHandoff = run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;
             let _ = CHANNEL.set(run::channel::Channel::adopt(channel_fd));
+            if let Some(diagnostics) = handoff.diagnostics {
+                diagnostics.install();
+            }
             if let Some(inputs) = handoff.instruments {
                 if !inputs.points.is_empty() {
-                    pengvin_loader::route::scene::on_dwell(|entering| {
+                    pengvin_runtime::route::scene::on_dwell(|entering| {
                         if let Some(channel) = CHANNEL.get() {
                             channel.send(&run::channel::Message::Dwell {
                                 entering,
@@ -424,7 +481,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
             pengvin_loader::set_crash_supplement(pengvin_gpu::d3d12x::at_crash);
-            pengvin_loader::route::on_end(route_ended);
+            pengvin_runtime::route::on_end(route_ended);
             if handoff.study_gpu {
                 pengvin_gpu::light::enable_study_gpu();
             }
@@ -432,7 +489,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_gpu::light::enable_allocations();
             }
             if handoff.measurement && handoff.settings.run.performance_history {
-                pengvin_loader::route::on_view(|mut view| {
+                pengvin_runtime::route::on_view(|mut view| {
                     view.at_us = pengvin_gpu::light::at_us();
                     if let Some(channel) = CHANNEL.get() {
                         channel.send(&run::channel::Message::View(view));
@@ -440,13 +497,13 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 });
             }
             if handoff.settings.run.performance_history {
-                pengvin_loader::route::on_progress(|permille| {
+                pengvin_runtime::route::on_progress(|permille| {
                     pengvin_gpu::d3d12x::dispatch_time::progress(permille);
                     if let Some(channel) = CHANNEL.get() {
                         channel.send(&run::channel::Message::RouteProgress { permille });
                     }
                 });
-                pengvin_loader::route::on_marker(|| {
+                pengvin_runtime::route::on_marker(|| {
                     pengvin_gpu::d3d12x::dispatch_time::start();
                     if let Some(channel) = CHANNEL.get() {
                         channel.send(&run::channel::Message::RouteMarker { at_us: pengvin_gpu::light::at_us() });
@@ -461,6 +518,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_gpu::d3d12x::dispatch_time::select(game, &handoff.compute).map_err(anyhow::Error::msg)?;
             }
             let play = handoff.benchmark.as_ref().is_none_or(|bench| bench.interactive);
+            if play && !handoff.measurement && handoff.settings.dev.script.route.is_none() {
+                diagnostics::enable_marking();
+            }
             if let Some(benchmark) = handoff.benchmark {
                 let installed = run::channel::install_benchmark(&benchmark, CHANNEL.get().expect("title channel"));
                 if let Err(error) = installed {
@@ -470,6 +530,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                     tracing::warn!(%error, "in-game benchmarking unavailable");
                 }
             }
+            #[cfg(feature = "profiling")]
             if let Some(fd) = handoff.probes {
                 profiling::attach(fd)?;
             }
@@ -478,8 +539,16 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 pengvin_linux::thread::log_to(path);
             }
             pengvin_gpu::splash::set_commit(revision::SHORT.to_owned());
-            pengvin_core::achievements::set_active_profile(handoff.profile.as_deref());
-            pengvin_core::achievements::set_popups(handoff.settings.title.achievement_popups);
+            // The title started straight away, without the launcher, also turns the Christmas theme on on December 25.
+            #[cfg(feature = "launcher")]
+            pengvin_gpu::splash::set_christmas(gui::preferences::Preferences::load().is_ok_and(|mut preferences| {
+                if let Err(failure) = preferences.christmas_day(gui::local_date()) {
+                    tracing::warn!(why = %failure.message(), "christmas theme not saved");
+                }
+                preferences.christmas_splash()
+            }));
+            pengvin_win32::achievements::set_active_profile(handoff.profile.as_deref());
+            pengvin_win32::achievements::set_popups(handoff.settings.title.achievement_popups);
             pengvin_hle::modules::audio::sink::install_achievement_chime();
             let execution = title::run(&handoff.exe, title::Mode::Execute { play });
             if let Some(channel) = CHANNEL.get() {
@@ -505,7 +574,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             handoff.settings.vr.openxr = settings::OpenXr::Off;
             settings::install(&handoff.settings, &handoff.decided);
             title::filtered::isolate(xr)?;
-            pengvin_core::logging::start_writer();
+            crate::logging::start_writer();
             let exit = shaders::step(handoff, &channel);
             channel.flush_instruments();
             return Ok(exit);

@@ -1,9 +1,11 @@
 #![allow(non_snake_case)]
 
+use pengvin_linux::crash::external::{self, Stage};
+use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use crate::winerror::ERROR_INVALID_PARAMETER;
 
 pub type Routine = unsafe extern "win64" fn(flag: u8, context: *mut c_void);
 
@@ -20,7 +22,6 @@ fn constrained() -> MutexGuard<'static, Vec<Registration>> {
     CONSTRAINED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
 pub const EXIT_DEADLINE: Duration = Duration::from_secs(4);
 
 static DEFERRALS: Mutex<Option<usize>> = Mutex::new(Some(0));
@@ -45,8 +46,6 @@ impl Drop for ExitDeferral {
         }
     }
 }
-
-const ERROR_INVALID_PARAMETER: u32 = 87;
 
 fn register(
     mut list: MutexGuard<'static, Vec<Registration>>,
@@ -106,9 +105,15 @@ pub enum Then {
 }
 
 impl Then {
-    fn status(&self, done: bool) -> i32 {
+    fn status(&self, done: bool, on_clean_exit: Option<fn() -> bool>) -> i32 {
         match self {
-            Then::Exit if done => 0,
+            Then::Exit if done => {
+                if on_clean_exit.is_some_and(|notify| !notify()) {
+                    tracing::error!("could not notify the launcher to restart");
+                    return 1;
+                }
+                0
+            }
             Then::Signal(n) => 128 + n,
             Then::Exit | Then::Exec(_) => 1,
         }
@@ -120,6 +125,8 @@ impl Then {
 static THEN: Mutex<Option<Then>> = Mutex::new(None);
 
 static AFTER_SUSPEND: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 pub fn after_suspend(callback: fn()) {
     let _ = AFTER_SUSPEND.set(callback);
@@ -136,18 +143,39 @@ pub fn end_title(why: &'static str) {
     end_title_then(why, Then::Exit);
 }
 
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn ending() -> bool {
+    ENDING.load(Ordering::Acquire)
+}
+
 pub fn end_title_then(why: &'static str, then: Then) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
+    begin(why, then, None);
+}
+
+/// The launcher keeps a copy of the instance lock while it replaces this process.
+pub fn can_restart() -> bool {
+    HELD.get().is_some_and(|held| held.inherited) && !ENDING.load(Ordering::SeqCst)
+}
+
+/// Only the first close wins. Notify the launcher after suspension and all exit deferrals,
+/// including the reply to the command that asked for the restart.
+pub fn restart_title(notify: fn() -> bool) -> bool {
+    can_restart() && begin("restart requested", Then::Exit, Some(notify))
+}
+
+fn begin(why: &'static str, then: Then, on_clean_exit: Option<fn() -> bool>) -> bool {
     if ENDING.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
+    external::stage(Stage::Suspending);
     *THEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(then);
     let exit_by = Instant::now() + EXIT_DEADLINE;
     if let Some((begin, _)) = AT_END.get() {
         begin();
     }
-    let constrain = constrained().clone();
-    let suspend = routines().clone();
+    let constrain: Vec<_> = constrained().iter().map(|r| r.0).collect();
+    let suspend: Vec<_> = routines().iter().map(|r| r.0).collect();
     tracing::info!(
         constrained = constrain.len(),
         routines = suspend.len(),
@@ -160,30 +188,46 @@ pub fn end_title_then(why: &'static str, then: Then) {
         0,
         move || {
             constrain_then_suspend(&constrain, &suspend);
+            SUSPENDED.store(true, Ordering::SeqCst);
             if let Some(callback) = AFTER_SUSPEND.get() {
                 callback();
             }
-            finish("title suspended", true, exit_by);
+            finish("title suspended", true, exit_by, on_clean_exit);
         },
     );
-    if let Err(e) = suspending {
-        tracing::error!("no thread to run the suspend routines on: {e}");
-    }
+    let suspending = match suspending {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            tracing::error!("no thread to run the suspend routines on: {e}");
+            None
+        }
+    };
     let deadline = pengvin_linux::thread::spawn(
         pengvin_linux::thread::Class::Background,
         "title suspend deadline",
         0,
         move || {
-            std::thread::sleep(SUSPEND_DEADLINE);
-            finish("title did not finish suspending in time", false, exit_by);
+            std::thread::sleep(exit_by.saturating_duration_since(Instant::now()));
+            let at_work = suspending.as_ref().is_some_and(|thread| !thread.is_finished());
+            match (SUSPENDED.load(Ordering::SeqCst), at_work) {
+                (true, true) => {
+                    // The close itself succeeded, so a restart asked for still goes ahead.
+                    finish("title suspended, the work after it did not end in time", true, exit_by, on_clean_exit);
+                }
+                (true, false) => {
+                    finish("title suspended, the work after it stopped short", false, exit_by, None);
+                }
+                (false, _) => finish("title did not finish suspending in time", false, exit_by, None),
+            }
         },
     );
     if let Err(e) = deadline {
         tracing::error!("no thread to keep the suspend deadline on: {e}");
     }
+    true
 }
 
-fn finish(how: &str, done: bool, exit_by: Instant) {
+fn finish(how: &str, done: bool, exit_by: Instant, on_clean_exit: Option<fn() -> bool>) {
     let mut then = THEN.lock().unwrap_or_else(|e| e.into_inner());
     let then = then.take().unwrap_or(Then::Exit);
     let pending = DEFERRALS.lock().unwrap_or_else(|e| e.into_inner());
@@ -195,14 +239,19 @@ fn finish(how: &str, done: bool, exit_by: Instant) {
     let remaining = pending.take().unwrap_or_default();
     drop(pending);
     if remaining != 0 {
+        external::stage(Stage::SavePending);
         tracing::warn!(remaining, "the exit deadline expired with work still pending");
     }
     if let Some((_, wait)) = AT_END.get() {
         wait();
     }
-    let mut status = then.status(done && remaining == 0);
+    let complete = done && remaining == 0;
+    if complete && matches!(then, Then::Signal(_)) {
+        external::stage(Stage::Interrupted);
+    }
+    let mut status = then.status(complete, on_clean_exit);
     tracing::info!(status, "{how}; ending the title");
-    if let Then::Exec(args) = &then {
+    if remaining == 0 && let Then::Exec(args) = &then {
         use std::os::unix::process::CommandExt;
         let error = std::env::current_exe()
             .map(|exe| {
@@ -216,6 +265,7 @@ fn finish(how: &str, done: bool, exit_by: Instant) {
                 command.exec()
             })
             .unwrap_or_else(|e| e);
+        external::stage(Stage::RelaunchFailed);
         tracing::error!(%error, ?args, "relaunch failed; the title just ends");
         status = 1;
     }
@@ -313,7 +363,16 @@ fn watch_end_signals(then: fn(libc::c_int)) -> Result<(), String> {
     Ok(())
 }
 
-static HELD: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+struct Instance {
+    file: std::fs::File,
+    inherited: bool,
+}
+
+static HELD: std::sync::OnceLock<Instance> = std::sync::OnceLock::new();
+
+pub fn reserve_instance(path: &std::path::Path) -> Result<std::fs::File, String> {
+    lock_instance(path).map_err(|refused| refused.to_string())
+}
 
 pub fn hold_instance(path: &std::path::Path) -> Result<(), String> {
     let open: Vec<std::os::fd::RawFd> = std::fs::read_dir("/proc/self/fd")
@@ -321,11 +380,11 @@ pub fn hold_instance(path: &std::path::Path) -> Result<(), String> {
         .flatten()
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
         .collect();
-    let file = match open.into_iter().find_map(|fd| adopt_instance_lock(fd, path)) {
-        Some(file) => file,
-        None => lock_instance(path).map_err(|refused| refused.to_string())?,
+    let held = match open.into_iter().find_map(|fd| adopt_instance_lock(fd, path)) {
+        Some(file) => Instance { file, inherited: true },
+        None => Instance { file: reserve_instance(path)?, inherited: false },
     };
-    let _ = HELD.set(file);
+    let _ = HELD.set(held);
     Ok(())
 }
 
@@ -348,9 +407,9 @@ fn adopt_instance_lock(fd: std::os::fd::RawFd, path: &std::path::Path) -> Option
 
 fn pass_instance_lock() {
     use std::os::fd::AsRawFd;
-    if let Some(file) = HELD.get() {
+    if let Some(held) = HELD.get() {
         // SAFETY: clears close-on-exec on our own descriptor, just before the exec.
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
+        unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_SETFD, 0) };
     }
 }
 
@@ -397,50 +456,41 @@ fn lock_instance(path: &std::path::Path) -> Result<std::fs::File, Refused> {
 /// console does when it suspends a title. The title's suspend routine waits
 /// for a state that only its constrained routine brings about; called alone
 /// it never returns.
-fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
-    for &(_, routine, context) in constrain.iter().chain(suspend) {
+fn constrain_then_suspend(constrain: &[usize], suspend: &[usize]) {
+    notify(constrained, constrain);
+    notify(routines, suspend);
+}
+
+fn notify(registered: fn() -> MutexGuard<'static, Vec<Registration>>, ids: &[usize]) {
+    for id in ids {
+        let current = registered().iter().find(|r| r.0 == *id).copied();
+        let Some((_, routine, context)) = current else { continue };
         // SAFETY: a routine the title registered, with its own context.
         unsafe { routine(1, context as *mut c_void) };
     }
 }
 
 pub fn resolve(_dll: &str, name: &str) -> Option<usize> {
-    let addr = match name {
-        "RegisterAppStateChangeNotification" => {
-            RegisterAppStateChangeNotification as *const () as usize
-        }
-        "UnregisterAppStateChangeNotification" => {
-            UnregisterAppStateChangeNotification as *const () as usize
-        }
-        "RegisterAppConstrainedChangeNotification" => {
-            RegisterAppConstrainedChangeNotification as *const () as usize
-        }
-        "UnregisterAppConstrainedChangeNotification" => {
-            UnregisterAppConstrainedChangeNotification as *const () as usize
-        }
-        _ => return None,
-    };
-    Some(addr)
+    resolve_exports! { name;
+        RegisterAppStateChangeNotification, UnregisterAppStateChangeNotification,
+        RegisterAppConstrainedChangeNotification, UnregisterAppConstrainedChangeNotification,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::tests::TempDir;
 
-    struct TempDir(std::path::PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            TempDir(dir)
+    #[test]
+    fn a_failed_suspend_or_expired_deferral_never_notifies_the_launcher() {
+        fn unexpected() -> bool {
+            panic!("requested a restart after a failed close")
         }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+        assert_ne!(Then::Exit.status(false, Some(unexpected)), 0);
+        assert_ne!(Then::Exit.status(true, Some(|| false)), 0);
+        assert_eq!(Then::Exit.status(true, Some(|| true)), 0);
+        assert_eq!(Then::Exit.status(true, None), 0);
     }
 
     #[test]
@@ -448,7 +498,7 @@ mod tests {
         // A child forked while the lock is held holds it on after `drop(first)`.
         let _alone = crate::forks::alone();
         let dir = TempDir::new("psm-lock");
-        let path = dir.0.join("instance.lock");
+        let path = dir.path().join("instance.lock");
         let first = lock_instance(&path).unwrap();
         let refused = lock_instance(&path).unwrap_err();
         assert!(matches!(&refused, Refused::Held(held) if *held == path), "{refused:?}");
@@ -462,8 +512,8 @@ mod tests {
         let _alone = crate::forks::alone();
         use std::os::fd::{AsRawFd, IntoRawFd};
         let dir = TempDir::new("psm-adopt");
-        let path = dir.0.join("instance.lock");
-        let other = dir.0.join("other.lock");
+        let path = dir.path().join("instance.lock");
+        let other = dir.path().join("other.lock");
         std::fs::write(&other, b"").unwrap();
         let held = lock_instance(&path).unwrap().into_raw_fd();
         assert!(adopt_instance_lock(held, &other).is_none(), "another file");
