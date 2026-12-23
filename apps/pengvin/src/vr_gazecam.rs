@@ -9,8 +9,21 @@ use pengvin_xr::head::{self, Turn};
 use vixr_core::fovea::gazecam::{Script, Steer, WIDER_DEG, room, wide};
 use vixr_core::stereo::camera::{Cover, pitched};
 
+use crate::vr_arms::{Matrix, between};
+
 /// The title's camera went further than this in one frame: a cut, so the next view is a wide one.
 const CUT_M: f32 = 3.0;
+
+/// The title's camera is no further than this from the player's body in first person, over the ground and up or down.
+/// Guesses: a head's reach out of a car's window, a man's height.
+const HIS_M: [f32; 2] = [1.2, 2.2];
+
+/// Whether the title looks out of the player's own eyes. Its cuts and idle cameras stand off him, and have black bars
+/// the narrow view would lay across the middle; what the title says of first person stays true through them.
+pub fn his_eyes(body: &Matrix, camera: [f32; 4]) -> bool {
+    let [x, y, z] = between(body[3], camera);
+    x.hypot(y) < HIS_M[0] && z.abs() < HIS_M[1]
+}
 
 #[derive(Default)]
 struct State {
@@ -79,4 +92,19 @@ fn shown(seconds: f32) -> bool {
         tracing::info!(shown = on, "vr.gaze_cam: compared");
     }
     on
+}
+
+#[cfg(test)]
+mod tests {
+    use super::his_eyes;
+
+    #[test]
+    fn a_camera_that_stands_off_him_is_not_his_eyes() {
+        let mut body = [[0.0; 4]; 4];
+        body[3] = [10.0, -20.0, 5.0, 0.0];
+        assert!(his_eyes(&body, [10.1, -19.8, 5.7, 0.0]));
+        assert!(!his_eyes(&body, [12.0, -18.5, 5.7, 0.0]));
+        // The next 32 m step along x.
+        assert!(his_eyes(&body, [-21.9, -19.8, 5.7, f32::from_bits(1)]));
+    }
 }

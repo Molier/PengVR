@@ -22,6 +22,8 @@ use crate::vk::swapchain::xr;
 const DEPTH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_depth.raw.spv"));
 const BASE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_base.raw.spv"));
 const BOX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_box.raw.spv"));
+const GRID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_tone_grid.raw.spv"));
+const TONE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_tone.raw.spv"));
 const MOTION_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/turns_motion.raw.spv"));
 
 const WIDE_IS_NEW: u32 = 1;
@@ -71,6 +73,28 @@ struct MotionPush {
     ticks: f32,
     size: [u16; 2],
 }
+
+/// turns_tone.comp's.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct TonePush {
+    to_wide: [[f32; 4]; 2],
+    wide_away: f32,
+    narrow_focal: f32,
+    wide_focal: f32,
+    a: f32,
+    inverse: f32,
+    follow: f32,
+    source_size: [u16; 2],
+    depth_size: [u16; 2],
+    narrow_jitter: [i16; 2],
+    wide_jitter: [i16; 2],
+}
+
+/// The tone grid's cells and its steps of brightness, as the shader has them.
+const TONE_GRID: [u32; 3] = [24, 16, 8];
+/// How much of the grid is new each tick.
+const TONE_FOLLOWS: f32 = 0.25;
 
 fn pair(both: [u32; 2]) -> [u16; 2] {
     both.map(|n| n.min(u32::from(u16::MAX)) as u16)
@@ -193,10 +217,14 @@ struct State {
     base: Option<Arc<OwnImage>>,
     depth: Option<Arc<OwnImage>>,
     cut: Option<Arc<OwnImage>>,
+    tone: Option<Arc<OwnImage>>,
+    toned: Option<Arc<OwnImage>>,
+    /// Which way the narrow camera looked in the wide one's when the tone was last followed.
+    tone_of: Option<[f32; 2]>,
     told: Option<(Instant, [u32; 3])>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { layers: [None, None], base: None, depth: None, cut: None, told: None });
+static STATE: Mutex<State> = Mutex::new(State { layers: [None, None], base: None, depth: None, cut: None, tone: None, toned: None, tone_of: None, told: None });
 
 const NARROW: usize = 0;
 const WIDE: usize = 1;
@@ -215,7 +243,7 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     let xr::Turned { ctx, cmd, scene, source: [x, y, wide, high], depth, values, head } = asked;
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some((seen, turn)) = Seen::of(&head) else {
-        state.layers = [None, None];
+        (state.layers, state.tone_of) = ([None, None], None);
         return Ok(None);
     };
     let source = [wide, high];
@@ -269,7 +297,9 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     let side = 2.0 * (0.5 * cfg.inset_deg.clamp(20.0, 100.0)).to_radians().tan() * box_focal;
     let cut_size = [(side.min(BOX_MOST) / 8.0).round() as u32 * 8; 2];
     let cut = image(&mut state.cut, ctx, cut_size, VK_FORMAT_R16G16B16A16_SFLOAT, storage, "XR gaze camera's finer cut")?;
-    let fresh: Vec<_> = [&depth, &base, &cut].iter().filter_map(|image| image.to_general()).collect();
+    let tone = image(&mut state.tone, ctx, [TONE_GRID[0] * TONE_GRID[2], TONE_GRID[1]], VK_FORMAT_R16G16B16A16_SFLOAT, storage, "XR gaze camera's tone")?;
+    let toned = image(&mut state.toned, ctx, source, VK_FORMAT_R16G16B16A16_SFLOAT, storage, "XR gaze camera's toned picture")?;
+    let fresh: Vec<_> = [&depth, &base, &cut, &tone, &toned].iter().filter_map(|image| image.to_general()).collect();
     barrier(ctx, cmd, &fresh);
 
     static DEPTH: OnceLock<Result<Pipeline, String>> = OnceLock::new();
@@ -278,7 +308,31 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     let near_view = narrow.depth.view;
     let pass = pipeline(&DEPTH, DEPTH_SPV, "VI-XR gaze camera: both views' depth")?;
     run(cmd, pass, [near_view, wide_layer.depth.view, depth.view, near_view, near_view], &push, &groups(render), |_, _| ())?;
-    let views = |out| [narrow.picture.view, depth.view, out, wide_layer.picture.view, near_view];
+
+    // The narrow picture in the wide one's tone, or its border shows.
+    let (across, across_away) = packed(&narrow.seen.view, &wide_layer.seen.view).ok_or("a cut between the views")?;
+    let looks = middle_of(&to_narrow);
+    let follows = state.tone_of.replace(looks).is_some_and(|was| was.iter().zip(looks).all(|(a, b)| (a - b).abs() < 0.05));
+    let tone_push = TonePush {
+        to_wide: across,
+        wide_away: across_away,
+        narrow_focal: push.narrow_focal,
+        wide_focal: push.wide_focal,
+        a, inverse,
+        follow: if follows { TONE_FOLLOWS } else { 1.0 },
+        source_size: pair(source),
+        depth_size: pair(render),
+        narrow_jitter: push.narrow_jitter,
+        wide_jitter: push.wide_jitter,
+    };
+    static GRID: OnceLock<Result<Pipeline, String>> = OnceLock::new();
+    static TONE: OnceLock<Result<Pipeline, String>> = OnceLock::new();
+    let pass = pipeline(&GRID, GRID_SPV, "VI-XR gaze camera: the tone between the views")?;
+    run(cmd, pass, [narrow.picture.view, near_view, tone.view, wide_layer.picture.view, wide_layer.depth.view], &tone_push, &groups([TONE_GRID[0], TONE_GRID[1]]), |_, _| ())?;
+    let pass = pipeline(&TONE, TONE_SPV, "VI-XR gaze camera: the narrow picture toned")?;
+    run(cmd, pass, [narrow.picture.view, tone.view, toned.view, tone.view, tone.view], &tone_push, &groups(source), |_, _| ())?;
+
+    let views = |out| [toned.view, depth.view, out, wide_layer.picture.view, near_view];
     let pass = pipeline(&BASE, BASE_SPV, "VI-XR gaze camera: both views' pictures")?;
     let base_push = Push { middle: source.map(|n| 0.5 * n as f32), focal: base_focal, out_size: pair(source), ..push };
     run(cmd, pass, views(base.view), &base_push, &groups(source), |_, _| ())?;
@@ -295,7 +349,7 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     let at = std::array::from_fn(|i| 0.5 * source[i] as f32 + ahead[i] * base_focal - half / scale);
     let held = vec![
         Arc::clone(&narrow.picture), Arc::clone(&narrow.depth), Arc::clone(&wide_layer.picture), Arc::clone(&wide_layer.depth),
-        Arc::clone(&base), Arc::clone(&cut),
+        Arc::clone(&base), Arc::clone(&cut), tone, Arc::clone(&toned),
     ];
     let age = [narrow, wide_layer][which ^ 1].at.elapsed().as_micros() as u32;
     tell(&mut state.told, turn.wide, age, || {
@@ -344,7 +398,7 @@ mod tests {
 
     #[test]
     fn the_constants_are_as_the_shaders_have_them() {
-        assert_eq!((size_of::<Push>(), size_of::<MotionPush>()), (128, 116));
+        assert_eq!((size_of::<Push>(), size_of::<MotionPush>(), size_of::<TonePush>()), (128, 116, 72));
     }
 
     #[test]

@@ -264,7 +264,11 @@ fn apply(frame: &mut Frame) {
         };
         let pitch_deg = wide.map_or(0.0, |wide| wide.pitch_deg);
         // Through a scope the picture is the title's own; without a tag no frame could tell which view it is.
-        let plain = title.vfov >= SCOPE_DEG && !SCOPE.load(Ordering::Relaxed) && frame.near.is_finite() && frame.near > 0.0;
+        let plain = title.vfov >= SCOPE_DEG && !SCOPE.load(Ordering::Relaxed) && frame.near.is_finite() && frame.near > 0.0
+            && stands.as_ref().is_some_and(|body| {
+                let [x, y, z] = title.position;
+                crate::vr_gazecam::his_eyes(body, [x, y, z, f32::from_bits(title.steps)])
+            });
         let turn = wide.filter(|_| plain && s.camera_fov != CameraFov::Title).and_then(|wide| crate::vr_gazecam::next(wide, title.position, sample.rendered.head.orientation));
         if let Some((turn, _)) = &turn {
             frame.vfov = turn.fov_y.to_degrees();

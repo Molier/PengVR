@@ -286,6 +286,12 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
             compile(name, "src/external/turns.comp", &[], &[pass]);
         }));
     }
+    println!("cargo:rerun-if-changed=src/external/turns_tone.comp");
+    for (name, pass) in [("turns_tone_grid", "-DGRID"), ("turns_tone", "-DAPPLY")] {
+        jobs.push(Box::new(move || {
+            compile(name, "src/external/turns_tone.comp", &[], &[pass]);
+        }));
+    }
     for (dir, name) in [
         ("rt_shadow_composite", "resolve"),
         ("rt_shadow_composite", "scan"),

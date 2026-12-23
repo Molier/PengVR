@@ -1,0 +1,136 @@
+#version 450
+// VI-XR gaze camera by turns: the title tones its picture by what is around each place in the view (local exposure,
+// inferred from captures), so the narrow and the wide picture show one surface unlike bright. Here the narrow one gets
+// the wide one's tone, or its border would be seen as a rectangle.
+//   GRID   per cell of the narrow picture and step of brightness: the wide picture's colour over the narrow one's,
+//          where both show the same surface; follows slowly
+//   APPLY  the narrow picture times that
+// The idea of a grid by place and brightness: Chen, Paris, Durand, "Real-time edge-aware image processing with the
+// bilateral grid" (2007). Ours.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D narrow;
+#ifdef GRID
+layout(binding = 1) uniform texture2D narrow_depth;
+layout(binding = 2, rgba16f) uniform image2D dst;
+layout(binding = 4) uniform texture2D wide;
+layout(binding = 5) uniform texture2D wide_depth;
+#else
+layout(binding = 1) uniform texture2D grid;
+layout(binding = 2, rgba16f) writeonly uniform image2D dst;
+#endif
+layout(push_constant) uniform Push {
+    vec4 to_wide[2]; // a point of the narrow camera in the wide one: gazecam::packed
+    float wide_away;
+    float narrow_focal; // pixels of the pictures a unit of tangent
+    float wide_focal;
+    float a; // stored depth at infinity
+    float inverse; // one over metres for a unit of stored depth
+    float follow; // how much of the grid is new, 1 at the start
+    uint source_pair;
+    uint depth_pair;
+    uint narrow_jitter;
+    uint wide_jitter;
+} pc;
+
+const ivec2 CELLS = ivec2(24, 16);
+const int STEPS = 8;
+const float APART = 0.12, FAR = 0.004; // as turns.comp's
+
+uvec2 pair(uint both) {
+    return uvec2(both & 0xffffu, both >> 16);
+}
+
+float step_of(vec3 c) {
+    return sqrt(clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0)) * float(STEPS - 1);
+}
+
+#ifdef GRID
+float stored(texture2D from, vec2 share, uint jitter) {
+    vec2 size = vec2(pair(pc.depth_pair));
+    ivec2 p = clamp(ivec2(floor(share * size + unpackSnorm2x16(jitter))), ivec2(0), ivec2(size) - 1);
+    return max(texelFetch(from, p, 0).r - pc.a, 0.0) * pc.inverse;
+}
+
+void main() {
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(cell, CELLS))) {
+        return;
+    }
+    vec2 size = vec2(pair(pc.source_pair));
+    vec4 narrow_sum[STEPS], wide_sum[STEPS];
+    vec3 narrow_all = vec3(0.0), wide_all = vec3(0.0);
+    float all_weight = 0.0;
+    for (int n = 0; n < STEPS; ++n) {
+        narrow_sum[n] = wide_sum[n] = vec4(0.0);
+    }
+    const int TAPS = 24;
+    for (int y = 0; y < TAPS; ++y) {
+        for (int x = 0; x < TAPS; ++x) {
+            vec2 off = (vec2(x, y) + 0.5) / float(TAPS) * 3.0 - 1.5; // cells
+            vec2 share = (vec2(cell) + 0.5 + off) / vec2(CELLS);
+            if (any(lessThan(share, vec2(0.0))) || any(greaterThanEqual(share, vec2(1.0)))) {
+                continue;
+            }
+            float inv = stored(narrow_depth, share, pc.narrow_jitter);
+            vec3 ray = vec3((share - 0.5) * size / pc.narrow_focal * vec2(1.0, -1.0), 1.0);
+            vec3 seen = vec3(dot(pc.to_wide[0].xyz, ray), dot(pc.to_wide[1].xyz, ray), dot(cross(pc.to_wide[0].xyz, pc.to_wide[1].xyz), ray))
+                + vec3(pc.to_wide[0].w, pc.to_wide[1].w, pc.wide_away) * inv;
+            if (seen.z < 1e-3) {
+                continue;
+            }
+            vec2 at = 0.5 * size + pc.wide_focal * vec2(seen.x, -seen.y) / seen.z;
+            if (any(lessThan(at, vec2(1.0))) || any(greaterThanEqual(at, size - 1.0))) {
+                continue;
+            }
+            float was = stored(wide_depth, at / size, pc.wide_jitter), now = inv / seen.z;
+            if (abs(was - now) > max(APART * max(was, now), FAR)) {
+                continue;
+            }
+            vec2 tent = 1.0 - abs(off) / 1.5;
+            float weight = tent.x * tent.y;
+            vec3 a = texelFetch(narrow, ivec2(share * size), 0).rgb, b = texelFetch(wide, ivec2(at), 0).rgb;
+            float s = step_of(a);
+            int low = min(int(s), STEPS - 2);
+            float part = s - float(low);
+            narrow_sum[low] += weight * (1.0 - part) * vec4(a, 1.0);
+            wide_sum[low] += weight * (1.0 - part) * vec4(b, 1.0);
+            narrow_sum[low + 1] += weight * part * vec4(a, 1.0);
+            wide_sum[low + 1] += weight * part * vec4(b, 1.0);
+            narrow_all += weight * a;
+            wide_all += weight * b;
+            all_weight += weight;
+        }
+    }
+    // A brightness little seen here takes the cell's own ratio; a cell where nothing agrees keeps what it had.
+    float prior = 0.003 * all_weight + 1e-3;
+    vec3 whole = (wide_all + prior) / (narrow_all + prior);
+    bool some = all_weight > 8.0;
+    for (int n = 0; n < STEPS; ++n) {
+        ivec2 p = ivec2(cell.x * STEPS + n, cell.y);
+        vec3 had = pc.follow < 1.0 ? imageLoad(dst, p).rgb : vec3(1.0);
+        vec3 ratio = clamp((wide_sum[n].rgb + prior * whole) / (narrow_sum[n].rgb + prior), 0.5, 2.0);
+        imageStore(dst, p, vec4(some ? mix(had, ratio, pc.follow) : had, 1.0));
+    }
+}
+#else
+vec3 ratio(ivec2 cell, float s) {
+    cell = clamp(cell, ivec2(0), CELLS - 1);
+    int low = min(int(s), STEPS - 2);
+    return mix(texelFetch(grid, ivec2(cell.x * STEPS + low, cell.y), 0).rgb, texelFetch(grid, ivec2(cell.x * STEPS + low + 1, cell.y), 0).rgb, s - float(low));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(pair(pc.source_pair))))) {
+        return;
+    }
+    vec4 c = texelFetch(narrow, p, 0);
+    float s = step_of(c.rgb);
+    vec2 at = (vec2(p) + 0.5) / vec2(pair(pc.source_pair)) * vec2(CELLS) - 0.5;
+    ivec2 cell = ivec2(floor(at));
+    vec2 f = at - vec2(cell);
+    vec3 gain = mix(mix(ratio(cell, s), ratio(cell + ivec2(1, 0), s), f.x), mix(ratio(cell + ivec2(0, 1), s), ratio(cell + ivec2(1, 1), s), f.x), f.y);
+    imageStore(dst, p, vec4(c.rgb * gain, c.a));
+}
+#endif
