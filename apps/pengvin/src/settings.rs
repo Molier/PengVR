@@ -1323,6 +1323,9 @@ pengvin_core::section! {
         #[title = "Eye picture size"]
         #[help = "The eyes' pictures' width and height against what the headset asks for, 0.5 to 1. Less costs less, and shows less once it is coarser than the output."]
         pub eye_scale: f32 = 1.0,
+        #[title = "Eye picture sharpness (pixels a degree)"]
+        #[help = "How fine the pictures handed to the headset are straight ahead. SteamVR streams the part you look at from them pixel for pixel, so this is the most detail the headset can show there; a Steam Frame's screens hold about 27. 0 takes the size SteamVR asks for."]
+        pub eye_density: f32 = 0.0,
         #[title = "View height (degrees)"]
         #[help = "How much of the headset's height is drawn. The title draws the same number of pixels, so a lower view is sharper everywhere, with a dark soft edge above and below; smaller is sharper. 0 draws all the headset asks for, about 110."]
         pub view_deg: f32 = 90.0,
@@ -2329,6 +2332,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         lens_mask: s.vr.lens_mask,
         eye_scale: s.vr.eye_scale,
         view_deg: s.vr.view_deg,
+        eye_density: s.vr.eye_density,
         test_lens: s.vr.test_lens,
         pacing: s.vr.pacing,
         steady: s.vr.steady,

@@ -70,6 +70,7 @@ pub(super) const LISTED: &[&str] = &[
     "input.buttons.left",
     "input.buttons.right",
     "vr.view_deg",
+    "vr.eye_density",
     "vr.inset",
     "vr.inset_deg",
     "vr.inset_density",
@@ -119,6 +120,7 @@ fn vr_live<'a>(s: &'a mut pengvin_loader::settings::Settings, key: &str) -> Opti
     let play = &mut s.vr_play;
     Some(match key.strip_prefix("vr.")? {
         "view_deg" => Number(&mut s.view_deg),
+        "eye_density" => Number(&mut s.eye_density),
         "inset" => Switch(&mut s.inset),
         "inset_deg" => Number(&mut s.inset_deg),
         "inset_density" => Number(&mut s.inset_density),
@@ -203,6 +205,7 @@ const LISTED_STEPS: &[(&str, &[f64], bool)] = &[
     ("display.hdr_ui_white", &[100.0, 150.0, 203.0, 250.0, 300.0, 400.0], false),
     ("display.render_scale", &[0.5, 0.6, 0.67, 0.75, 0.8, 0.9, 1.0], true),
     ("vr.view_deg", &[0.0, 78.0, 84.0, 90.0, 96.0, 102.0], false),
+    ("vr.eye_density", &[0.0, 20.0, 22.5, 25.0, 27.5, 29.0], false),
     ("vr.inset_deg", &[30.0, 40.0, 50.0, 60.0, 70.0, 80.0], false),
     ("vr.inset_density", &[20.0, 24.0, 28.0, 32.0, 36.0, 42.0], false),
     ("vr.inset_compare_s", &[0.0, 1.0, 2.0, 3.0, 5.0], false),

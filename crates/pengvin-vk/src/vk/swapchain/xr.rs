@@ -255,6 +255,7 @@ impl Resources {
             None => (None, false),
         };
         display.eye_scale = settings.eye_scale;
+        display.eye_density = settings.eye_density;
         display.view_deg = settings.view_deg;
         display.test_lens = settings.test_lens;
         display.steady = settings.steady;
@@ -409,7 +410,7 @@ impl Resources {
         let made = self.scratch.is_none();
         if made {
             // Any target fits: a frame in flight may still read the image, so it is never replaced.
-            let size = [pengvin_xr::present::MAX_SIDE; 2];
+            let size = pengvin_xr::present::MAX_EYE;
             self.scratch = Some(OwnImage::new(
                 ctx,
                 size,

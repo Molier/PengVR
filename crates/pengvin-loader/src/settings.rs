@@ -68,6 +68,7 @@ pub struct Settings {
     pub eye_scale: f32,
     /// How much of the eyes' height is drawn and shown, degrees; 0 is all of it.
     pub view_deg: f32,
+    pub eye_density: f32,
     /// Tests on a simulated headset: with a Steam Frame's eyes.
     pub test_lens: bool,
     pub pacing: crate::stereo::Pacing,
