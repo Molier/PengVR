@@ -257,6 +257,17 @@ fn theatre() -> bool {
     matches!((director(0x099f_ece8), director(0x098c_14e8)), (Some(play), Some(now)) if play != now)
 }
 
+/// The steadying goes by real time, also while the title's clock is held for `[vr] reference`: the right eye's frames get
+/// what the left eye's last one had, or the right eye stands higher or lower than the left.
+fn steadied(right: bool, by: [f32; 3]) -> [f32; 3] {
+    static LEFT: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
+    let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    if !right {
+        *left = by;
+    }
+    *left
+}
+
 fn apply(frame: &mut Frame) {
     let s = settings();
     let title = *frame;
@@ -327,7 +338,8 @@ fn apply(frame: &mut Frame) {
                 && !vixr_play::in_vehicle()
                 && !vixr_play::in_menu();
             let step_z = crate::vr_comfort::step_smooth(stands.as_ref(), title.position[2], raised, on_foot_fp);
-            frame.position = [frame.position[0] + by[0], frame.position[1] + by[1], frame.position[2] + by[2] + step_z];
+            let by = steadied(s.reference && s.reference_still && head::right_next(s.reference_hold), [by[0], by[1], by[2] + step_z]);
+            frame.position = std::array::from_fn(|i| frame.position[i] + by[i]);
             let [x, y, z] = frame.position;
             crate::vr_arms::camera(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
             let [ex, ey, ez] = title.position;
@@ -577,6 +589,13 @@ mod tests {
         vfov: 49.55,
         near: 0.15,
     };
+
+    #[test]
+    fn the_right_eye_stands_as_steadied_as_the_left() {
+        assert_eq!(steadied(false, [0.1, 0.2, 0.3]), [0.1, 0.2, 0.3]);
+        assert_eq!(steadied(true, [0.4, 0.5, 0.6]), [0.1, 0.2, 0.3]);
+        assert_eq!(steadied(false, [0.7, 0.8, 0.9]), [0.7, 0.8, 0.9]);
+    }
 
     #[test]
     fn a_head_turned_left_and_leaning_ahead_does_so_on_the_titles_camera() {

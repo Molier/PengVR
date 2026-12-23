@@ -431,6 +431,11 @@ pub fn in_turn(half: f32, hold: f32) -> Option<(f32, Turn)> {
 static AT: AtomicU32 = AtomicU32::new(0);
 static TURNED: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Whether the next camera of [`in_turn`] is the right eye's.
+pub fn right_next(hold: f32) -> bool {
+    turn_at(AT.load(Ordering::Relaxed), hold).right
+}
+
 /// Whether the title's world is to stand still for the frame it begins now; `None` while no eyes are in turn.
 pub fn world_still(hold: f32) -> Option<bool> {
     lock(&TURNED).is_some_and(|at| at.elapsed() < CLOCK_STALE).then(|| still_at(AT.load(Ordering::Relaxed), hold))
