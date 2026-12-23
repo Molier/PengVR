@@ -1431,12 +1431,18 @@ pengvin_core::section! {
         #[title = "Scope as a lens"]
         #[help = "Looking through a scope, its picture is a round lens on the line of aim and the world stays 3D around it. Off: the picture on the flat panel. Needs pacing by the title."]
         pub scope_lens: bool = true,
+        #[title = "Scope's distance (m)"]
+        #[help = "How far away the lens is seen, always as large: near the gun the eyes cross for it, far away they rest as in a real scope."]
+        pub scope_away_m: f32 = 6.0,
+        #[title = "Rounds along the barrel"]
+        #[help = "With arms: your own rounds leave the drawn gun's muzzle and go where its barrel points, near things included, and no aim assist bends them. Off: they go to the point 12 m ahead the title aims at."]
+        pub barrel_rounds: bool = true,
         #[title = "World around the scope (a second)"]
         #[help = "How often the world around the lens is drawn again; between, it stands still. More makes the lens itself less smooth. 0: only when the head moves."]
         pub scope_world_hz: f32 = 3.0,
         #[title = "Two-handed guns"]
         #[help = "Gripping with the other hand along the barrel aims the gun along both hands."]
-        pub two_handed: bool = false,
+        pub two_handed: bool = true,
         #[title = "Holsters"]
         #[help = "Gripping at the hip or shoulder with the gun hand presses the weapon button: short puts the gun away or takes it, long opens the wheel."]
         pub holsters: bool = false,
@@ -1450,7 +1456,7 @@ pengvin_core::section! {
         #[help = "Steps the camera to first person once, when play begins. Needs title.first_person."]
         pub first_person_start: bool = false,
         #[title = "Arms at the hands"]
-        #[help = "In first person on foot, the player's own arms and the gun are drawn where the controllers are. Reloads and other hand animations are then not seen. Needs controllers, and aim = hand or head; not with left_handed."]
+        #[help = "In first person on foot, the player's own arms and the gun are drawn where the controllers are. Reloads and other hand animations are then not seen. Needs controllers, and aim = hand or head. With left_handed the character's right arm holds the gun at the left controller."]
         pub arms: bool = false,
         #[title = "Aim from vehicles"]
         #[help = "In first person in a vehicle, aim works as on foot: the view stays with the head and the car, the gun follows the hand while one is out. The right stick then does not look around. Needs aim = hand or head."]
@@ -1471,7 +1477,7 @@ pengvin_core::section! {
 
         #[title = "Raise the gun to aim"]
         #[help = "The gun held before an eye presses the title's aim, for its sights or its scope; a scope is shown on the flat panel."]
-        pub sight: bool = false,
+        pub sight: bool = true,
         #[title = "Calm arms"]
         #[help = "With arms: the shoulders hang under the headset and not where the walking character swings them, the elbows do not flip, and only what is really worn on a wrist goes with the hand."]
         pub arms_calm: bool = false,
@@ -1516,7 +1522,7 @@ pengvin_core::section! {
         pub eye_scale: f32 = 1.0,
         #[title = "Eye picture sharpness (pixels a degree)"]
         #[help = "How fine the pictures handed to the headset are straight ahead. SteamVR streams the part you look at from them pixel for pixel, so this is the most detail the headset can show there; a Steam Frame's screens hold about 27. 0 takes the size SteamVR asks for."]
-        pub eye_density: f32 = 0.0,
+        pub eye_density: f32 = 27.5,
         #[title = "Compare the eye pictures (seconds)"]
         #[help = "Shows the size SteamVR asks for and the sharper pictures in turn, this many seconds each, to see the difference. 0 keeps the sharper ones."]
         pub eye_compare_s: f32 = 0.0,
@@ -2618,6 +2624,8 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
             aim_steady: s.vr.aim_steady,
             aim_lock: s.vr.aim_lock,
             scope_lens: s.vr.scope_lens,
+            barrel_rounds: s.vr.barrel_rounds,
+            scope_away_m: s.vr.scope_away_m,
             scope_world_hz: s.vr.scope_world_hz,
             two_handed: s.vr.two_handed,
             holsters: s.vr.holsters,
@@ -3015,7 +3023,7 @@ mod tests {
         assert_eq!(loader.late_split_holes, LateSplitHoles::Fill);
         assert_eq!(loader.late_split_fill, LateSplitFill::Smear);
         assert_eq!(loader.look_beside_mm, 0.0);
-        assert!(loader.inset && loader.inset_gaze && loader.view_deg == 90.0 && !loader.test_lens);
+        assert!(loader.inset && loader.inset_gaze && loader.view_deg == 90.0 && loader.eye_density == 27.5 && loader.eye_compare_s == 0.0 && !loader.test_lens);
         assert_eq!(loader.late_split_ipd_mm, 63.0);
         assert_eq!(loader.late_split_max_px, 96);
         for (text, want) in [

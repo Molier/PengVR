@@ -65,6 +65,17 @@ pub struct Ray {
     pub support: Option<V3>,
 }
 
+/// The point of a line `reach` metres from the eye it is given from; `None` for a line that is never that near.
+pub fn along(from: V3, way: V3, reach: f32) -> Option<V3> {
+    let dot = |a: V3, b: V3| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+    let ahead = dot(from, way);
+    let far = ahead * ahead - dot(from, from) + reach * reach;
+    (far >= 0.0).then(|| {
+        let by = far.sqrt() - ahead;
+        std::array::from_fn(|i| from[i] + way[i] * by)
+    })
+}
+
 /// Where the title's camera at `eye` must look so that its middle is on the hand's ray `distance` metres out.
 /// `trim`: added to the pose's pitch, for a grip held at another angle than the gun's.
 pub fn hand_look(ray: &Ray, eye: V3, distance: f32, trim: f32) -> Option<([f32; 2], Lead)> {
@@ -220,6 +231,17 @@ mod tests {
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn a_mark_is_on_the_barrels_line_as_far_away_as_what_it_is_on() {
+        let (from, way) = ([0.2, -0.3, -0.5], [0.0, 0.0, -1.0]);
+        for reach in [1.0, 4.0, 60.0] {
+            let at = along(from, way, reach).unwrap();
+            assert!(near(at[0], 0.2) && near(at[1], -0.3) && at[2] < -0.5);
+            assert!((at.iter().map(|v| v * v).sum::<f32>().sqrt() - reach).abs() < 1e-3);
+        }
+        assert_eq!(along(from, way, 0.3), None);
     }
 
     #[test]

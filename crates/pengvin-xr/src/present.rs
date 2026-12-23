@@ -223,6 +223,8 @@ enum Layer {
 struct Even {
     /// Refreshes a pair, smoothed.
     mean: f32,
+    /// Milliseconds a pair, really, smoothed.
+    gap_ms: f32,
 }
 
 impl Even {
@@ -231,8 +233,21 @@ impl Even {
     }
 
     /// Whether a pair one refresh after the last should wait for the next. Not for a title that nearly keeps the full rate.
-    fn holds(&self, refreshes: usize) -> bool {
-        refreshes == 1 && self.mean > 1.5
+    /// `early` is [`Self::early`]'s.
+    fn holds(&self, refreshes: usize, early: bool) -> bool {
+        (refreshes == 1 || early) && self.mean > 1.5
+    }
+
+    /// A runtime that finds the title behind returns from its wait at once, and may still name a time two refreshes on: a
+    /// title a little faster than two refreshes then runs free, 50 pairs a second on a 90 Hz display (seen on a simulated
+    /// headset). The last pair shown once more takes the refresh that is missing, and the wait is a wait again. Only
+    /// where the title keeps it up: a single early pair makes up for a late one. `gap`: since the pair before.
+    fn early(&mut self, gap: std::time::Duration, refresh_ns: i64) -> bool {
+        let gap = gap.as_secs_f32() * 1e3;
+        self.gap_ms += (gap.min(100.0) - self.gap_ms) / 16.0;
+        let two = refresh_ns as f32 * 2e-6;
+        // The refresh is unknown until the runtime has named it.
+        two < 100.0 && gap < two - 1.5 && self.gap_ms < two - 1.0
     }
 }
 
@@ -310,6 +325,8 @@ pub struct Display {
     /// `[vr] steady`: see [`Even`].
     pub steady: bool,
     even: Even,
+    /// When the runtime let the last pair begin.
+    paired: Instant,
     steps: Vec<Step>,
     came: Instant,
     /// Of the size the runtime asks for; read when the eyes' images are made.
@@ -418,6 +435,7 @@ impl Binding {
             trace: false,
             steady: false,
             even: Even::default(),
+            paired: Instant::now(),
             steps: Vec::new(),
             came: Instant::now(),
             eye_scale: 1.0,
@@ -630,7 +648,8 @@ impl Display {
         let start = Instant::now();
         let mut state = frame::wait(&mut self.frames.as_mut().expect("asked for above").waiter)?;
         let since = state.predicted_display_time.as_nanos() - self.shown_ns;
-        if self.steady && state.should_render && matches!(content, Content::Scene { .. }) && self.even.holds(step(since, self.refresh_ns) + 1)
+        let early = self.even.early(self.paired.elapsed(), self.refresh_ns);
+        if self.steady && state.should_render && matches!(content, Content::Scene { .. }) && self.even.holds(step(since, self.refresh_ns) + 1, early)
             && let Some((views, local)) = self.last.take()
         {
             let _queue = lock();
@@ -640,6 +659,7 @@ impl Display {
             self.counts.evened += 1;
             state = frame::wait(&mut self.frames.as_mut().expect("asked for above").waiter)?;
         }
+        self.paired = Instant::now();
         let frames = self.frames.as_mut().expect("asked for above");
         let mut step = Step([tenths(self.came, start), tenths(start, Instant::now()), 0, 0, 0,
             (state.predicted_display_period.as_nanos() / 100_000) as i32, 0]);
@@ -1001,9 +1021,15 @@ mod tests {
     fn pairs_are_held_even_only_at_about_half_rate() {
         let mut even = Even::default();
         (0..60).for_each(|n| even.shown(if n % 6 == 0 { 1 } else { 2 }));
-        assert!(even.holds(1) && !even.holds(2));
+        assert!(even.holds(1, false) && !even.holds(2, false) && even.holds(2, true));
+        let refresh = 11_111_111;
+        let mut of = |us: &[u64]| (0..96).map(|n| even.early(std::time::Duration::from_micros(us[n % us.len()]), refresh)).skip(64).filter(|&e| e).count();
+        assert_eq!(of(&[19_700]), 32, "a title that runs free");
+        assert_eq!(of(&[22_200]), 0);
+        assert_eq!(of(&[19_000, 28_000]), 0, "one behind, now and then early");
+        assert!(!even.early(std::time::Duration::ZERO, i64::MAX));
         (0..60).for_each(|_| even.shown(1));
-        assert!(!even.holds(1));
+        assert!(!even.holds(1, false) && !even.holds(2, true));
     }
 
     #[test]

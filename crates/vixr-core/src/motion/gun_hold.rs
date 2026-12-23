@@ -2,10 +2,11 @@
 // License, Copyright (c) 2026 dariulone): `rust/crates/cvr-rig/src/vrik/two_hand.rs` (the off hand turns the gun by how far
 // it went since it took hold, a pistol is held and not steered, 220 ms in and 400 ms out, the taper under half a degree) and
 // `cvr-body/src/hand_filter.rs` (`filter.rs` here). Half the cut-off with both hands: Amusingdock25/larp-roomscale-vr
-// `vr/shoot.rs smooth_dir` (GPL-3.0). Where the off hand takes hold and lets go: `two_hand_grip.rs`. Written anew.
+// `vr/shoot.rs smooth_dir` (GPL-3.0). How long each class of gun is smoothed: times read in CircuitLord's Titanfall 2 VR
+// (closed; numbers only, nothing of it is here). Where the off hand takes hold and lets go: `two_hand_grip.rs`. Written anew.
 //! The gun in the hand as it is aimed and drawn: one pose for both, steadied, and turned by the other hand.
 
-use super::filter::{FILTER_PRESETS, OneEuroPoseFilter, slerp_quat};
+use super::filter::{FILTER_PRESETS, HandFilterPreset, OneEuroPoseFilter, slerp_quat};
 use super::qmath::{dot3, quat_conj, quat_from_to, quat_mul, quat_norm, quat_rotate_vec, quat_scale};
 use super::xr::{Quat, Vec3};
 
@@ -36,6 +37,28 @@ pub struct Asked {
     pub long: bool,
     /// The wearer holds their breath: as steady as with both hands.
     pub focus: bool,
+}
+
+/// The time a gun's turn and its place are smoothed over at rest, seconds: a pistol, a long gun, one looked through.
+const HOLDS: [[f32; 2]; 3] = [[0.060, 0.040], [0.090, 0.065], [0.130, 0.090]];
+/// How much less the place is held back for every metre a second it goes, Hz: a swung gun stays in the hand.
+const PLACE_BETA: f32 = 10.0;
+/// From this enlargement on a gun is one looked through.
+const LOOKED_THROUGH: f32 = 1.5;
+
+/// The filter at rest for `asked`: harder levels take twice and four times as long.
+fn preset(asked: &Asked) -> HandFilterPreset {
+    let level = asked.level.min(FILTER_PRESETS.len() - 1);
+    if level == 0 {
+        return FILTER_PRESETS[0];
+    }
+    let class = if asked.zoom >= LOOKED_THROUGH { 2 } else { usize::from(asked.long) };
+    let harder = (1 << (level - 1)) as f32;
+    let [turn, place] = HOLDS[class].map(|s| 1.0 / (std::f32::consts::TAU * s * harder));
+    // An enlarged picture enlarges the tremor with it: then as many times slower, or the class's time if that is more.
+    let zoom = asked.zoom.clamp(1.0, 12.0);
+    let turn = if class == 2 { turn.min(FILTER_PRESETS[level].ang_cutoff / zoom) } else { turn / zoom };
+    HandFilterPreset { ang_cutoff: turn, lin_cutoff: place, lin_beta: PLACE_BETA / harder, ..FILTER_PRESETS[level] }
 }
 
 /// How fast a hand turns (degrees a second) and goes (metres a second) where it starts to be taken ahead of time, and
@@ -140,10 +163,13 @@ impl GunHold {
         let turned = self.other.turned(own);
         let q = if self.steer >= 1.0 { turned } else { mix(own, turned, self.steer) };
 
-        let mut preset = FILTER_PRESETS[asked.level.min(FILTER_PRESETS.len() - 1)];
+        let mut preset = preset(&asked);
         let zoom = asked.zoom.clamp(1.0, 12.0);
         // The donor's own filter for a held breath (0.2 Hz) is 0.8 s behind a slow pan, and its button is also the title's aim.
-        preset.ang_cutoff /= zoom * if self.other.on || asked.focus { 2.0 } else { 1.0 };
+        // The other hand braces a pistol and what is looked through. Any other long gun it already turns, from half a metre
+        // away: Titanfall 2 VR even takes a third off its time then.
+        let braced = self.other.on && (!asked.long || zoom >= LOOKED_THROUGH);
+        preset.ang_cutoff /= if braced || asked.focus { 2.0 } else { 1.0 };
         preset.ang_beta /= zoom.sqrt();
         let [x, y, z] = hands.gun.position;
         let (at, q) = self.filter.step(Vec3 { x, y, z }, quat(q), dt, preset);
@@ -262,7 +288,7 @@ mod tests {
         let [raw, left] = shaken(PLAY);
         assert!(raw > 0.4 && left < 0.08, "{raw} {left}");
         let [_, scoped] = shaken(Asked { zoom: 6.0, ..PLAY });
-        assert!(scoped < left * 0.35, "{scoped}");
+        assert!(scoped < 0.015, "{scoped}");
         let [raw, off] = shaken(Asked { level: 0, ..PLAY });
         assert!((raw - off).abs() < 0.02, "{raw} {off}");
     }
@@ -325,6 +351,24 @@ mod tests {
     }
 
     #[test]
+    fn a_place_is_smoothed_at_rest_and_follows_a_swing() {
+        for (long, most) in [(false, 0.045), (true, 0.07)] {
+            let asked = Asked { long, ..PLAY };
+            let mut hold = GunHold::new();
+            let (mut late, mut last) = (0.0f32, 0.0);
+            for i in 0..100 {
+                let t = i as f32 * DT;
+                // Two metres a second for a quarter of one.
+                let x = 2.0 * (t - 1.0).clamp(0.0, 0.25);
+                let hands = Hands { gun: Pose { position: [x, 0.0, 0.0], ..gun(0.0, 0.0) }, other: None };
+                last = hold.step(t, hands, None, asked).position[0] - x;
+                late = late.max(-last);
+            }
+            assert!(late < most && last.abs() < 1e-3, "{late} {last}");
+        }
+    }
+
+    #[test]
     fn a_pause_starts_anew() {
         let mut hold = GunHold::new();
         for i in 0..20 {
@@ -349,7 +393,8 @@ mod tests {
     #[test]
     fn a_pan_is_followed_closely() {
         let scope = Asked { zoom: 3.2, ..PLAY };
-        for (asked, late_s) in [(PLAY, 0.06), (scope, 0.16), (Asked { focus: true, ..scope }, 0.3)] {
+        let pistol = Asked { long: false, ..PLAY };
+        for (asked, late_s) in [(pistol, 0.065), (PLAY, 0.095), (scope, 0.16), (Asked { focus: true, ..scope }, 0.3)] {
             for speed in [1.0, 2.0, 5.0, 10.0, 30.0] {
                 let off = behind(asked, speed);
                 assert!(off.abs() < late_s * speed, "{off} at {speed} with {asked:?}");

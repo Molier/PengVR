@@ -19,9 +19,11 @@ Everything is off by default. What was measured is under [Checked](#checked).
 | `aim_steady` | 1 | takes the tremor out of the gun hand, 0 to 3 |
 | `aim_lock` | true | steadier the more the title zooms |
 | `scope_lens` | true | a scope's picture is a lens in the 3D world |
+| `scope_away_m` | 6 | how far away that lens hangs, always as large |
+| `barrel_rounds` | true | the player's rounds leave the drawn gun along its barrel |
 | `scope_world_hz` | 3 | how often that world is drawn again; 0 only when the head moves |
 | `aim_pitch_deg` | 0 | tilts the gun against the controller |
-| `two_handed` | false | gripping with the other hand turns a long gun and steadies a pistol |
+| `two_handed` | true | gripping with the other hand turns a long gun and steadies a pistol |
 | `wheel_by_hand` | false | with a wheel open, the gun hand moved 10 cm points at a slot |
 | `holsters` | false | gripping at hip or shoulder: short takes the gun out or away, held opens the wheel |
 | `left_handed` | false | the left hand has the gun; triggers and shoulders change sides |

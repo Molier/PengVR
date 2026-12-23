@@ -61,10 +61,10 @@ All need `controllers = true`. Without them the controllers work as [XR-INPUT.md
 | `vehicle_aim` | false | aims from a vehicle's seat as on foot, in first person: the view is the car's heading with the head on top, the gun follows the hand while one is out and the hand is not on the wheel. In a seat the title's look counts from the car, not from north; nothing is led until its camera has shown that. The right stick does not look around then |
 | `steer_deg` | 0 | in a vehicle, both grips take hold of a wheel in the air; turned this far (15 to 180) it is at full lock. One hand may let go; the stick wins when pushed. Do not bind the grips in a vehicle then |
 | `kneel` | false | going down 30 cm presses crouch, coming up to 20 cm presses it again; the title's own drop is taken out of the view, so it goes down as far as the head |
-| `sight` | false | the gun held before an eye (its sights within 5.5 cm of the eye's line) presses the title's aim until it leaves; a scope's view is a round lens in the 3D world (`scope_lens`; off: the flat panel) |
+| `sight` | true | the gun held before an eye (the eye within 5.5 cm of the line of its sights, 5 to 125 cm behind the hand) presses the title's aim until it leaves; a scope's view is a round lens in the 3D world (`scope_lens`; off: the flat panel) |
 | `steady` | false | shows pairs at an even number of the headset's refreshes, about half its rate: the hands and the world move evenly instead of two refreshes, then one |
 | `reach` | 1.0 | how much longer or shorter the character's reach is than the wearer's; the calibration sets it |
-| `reload_hand` | false | with a gun out: the other hand's grip closed at the belt (30 cm or more below the gun hand) and brought to the gun within 4 s presses X, which reloads |
+| `reload_hand` | false | with a gun out: the other hand's grip closed at the belt (30 cm or more below the gun hand) or over its own shoulder and brought to the gun within 4 s presses X, which reloads |
 | `arms_calm` | false | with `arms`: the shoulders hang under the headset, the elbows do not flip, only what is worn on a wrist goes with it: `XR-PORTS.md` |
 | `steady_view` | false | in first person on foot, the view stays over the body while the character bends and bobs: `XR-PORTS.md` |
 | `roomscale` | false | in first person on foot, a step of more than 30 cm in the room walks the character there: `XR-PORTS.md` |
