@@ -101,6 +101,9 @@ struct Hold {
     bound: Vec<Bound>,
     /// Things seen near the hand under another parent than the player, in how many poses.
     candidates: Vec<(HeldKey, Instant, u8)>,
+    /// The aiming pose's hold of every kind of gun so far, by the bones it hangs on: the title makes a new thing each time a
+    /// gun is taken out, and carried it sits 2 to 4 cm elsewhere in the hand until it is first aimed.
+    grips: Vec<((i16, i16), Binding)>,
 }
 
 /// The left hand on the gun: where the animation has it there.
@@ -681,10 +684,20 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
         if own < 0 {
             return posed.wrist.moved(&as_given);
         }
-        let mut slot = known.map(|i| hold.bound[i].binding);
+        let kind = (key.2, key.3);
+        let mut slot = match known {
+            Some(i) => Some(hold.bound[i].binding),
+            None => hold.grips.iter().find(|(k, _)| *k == kind).map(|(_, grip)| *grip),
+        };
         let learn = known.is_none_or(|i| hold.bound[i].learnt != posed.when).then(vixr_play::stands_aiming);
         let placed = Binding::place(&mut slot, &posed.wrist, bone, &as_given, learn)?;
         let now = Bound { key, seen: Instant::now(), learnt: posed.when, binding: slot? };
+        if now.binding.kept().1 {
+            match hold.grips.iter_mut().find(|(k, _)| *k == kind) {
+                Some((_, grip)) => *grip = now.binding,
+                None => hold.grips.push((kind, now.binding)),
+            }
+        }
         if let Some(i) = known {
             hold.bound[i] = now;
         } else {
