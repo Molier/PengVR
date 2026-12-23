@@ -208,8 +208,9 @@ impl EyeGate {
 /// How far the sights of a held gun are over the line of the controller, metres: a guess for all guns, for want of the
 /// drawn one's barrel.
 pub const SIGHTS_OVER_M: f32 = 0.06;
-/// How far they are over the barrel's line: a pistol's, a long gun's.
-pub const SIGHTS_OVER_BORE_M: [f32; 2] = [0.02, 0.065];
+/// How far they are over the barrel's line: a pistol's, a long gun's. Measured on one of each in the title, by the height at
+/// which front and rear sight line up.
+pub const SIGHTS_OVER_BORE_M: [f32; 2] = [0.013, 0.068];
 
 /// By how much nearer the other eye has to be than the usual one, metres: a gun raised between them is meant for that.
 /// In an owner's log 3 of 16 raises went to the other eye, each a step of the picture to the side.

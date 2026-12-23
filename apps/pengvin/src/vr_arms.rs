@@ -27,7 +27,7 @@ use vixr_core::motion::grip_target::{GripPose, WristTarget, camera_basis, grip_o
 use vixr_core::motion::qmath::{dot3, quat_mul, quat_norm, quat_rotate_vec};
 use vixr_core::motion::reacquire::Reacquire;
 use vixr_core::motion::sleeves::Sleeve;
-use vixr_core::motion::trigger_finger::{Fingers, Off};
+use vixr_core::motion::trigger_finger::{Fingers, Off, Shapes};
 use vixr_core::stereo::camera::Basis;
 
 /// `(skeleton, out, flags, remap, count, a, b)`.
@@ -183,6 +183,10 @@ struct State {
     support: Support,
     /// The index finger off the trigger: how far now, for the frame of when.
     off: (Off, f32, Option<Instant>),
+    /// The title's own hand by the kind of gun (the bones it hangs by), and since when it aims or does not.
+    shapes: Vec<((i16, i16), Shapes)>,
+    aiming: Option<(bool, Instant)>,
+    shaped: Option<(i16, i16)>,
     /// For hands that lose tracking and find it again, and when they were last asked for.
     back: [Reacquire; 2],
     asked: Option<Instant>,
@@ -592,7 +596,33 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
                 let dt = s.off.2.replace(hands.when).map_or(0.0, |at| hands.when.duration_since(at).as_secs_f32().min(0.1));
                 s.off.1 = s.off.0.step(on, dt);
             }
-            fingers.pose(&mut changes, &map, s.off.1, pull);
+            let kind = s.holds[input::RIGHT].bound.iter().find(|b| b.seen.elapsed() < HELD_LIVE).map(|b| (b.key.2, b.key.3));
+            let aims = vixr_play::stands_aiming();
+            if s.aiming.is_none_or(|(was, _)| was != aims) || kind != s.shaped {
+                (s.aiming, s.shaped) = (Some((aims, Instant::now())), kind);
+            }
+            let mut off = s.off.1;
+            if let Some(kind) = kind {
+                let n = s.shapes.iter().position(|(of, _)| *of == kind).unwrap_or_else(|| {
+                    s.shapes.truncate(15);
+                    s.shapes.insert(0, (kind, Shapes::default()));
+                    0
+                });
+                let shapes = &mut s.shapes[n].1;
+                if main && !crate::vr_shots::fired_lately() {
+                    let since = s.aiming.map_or(0.0, |(_, at)| at.elapsed().as_secs_f32());
+                    let known = shapes.both().is_some();
+                    shapes.learn(aims, since, || fingers.shape(&as_given, &map));
+                    if !known && shapes.both().is_some() {
+                        tracing::info!(?kind, "vr.arms: the title's hand on a gun is known, aiming and carrying");
+                    }
+                }
+                if let Some((on, away)) = shapes.both() {
+                    fingers.take(&mut changes, &map, on, away, off);
+                    off = 0.0;
+                }
+            }
+            fingers.pose(&mut changes, &map, off, pull);
         }
         if main {
             sized(rig, &poses, &map);
@@ -636,7 +666,10 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
     Some(moved)
 }
 
-/// The gun with its last round's kick: back along the barrel and up about the grip. The hand keeps still under it, as in
+/// From the wrist to the grip in the palm, ahead (as `arm_rig` has it) and down (by eye), metres: a kicked gun turns there.
+const PALM: [f32; 2] = [0.07, 0.02];
+
+/// The gun with its last round's kick: back along the barrel and up about the palm. The hand keeps still under it, as in
 /// Half-Life: Alyx, whose numbers it goes by, and the aim is not touched.
 fn kicked(gun: Held, aim: &WristTarget) -> Held {
     let [back_m, up_deg] = crate::vr_shots::kick();
@@ -648,9 +681,11 @@ fn kicked(gun: Held, aim: &WristTarget) -> Held {
     let right = quat_rotate_vec(&aim.rotation, &[0.0, 0.0, 1.0]);
     let up = [right[0] * sin, right[1] * sin, right[2] * sin, cos];
     let ahead = quat_rotate_vec(&aim.rotation, &[1.0, 0.0, 0.0]);
-    let from: [f32; 3] = std::array::from_fn(|i| gun.at[i] - aim.wrist[i]);
+    let above = quat_rotate_vec(&aim.rotation, &[0.0, 1.0, 0.0]);
+    let palm: [f32; 3] = std::array::from_fn(|i| aim.wrist[i] + ahead[i] * PALM[0] - above[i] * PALM[1]);
+    let from: [f32; 3] = std::array::from_fn(|i| gun.at[i] - palm[i]);
     let turned = quat_rotate_vec(&up, &from);
-    Held { axes: gun.axes.map(|axis| quat_rotate_vec(&up, &axis)), at: std::array::from_fn(|i| aim.wrist[i] + turned[i] - ahead[i] * back_m) }
+    Held { axes: gun.axes.map(|axis| quat_rotate_vec(&up, &axis)), at: std::array::from_fn(|i| palm[i] + turned[i] - ahead[i] * back_m) }
 }
 
 /// Where a thing attached to the player's moved hand is drawn, for the matrix the title gave it.
