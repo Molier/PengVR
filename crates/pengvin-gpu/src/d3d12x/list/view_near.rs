@@ -5,6 +5,8 @@
 //! its instance (table 1, first buffer, +0x30) names a place in the bone buffer that holds one of the player's palettes.
 //! `hide`: those draws are left out, so the picture shows what the rule takes. `again`: they are drawn a second time in
 //! place, for what the other eye's own near layer would cost. A second word, `gun`, `body` or `palette`, follows that one only.
+//! `car`: draws whose world matrix has its origin within `CAR` metres of the camera (they are camera-relative): the vehicle
+//! the player sits in, and whatever else stands that close.
 //! Empty or gone: off.
 
 use std::sync::RwLock;
@@ -18,6 +20,7 @@ const HIDE: u8 = 1;
 const AGAIN: u8 = 2;
 const SCANNED: usize = 512;
 const KEPT: usize = 8;
+const CAR: f32 = 2.0;
 
 type Rows = [[f32; 3]; 3];
 
@@ -102,6 +105,15 @@ pub(super) fn follow(name: &str, bytes: &[u8]) {
     }
 }
 
+/// How far from the camera the origin of the rigid 4x4 matrix at the start is; `None` when it is no such matrix or stands at zero.
+fn origin(bytes: &[u8]) -> Option<f32> {
+    let m = rows(bytes)?;
+    let word = |i: usize| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+    let square = (0..3).all(|a| (0..a).all(|b| (0..3).map(|k| m[a][k] * m[b][k]).sum::<f32>().abs() < 1e-3));
+    let place = [12, 13, 14].map(word).iter().map(|v| v * v).sum::<f32>().sqrt();
+    (square && [3, 7, 11].map(word) == [0.0; 3] && word(15) == 1.0 && place > 1e-3).then_some(place)
+}
+
 fn holds(bytes: &[u8], things: &[Rows]) -> bool {
     let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
     bytes.len() >= 48 && (0..=bytes.len() - 48).step_by(16).filter_map(|at| rows(&bytes[at..])).any(|m| {
@@ -149,7 +161,14 @@ impl CommandList {
             let len = bytes.min(SCANNED as u64) as usize & !15;
             len >= 48 && crumbs::peek(base, &mut raw[..len]) && holds(&raw[..len], &things)
         });
-        let near = turned || self.near_bones(&buffers);
+        let near = if *ONLY.read().unwrap_or_else(|e| e.into_inner()) == "car" {
+            buffers.iter().filter(|b| b.0 == 1 && b.3 >= 64).any(|&(_, _, base, _)| {
+                let mut raw = [0; 64];
+                crumbs::peek(base, &mut raw) && origin(&raw).is_some_and(|d| d < CAR)
+            })
+        } else {
+            turned || self.near_bones(&buffers)
+        };
         if !near {
             return 1;
         }
@@ -190,6 +209,13 @@ mod tests {
         let other = bytes([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4]]);
         assert!(holds(&[vec![0; 32], twice].concat(), &things) && holds(&turned, &things));
         assert!(!holds(&other, &things) && !holds(&[0; 40], &things));
+    }
+
+    #[test]
+    fn a_vehicle_is_a_rigid_matrix_with_its_origin_near_the_camera() {
+        let at = |x: f32, w: f32| bytes([[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.3, -0.4, w]]);
+        assert!((origin(&at(1.2, 1.0)).unwrap() - 1.3).abs() < 1e-5);
+        assert_eq!((origin(&at(1.2, 0.0)), origin(&bytes([[1.0; 4]; 4]))), (None, None));
     }
 
     #[test]
