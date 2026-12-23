@@ -99,6 +99,8 @@ struct State {
     long: bool,
     /// How many times larger than play the title draws what is aimed at.
     zoom: f32,
+    /// The drawn gun's barrel: when, the head it is told from, the muzzle from that, the way.
+    bore: Option<(Instant, [f32; 3], [f32; 3], [f32; 3])>,
     /// Whether the gun hand is seen to hold something; `armed` also says yes to empty hands.
     holds: Option<bool>,
     motors: [f32; 2],
@@ -460,6 +462,12 @@ pub fn long_gun(long: bool) {
     state(|s| s.long = long);
 }
 
+/// The drawn gun's barrel: `from` its muzzle to `head` (the room's metres, from the recentred origin) and `way` along it,
+/// both in the room's axes and the title's metres.
+pub fn bore(head: [f32; 3], from: [f32; 3], way: [f32; 3]) {
+    state(|s| s.bore = Some((Instant::now(), head, from, way)));
+}
+
 /// The title gave its play camera this vertical view angle (degrees), before ours went over it.
 pub fn drawn_angle(vfov_deg: f32) {
     /// First-person play's own, seen in every run.
@@ -518,7 +526,13 @@ pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
             };
             // The same direction and place, in the room's metres.
             let fit = fit();
-            overlay::aim([wrap(camera[0] - body), camera[1]], fit.into_room(s.eye), overlay::reach().unwrap_or(AIM_DIST_M) * fit.world_scale, mark);
+            let reach = overlay::reach().unwrap_or(AIM_DIST_M);
+            let line = s.bore.filter(|(at, ..)| at.elapsed() < LIVE && play.barrel_rounds && s.zoom < 1.5);
+            match line.and_then(|(_, head, from, way)| Some((head, steer::angles(steer::along(from, way, reach)?)?))) {
+                // Where the rounds go: they leave the drawn muzzle, and the title's own aim meets their line at one distance only.
+                Some((head, look)) => overlay::aim(look, head, reach * fit.world_scale, mark),
+                None => overlay::aim([wrap(camera[0] - body), camera[1]], fit.into_room(s.eye), reach * fit.world_scale, mark),
+            }
         } else {
             overlay::no_aim();
         }

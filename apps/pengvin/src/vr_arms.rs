@@ -76,6 +76,8 @@ struct Hands {
     targets: [Option<WristTarget>; 2],
     /// The left one before it was put on the gun's line, while its grip is held for the gun.
     support: Option<WristTarget>,
+    /// The heading, the place and the head (room, metres) the picture is drawn from.
+    from: (Basis, [f32; 4], [f32; 3]),
 }
 
 struct Posed {
@@ -167,6 +169,8 @@ struct State {
     /// The same of the pose that was drawn last, which `wrists` are of.
     drawn_under: [f32; 3],
     found: Option<Found>,
+    /// What was drawn in the right hand lately, before its kick: the thing, its key, its matrix.
+    drawn: Vec<(usize, HeldKey, Matrix, Instant)>,
     wrists: [Option<Posed>; 2],
     holds: [Hold; 2],
     /// Things near a hand that stayed where the title has them, told once each.
@@ -183,6 +187,12 @@ impl State {
     /// The thing in the right hand, when one was drawn there lately.
     fn gun(&self) -> Option<Binding> {
         self.holds[input::RIGHT].bound.iter().find(|b| b.seen.elapsed() < HELD_LIVE).map(|b| b.binding)
+    }
+
+    /// As what the hand is turned for was drawn last.
+    fn gun_drawn(&self) -> Option<&(usize, HeldKey, Matrix, Instant)> {
+        let key = self.holds[input::RIGHT].bound.iter().find(|b| b.seen.elapsed() < HELD_LIVE)?.key;
+        self.drawn.iter().find(|(_, of, ..)| *of == key)
     }
 
     /// The wrists' targets with the gun's grip in the right controller, its barrel along it, and the left hand where
@@ -435,7 +445,7 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample, gun: bool) -> Op
         };
         grip_target(base, &rows(&body), between(body[3], place), [0.0; 3], &grip)
     });
-    Some(Hands { when: Instant::now(), player, instance, body, targets, support: None })
+    Some(Hands { when: Instant::now(), player, instance, body, targets, support: None, from: (*base, place, seen.recentred.position) })
 }
 
 /// How far the bone of the grip is from the wrist, and the left hand's share on the gun, for the log.
@@ -682,7 +692,7 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
             }
         }
         if own < 0 {
-            return posed.wrist.moved(&as_given);
+            return posed.wrist.moved(&as_given).map(|moved| (moved, None));
         }
         let kind = (key.2, key.3);
         let mut slot = match known {
@@ -706,10 +716,10 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
             hold.bound.truncate(8);
             tracing::info!(side, bone, own, things = hold.bound.len(), direct = parent == owner, ours, "vr.arms: a held thing goes with the hand");
         }
-        Some(if side == input::RIGHT { kicked(placed, hands.targets[side].as_ref()?) } else { placed })
+        Some(if side == input::RIGHT { (kicked(placed, hands.targets[side].as_ref()?), Some(placed)) } else { (placed, None) })
     });
-    let placed = placed.or_else(|| (ours && under != [0.0; 3]).then_some(as_given));
-    let Some(placed) = placed else {
+    let placed = placed.or_else(|| (ours && under != [0.0; 3]).then_some((as_given, None)));
+    let Some((placed, still)) = placed else {
         HELD_LEFT.fetch_add(1, Ordering::Relaxed);
         state(|s| {
             let near = s.wrists.each_ref().map(|w| w.as_ref().map_or(9.0, |w| w.wrist.from_animation(as_given.at)));
@@ -723,15 +733,51 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
         return None;
     };
     HELD_MOVED.fetch_add(1, Ordering::Relaxed);
-    let mut to = *given;
-    for (row, axis) in to.iter_mut().zip(placed.axes) {
-        row[..3].copy_from_slice(&out_of(&axes, axis));
+    let world = |placed: Held| {
+        let mut to = *given;
+        for (row, axis) in to.iter_mut().zip(placed.axes) {
+            row[..3].copy_from_slice(&out_of(&axes, axis));
+        }
+        let by = out_of(&axes, std::array::from_fn(|i| placed.at[i] - at[i]));
+        for (at, by) in to[3].iter_mut().zip(by) {
+            *at += by;
+        }
+        to
+    };
+    if let Some(still) = still {
+        let gun = world(still);
+        state(|s| {
+            s.drawn.retain(|(thing, .., at)| *thing != entity && at.elapsed() < HELD_LIVE);
+            s.drawn.push((entity, key, gun, Instant::now()));
+        });
+        if entity == state(|s| s.gun_drawn().map_or(0, |(thing, ..)| *thing)) {
+            bore(&hands, &gun);
+        }
     }
-    let by = out_of(&axes, std::array::from_fn(|i| placed.at[i] - at[i]));
-    for (at, by) in to[3].iter_mut().zip(by) {
-        *at += by;
-    }
-    Some(to)
+    Some(world(placed))
+}
+
+/// Tells who shows the mark which line the drawn barrel has, from the head, in the room's axes.
+fn bore(hands: &Hands, gun: &Matrix) {
+    let (base, place, head) = &hands.from;
+    let room = |v: [f32; 3]| {
+        let [right, ahead, up] = [0, 1, 2].map(|i| dot3(&base[i], &v));
+        [right, up, -ahead]
+    };
+    let muzzle = crate::vr_shots::muzzle();
+    let off = between(*place, gun[3]);
+    let from = std::array::from_fn(|i| off[i] + (0..3).map(|k| gun[k][i] * muzzle[k]).sum::<f32>());
+    vixr_play::bore(*head, room(from), room(xyz(gun[0])));
+}
+
+/// The matrix the gun `thing` is drawn with in the right hand, before its kick, and whether it is that very thing: a
+/// weapon can be drawn as more than one.
+pub fn drawn_gun(thing: usize) -> Option<(Matrix, bool)> {
+    state(|s| {
+        let live = |at: &Instant| at.elapsed() < Duration::from_millis(150);
+        let itself = s.drawn.iter().find(|(is, .., at)| *is == thing && live(at)).map(|(_, _, m, _)| (*m, true));
+        itself.or_else(|| s.gun_drawn().filter(|(.., at)| live(at)).map(|(_, _, m, _)| (*m, false)))
+    })
 }
 
 type Build = unsafe extern "win64" fn(usize, usize, u32, usize, u16, u8, u8) -> usize;
@@ -889,7 +935,8 @@ mod tests {
             assert!(title_read::write(player_at + BODY_AT, &raw));
         };
         stand(&body);
-        let hands = Hands { when: Instant::now(), player: player_at, instance, body, targets: [ahead(-0.1), ahead(0.1)], support: None };
+        let hands = Hands { when: Instant::now(), player: player_at, instance, body, targets: [ahead(-0.1), ahead(0.1)], support: None,
+            from: ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 4], [0.0; 3]) };
         state(|s| s.hands = Some(hands));
         assert!(move_arms(at, instance + 0x268).is_none(), "no hands are out yet");
         INSTANCE.store(instance, Ordering::Release);
@@ -936,6 +983,7 @@ mod tests {
             assert!((got - want).abs() < 2e-3, "{to:?}");
         }
         assert!((to[0][1] - 1.0).abs() < 1e-3, "the barrel is along the hand: {to:?}");
+        assert!(drawn_gun(gun.as_ptr() as usize).is_some_and(|(m, itself)| itself && m == to) && drawn_gun(1).is_some_and(|(_, itself)| !itself));
         // The body has made its next step, and the gun with it, before there is a camera for it.
         let mut walked = body;
         walked[3][1] = 0.055;

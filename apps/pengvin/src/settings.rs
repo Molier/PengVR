@@ -1240,6 +1240,9 @@ pengvin_core::section! {
         #[title = "Scope as a lens"]
         #[help = "Looking through a scope, its picture is a round lens on the line of aim and the world stays 3D around it. Off: the picture on the flat panel. Needs pacing by the title."]
         pub scope_lens: bool = true,
+        #[title = "Rounds along the barrel"]
+        #[help = "With arms: your own rounds leave the drawn gun's muzzle and go where its barrel points, near things included, and no aim assist bends them. Off: they go to the point 12 m ahead the title aims at."]
+        pub barrel_rounds: bool = true,
         #[title = "World around the scope (a second)"]
         #[help = "How often the world around the lens is drawn again; between, it stands still. More makes the lens itself less smooth. 0: only when the head moves."]
         pub scope_world_hz: f32 = 3.0,
@@ -2299,6 +2302,7 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             aim_steady: s.vr.aim_steady,
             aim_lock: s.vr.aim_lock,
             scope_lens: s.vr.scope_lens,
+            barrel_rounds: s.vr.barrel_rounds,
             scope_world_hz: s.vr.scope_world_hz,
             two_handed: s.vr.two_handed,
             holsters: s.vr.holsters,
