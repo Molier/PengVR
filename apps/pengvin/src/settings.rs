@@ -1299,6 +1299,12 @@ pengvin_core::section! {
         #[title = "Eye picture size"]
         #[help = "The eyes' pictures' width and height against what the headset asks for, 0.5 to 1. Less costs less, and shows less once it is coarser than the output."]
         pub eye_scale: f32 = 1.0,
+        #[title = "View height (degrees)"]
+        #[help = "How much of the headset's height is drawn. The title draws the same number of pixels, so a lower view is sharper everywhere, with a dark soft edge above and below. 0 draws all the headset asks for, about 110."]
+        pub view_deg: f32 = 0.0,
+        #[title = "Steam Frame lenses on a simulated headset (test)"]
+        #[help = "For tests without a headset: the eyes' angles and picture size of a Steam Frame, whatever the runtime says. Wrong in any real headset."]
+        pub test_lens: bool = false,
         #[title = "Headset pacing"]
         #[help = "refresh runs the headset's frames on a thread of their own at its refresh rate, showing the newest pair, so that the title never waits for the headset. title makes every present of the title a frame of the headset."]
         pub pacing: pengvin_loader::stereo::Pacing = pengvin_loader::stereo::Pacing::Title,
@@ -2290,6 +2296,8 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
         },
         lens_mask: s.vr.lens_mask,
         eye_scale: s.vr.eye_scale,
+        view_deg: s.vr.view_deg,
+        test_lens: s.vr.test_lens,
         pacing: s.vr.pacing,
         steady: s.vr.steady,
         vr_trace: s.vr.frame_trace,

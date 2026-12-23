@@ -194,6 +194,35 @@ fn cover(rays: &[[f32; 2]], aspect: f32, margin_deg: f32, may_pitch: bool) -> Op
     (vfov_deg > 0.0).then(|| Cover { vfov_deg: vfov_deg.clamp(VFOV_DEG[0], VFOV_DEG[1]), pitch_deg: pitch.to_degrees() })
 }
 
+/// The eyes cut to a view `view_deg` high around their middle, and as wide as a picture of `aspect` that high: a title
+/// that draws less of the outside draws more pixels a degree of the rest. The idea is OpenXR-Toolkit's field of view
+/// override. Not between 40 and 130 degrees: all of the eyes.
+pub fn trimmed(eyes: [[f32; 4]; 2], aspect: f32, view_deg: f32) -> [[f32; 4]; 2] {
+    if !(40.0..130.0).contains(&view_deg) || !(aspect.is_finite() && aspect > 0.0) {
+        return eyes;
+    }
+    let half = (view_deg * 0.5).to_radians();
+    let side = aspect * half.tan();
+    eyes.map(|[left, right, up, down]| {
+        let middle = (up.atan() + down.atan()) * 0.5;
+        [left.max(-side), right.min(side), up.min((middle + half).tan()), down.max((middle - half).tan())]
+    })
+}
+
+/// How large an eye's picture is when it shows `trimmed` of `eye`: as many pixels as before, and as fine both ways.
+pub fn trimmed_size(size: [u32; 2], eye: [f32; 4], trimmed: [f32; 4], most: u32) -> [u32; 2] {
+    let of = |[left, right, up, down]: [f32; 4]| [right - left, up - down];
+    let (all, shown) = (of(eye), of(trimmed));
+    let share = [0, 1].map(|i| shown[i] / all[i]);
+    if !share.iter().all(|s| (0.1..=1.0).contains(s)) || share == [1.0; 2] {
+        return size;
+    }
+    let finer = 1.0 / (share[0] * share[1]).sqrt();
+    let whole = [0, 1].map(|i| size[i] as f32 * share[i] * finer);
+    let fits = (most as f32 / whole[0].max(whole[1])).min(1.0);
+    whole.map(|n| ((n * fits / 4.0).round() as u32 * 4).max(4))
+}
+
 /// The head's orientation for a camera pitched up from it by `pitch_deg`.
 pub fn pitched(head: [f32; 4], pitch_deg: f32) -> [f32; 4] {
     let (sin, cos) = (pitch_deg.to_radians() * 0.5).sin_cos();
@@ -231,6 +260,27 @@ mod tests {
     fn camera(heading: f32, pitch: f32, roll: f32) -> Basis {
         let q = qmul(qmul(turn([0.0, 1.0, 0.0], heading), turn([1.0, 0.0, 0.0], pitch)), turn([0.0, 0.0, 1.0], roll));
         compose(&LEVEL, q, [0.0; 3]).0
+    }
+
+    /// A Steam Frame's, from its runs.
+    const FRAME: [[f32; 4]; 2] = [[-1.672, 1.208, 1.1767, -1.7258], [-1.208, 1.672, 1.1767, -1.7258]];
+
+    #[test]
+    fn a_lower_view_is_drawn_finer_with_the_same_pixels() {
+        assert_eq!(trimmed(FRAME, 1.5, 0.0), FRAME);
+        let eyes = trimmed(FRAME, 1.5, 90.0);
+        let [left, right, up, down] = eyes[0];
+        assert!((up.atan() - down.atan()).to_degrees() - 90.0 < 1e-3 && left == -1.5 && right == 1.208);
+        // The middle stays, so the camera's pitch does.
+        let whole = cover_eyes(&FRAME, 1.5, 0.064, 1.0, true).unwrap();
+        assert!((whole.vfov_deg - 111.55).abs() < 0.1, "{whole:?}");
+        assert!((cover_eyes(&eyes, 1.5, 0.064, 1.0, true).unwrap().pitch_deg - whole.pitch_deg).abs() < 1e-3);
+        let size = trimmed_size([3036; 2], FRAME[0], eyes[0], 3840);
+        assert!((size[0] * size[1]).abs_diff(3036 * 3036) < 40_000, "{size:?}");
+        let fine = [size[0] as f32 / (right - left), size[1] as f32 / (up - down)];
+        assert!((fine[0] / fine[1] - 1.0).abs() < 0.01 && fine[0] > 1.2 * 3036.0 / 2.88, "{size:?}");
+        assert_eq!(trimmed_size([3036; 2], FRAME[0], FRAME[0], 3840), [3036; 2]);
+        assert!(trimmed_size([3036; 2], FRAME[0], eyes[0], 3072)[0] <= 3072);
     }
 
     #[test]

@@ -3975,7 +3975,7 @@ unsafe extern "win64" fn hk_populate_for_tab(items: usize, tab_id_ptr: *const u3
                     push_listed(base, body, key);
                 }
                 let picture = get_sec(items, &SectionKey { hash: H_SEC_VR_PICTURE, sort_order: 105 });
-                for key in ["vr.inset", "vr.inset_deg", "vr.inset_density", "vr.inset_blend_deg", "vr.inset_gaze", "vr.inset_compare_s"] {
+                for key in ["vr.view_deg", "vr.inset", "vr.inset_deg", "vr.inset_density", "vr.inset_blend_deg", "vr.inset_gaze", "vr.inset_compare_s"] {
                     push_listed(base, picture, key);
                 }
                 let hands = get_sec(items, &SectionKey { hash: H_SEC_VR_HANDS, sort_order: 100 });

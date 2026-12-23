@@ -122,8 +122,14 @@ fn eyes_apart(s: &pengvin_loader::settings::Settings) -> f32 {
     scale_ipd(ipd_mm / 1000.0, s.world_scale)
 }
 
-/// The view the title's cameras get for the headset; `None` leaves them the title's.
+/// The view the title's cameras get for the headset, no higher than `[vr] view_deg`; `None` leaves them the title's.
 fn cover() -> Option<Cover> {
+    let most = settings().view_deg;
+    let limit = |vfov: f32| if (40.0..130.0).contains(&most) { vfov.min(most) } else { vfov };
+    whole().map(|cover| Cover { vfov_deg: limit(cover.vfov_deg), ..cover })
+}
+
+fn whole() -> Option<Cover> {
     let s = settings();
     if !s.openxr || s.camera_fov == CameraFov::Title {
         return None;
