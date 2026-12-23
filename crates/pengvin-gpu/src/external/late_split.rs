@@ -40,6 +40,10 @@ const EDGE: u32 = 32;
 const LENS: u32 = 64;
 const PANEL_UI: u32 = 128;
 const UI_SRGB_VIEW: u32 = 256;
+/// `[vr] edge_fill`, and the sides of the eye's picture that end before the lens does.
+const EDGE_FILL: u32 = 512;
+const DARK_LEFT: u32 = 1024;
+const DARK_RIGHT: u32 = 2048;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -391,6 +395,12 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     if !screen && warp.eye.is_some() && pengvin_loader::settings::settings().view_deg > 0.0 {
         push.mark |= EDGE;
     }
+    if let Some(eye) = warp.eye.as_ref().filter(|_| !screen) {
+        let cfg = pengvin_loader::settings::settings();
+        if cfg.edge_fill && xr::newer() {
+            push.mark |= EDGE_FILL | dark_sides(warp.target.tangents, source, cfg.view_deg.min(eye.values.fov.to_degrees()));
+        }
+    }
     if warp.target.lens {
         push.mark |= LENS;
     }
@@ -420,6 +430,12 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+/// The sides at which a view `view_deg` high and of `source`'s shape cuts the eye, which go dark softly.
+fn dark_sides([left, right, ..]: [f32; 4], source: [u32; 2], view_deg: f32) -> u32 {
+    let side = 0.98 * (view_deg.to_radians() * 0.5).tan() * source[0] as f32 / source[1].max(1) as f32;
+    if left <= -side { DARK_LEFT } else { 0 } | if right >= side { DARK_RIGHT } else { 0 }
 }
 
 /// The background plate of a frame, from the one before.
@@ -808,6 +824,14 @@ mod tests {
 
     fn p() -> Projection {
         projection_from(0.1, 10000.0, 60f32.to_radians(), 1.0, FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE)
+    }
+
+    #[test]
+    fn only_a_side_the_view_cuts_goes_dark() {
+        // The left eye of a Steam Frame cut to a view of 90 degrees and 3:2: its nose side ends with the lens.
+        assert_eq!(dark_sides([-1.5, 1.205, 0.833, -1.2], [3072, 2048], 90.0), DARK_LEFT);
+        assert_eq!(dark_sides([-1.2, 1.5, 0.833, -1.2], [3072, 2048], 90.0), DARK_RIGHT);
+        assert_eq!(dark_sides([-1.2, 1.2, 1.0, -1.0], [3072, 2048], 90.0), 0);
     }
 
     #[test]

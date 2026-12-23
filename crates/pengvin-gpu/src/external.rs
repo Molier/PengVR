@@ -11,6 +11,7 @@ use crate::vk::ffi::*;
 
 pub mod camera;
 pub mod capture;
+mod clean;
 mod e5b9;
 pub mod late_split;
 pub mod inset;
@@ -206,6 +207,12 @@ fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<Nat
     if let Some(img) = own.iter().find(|i| i.desc.width == width && i.desc.height == height && i.desc.dxgi_format == format) {
         return Some(img.clone());
     }
+    let img = new_image(width, height, format, what)?;
+    own.push(img.clone());
+    Some(img)
+}
+
+fn new_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<NativeImage>> {
     let desc = crate::resource::ResourceDesc {
         dimension: 3,
         alignment: 0,
@@ -222,7 +229,6 @@ fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<Nat
     let (img, _) = backend::get()?.create_native_image(&desc, None, false)?;
     sync::init_image(img.clone());
     tracing::info!(width, height, format, "upscaler: an image of our own, {what}");
-    own.push(img.clone());
     Some(img)
 }
 
@@ -352,6 +358,11 @@ pub fn upscale(
     };
     let output = image(&written, ffx, FFX_USAGE_UAV);
     list::record_foreign(list.cast::<crate::object::Object>() as This, |cmd| {
+        let color = clean::record(cmd, &color_source, &color).unwrap_or_else(|why| {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(why, "vr.clean_colour: none"));
+            None
+        }).unwrap_or(color);
         let args = Upscale {
             cmd,
             color,

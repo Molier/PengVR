@@ -60,6 +60,10 @@ const float EDGE_SHARE = 0.025; // of the picture's height
 const uint LENS = 64u;
 const uint PANEL_UI = 128u;
 const uint UI_SRGB_VIEW = 256u;
+const uint EDGE_FILL = 512u; // past the picture's end it is shown mirrored, and the soft edge stays with the eye
+const uint DARK_LEFT = 1024u;
+const uint DARK_RIGHT = 2048u;
+const float FILL_SHARE = 0.25; // of the picture, at most
 const float STEP = 1.0;
 const int SLIVER = 3;
 const float SPREAD = 0.75;
@@ -473,10 +477,22 @@ vec3 linear_colour(vec3 c) {
 }
 
 // Where in the source an output pixel looks, and its weight: not positive behind the camera, or beside it.
-vec3 look(vec2 p) {
+vec3 look_past(vec2 p) {
     vec4 at = vec4(p, 1.0, 0.0);
     vec3 seen = vec3(dot(pc.to_source[0], at), dot(pc.to_source[1], at), dot(pc.to_source[2], at));
     return seen.z > 1e-4 ? vec3(seen.xy / seen.z, seen.z) : vec3(-1.0, -1.0, 0.0);
+}
+
+// The same, from past the picture's end back into it.
+vec2 folded(vec2 at) {
+    vec2 size = vec2(SOURCE_SIZE);
+    vec2 past = max(-at, at - size) / size;
+    return (pc.mark & EDGE_FILL) != 0u && max(past.x, past.y) < FILL_SHARE ? size - abs(size - abs(at)) : at;
+}
+
+vec3 look(vec2 p) {
+    vec3 seen = look_past(p);
+    return seen.z > 0.0 ? vec3(folded(seen.xy), seen.z) : seen;
 }
 
 // A texel matters to a pixel only if its shift takes it there. The group reads the rows and columns its
@@ -486,18 +502,27 @@ vec3 look(vec2 p) {
 // The second time round, with the reach known, it looks whether the shifts within it differ at all.
 void find_reach(vec2 scale, bool again) {
     uint most = uint(ceil(float(pc.max_px) * to_depth)) + 2 + SLIVER;
-    vec2 low = vec2(1e30), high = vec2(-1e30);
+    vec2 low = vec2(1e30), high = vec2(-1e30), first = low, last = high;
     bool whole = pc.transfer != 0u;
     for (int n = 0; n < 4; ++n) {
         vec2 corner = vec2((gl_WorkGroupID.xy + FIRST) * gl_WorkGroupSize.xy) + 0.5 + 7.0 * vec2(n & 1, n >> 1);
         vec3 seen = look(corner);
         whole = whole && seen.z > 0.0;
         vec2 at = seen.xy / scale + pc.jitter;
+        vec2 straight = look_past(corner).xy;
+        first = min(first, straight);
+        last = max(last, straight);
         low = min(low, at);
         high = max(high, at);
     }
     uint found = 0u;
     vec2 size = vec2(DEPTH_SIZE);
+    if ((pc.mark & EDGE_FILL) != 0u) {
+        // Over a fold the corners do not hold the pixels between them.
+        vec2 end = vec2(SOURCE_SIZE);
+        low = mix(low, min(low, vec2(0.0)), lessThan(first * last, vec2(0.0)));
+        high = mix(high, max(high, size), lessThan((first - end) * (last - end), vec2(0.0)));
+    }
     if (!whole) {
         // Not known to be even.
         found = most;
@@ -602,17 +627,26 @@ void main() {
     float sigma = pc.sigma;
     if (pc.transfer != 0u) {
         vec3 seen = look(ray);
+        // The steps below are those of the ray before it is folded.
+        vec2 straight = (pc.mark & EDGE_FILL) != 0u ? look_past(ray).xy : seen.xy;
         ray = seen.xy;
         if (any(lessThan(ray, vec2(0.0))) || any(greaterThanEqual(ray, source))) {
             imageStore(dst, p, vec4(0.0, 0.0, 0.0, 1.0));
             return;
         }
-        if ((pc.mark & EDGE) != 0u) {
+        if ((pc.mark & (EDGE | EDGE_FILL)) == (EDGE | EDGE_FILL)) {
+            vec2 to_end = min(vec2(p) + 0.5, vec2(OUT_SIZE) - vec2(p) - 0.5);
+            if (2 * p.x < int(OUT_SIZE.x) ? (pc.mark & DARK_LEFT) == 0u : (pc.mark & DARK_RIGHT) == 0u) {
+                to_end.x = 1e6;
+            }
+            vec2 deep = to_end / (EDGE_SHARE * float(OUT_SIZE.y));
+            light = smoothstep(0.0, 1.0, deep.x) * smoothstep(0.0, 1.0, deep.y);
+        } else if ((pc.mark & EDGE) != 0u) {
             vec2 deep = min(ray, source - ray) / (EDGE_SHARE * source.y);
             light = smoothstep(0.0, 1.0, deep.x) * smoothstep(0.0, 1.0, deep.y);
         }
-        vec2 dx = (vec2(pc.to_source[0].x, pc.to_source[1].x) - ray * pc.to_source[2].x) / seen.z;
-        vec2 dy = (vec2(pc.to_source[0].y, pc.to_source[1].y) - ray * pc.to_source[2].y) / seen.z;
+        vec2 dx = (vec2(pc.to_source[0].x, pc.to_source[1].x) - straight * pc.to_source[2].x) / seen.z;
+        vec2 dy = (vec2(pc.to_source[0].y, pc.to_source[1].y) - straight * pc.to_source[2].y) / seen.z;
         span = abs(dx) + abs(dy);
     } else if ((pc.mark & SBS) != 0u) {
         int half_width = int(OUT_SIZE.x) / 2;

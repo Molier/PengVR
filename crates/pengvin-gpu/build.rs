@@ -288,6 +288,7 @@ fn builtins(jobs: &mut Vec<Job<'static>>) {
         ("external", "plate"),
         ("external", "inset_motion"),
         ("external", "inset_post"),
+        ("external", "clean"),
         ("external", "hit"),
         ("external", "materials"),
         ("external", "layers"),

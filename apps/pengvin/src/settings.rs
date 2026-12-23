@@ -1357,8 +1357,8 @@ pengvin_core::section! {
         #[help = "With openxr on, eyes makes the title draw as wide as both eyes see, and the output's shape decides the height; whole draws all they see, best with head_pose on and a 3:2 output; lens leaves out the corners the lenses hide, for an output 1.25 times as wide as high. With title the picture is a small window."]
         pub camera_fov: pengvin_loader::stereo::CameraFov = pengvin_loader::stereo::CameraFov::Title,
         #[title = "Camera margin (degrees)"]
-        #[help = "Drawn beyond what the eyes see on each side, for the head turning while a frame is made. Used with camera_fov eyes, whole and lens."]
-        pub camera_margin_deg: f32 = 3.0,
+        #[help = "Drawn beyond what the eyes see on each side, for the head turning while a frame is made: it takes sharpness from the rest. With edge_fill the edge is never black without it. Used with camera_fov eyes, whole and lens."]
+        pub camera_margin_deg: f32 = 0.0,
         #[title = "Head on the camera"]
         #[help = "With openxr on and late_split sbs, turns (rotation) or turns and moves (full) the title's camera with the head. Aiming stays with the title's own camera."]
         pub head_pose: pengvin_loader::stereo::HeadPose = pengvin_loader::stereo::HeadPose::Off,
@@ -1526,6 +1526,18 @@ pengvin_core::section! {
         #[title = "Compare the eye pictures (seconds)"]
         #[help = "Shows the size SteamVR asks for and the sharper pictures in turn, this many seconds each, to see the difference. 0 keeps the sharper ones."]
         pub eye_compare_s: f32 = 0.0,
+        #[title = "Clean colours for the upscaler"]
+        #[help = "Takes broken values out of the title's picture before it is upscaled; the log counts them."]
+        pub clean_colour: bool = true,
+        #[title = "Calm sparks (times)"]
+        #[help = "With clean_colour: a single pixel this many times brighter than all round it is held to that, so that sunlit leaves glitter less. 0 leaves them."]
+        pub spark_limit: f32 = 0.0,
+        #[title = "Fill the edge in turns"]
+        #[help = "Where the head turned past what was drawn, shows the edge of the picture mirrored in place of black."]
+        pub edge_fill: bool = true,
+        #[title = "Compare clean and edge (seconds)"]
+        #[help = "Shows the picture with clean_colour and edge_fill and without them in turn, this many seconds each. 0 is always with them."]
+        pub picture_compare_s: f32 = 0.0,
         #[title = "View height (degrees)"]
         #[help = "How much of the headset's height is drawn. The title draws the same number of pixels, so a lower view is sharper everywhere, with a dark soft edge above and below; smaller is sharper. 0 draws all the headset asks for, about 110."]
         pub view_deg: f32 = 90.0,
@@ -2658,6 +2670,10 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         view_deg: s.vr.view_deg,
         eye_density: s.vr.eye_density,
         eye_compare_s: s.vr.eye_compare_s,
+        clean_colour: s.vr.clean_colour,
+        spark_limit: s.vr.spark_limit,
+        edge_fill: s.vr.edge_fill,
+        picture_compare_s: s.vr.picture_compare_s,
         test_lens: s.vr.test_lens,
         pacing: s.vr.pacing,
         steady: s.vr.steady,

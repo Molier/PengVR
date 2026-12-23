@@ -544,6 +544,12 @@ fn copy(ctx: &VkContext, cmd: VkCommandBuffer, from: VkImage, target: &Target) {
     barrier(ctx, cmd, &[layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)]);
 }
 
+/// Whether the picture has its newer parts now (`[vr] picture_compare_s`).
+pub fn newer() -> bool {
+    static TURN: AtomicU64 = AtomicU64::new(u64::MAX);
+    in_turn(pengvin_loader::settings::settings().picture_compare_s, &TURN, "vr.picture: compared")
+}
+
 /// Whether the inset is shown now: always, or every other `seconds` to compare.
 fn in_turn(seconds: f32, shown: &AtomicU64, what: &str) -> bool {
     if !(seconds > 0.0) {

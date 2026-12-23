@@ -53,6 +53,10 @@ pub struct Settings {
     pub view_deg: f32,
     pub eye_density: f32,
     pub eye_compare_s: f32,
+    pub clean_colour: bool,
+    pub spark_limit: f32,
+    pub edge_fill: bool,
+    pub picture_compare_s: f32,
     /// Tests on a simulated headset: with a Steam Frame's eyes.
     pub test_lens: bool,
     pub pacing: crate::stereo::Pacing,

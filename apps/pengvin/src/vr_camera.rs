@@ -123,11 +123,17 @@ fn eyes_apart(s: &pengvin_loader::settings::Settings) -> f32 {
     scale_ipd(ipd_mm / 1000.0, s.world_scale)
 }
 
-/// The view the title's cameras get for the headset, no higher than `[vr] view_deg`; `None` leaves them the title's.
+/// The view the title's cameras get for the headset, no higher than `[vr] view_deg` and the margin on both sides; `None` leaves them the title's.
 fn cover() -> Option<Cover> {
     let most = settings().view_deg;
-    let limit = |vfov: f32| if (40.0..130.0).contains(&most) { vfov.min(most) } else { vfov };
+    let limit = |vfov: f32| held(vfov, most, settings().camera_margin_deg);
     whole().map(|cover| Cover { vfov_deg: limit(cover.vfov_deg), ..cover })
+}
+
+/// `vfov`, which has the margin already, held to a shown view of `most` degrees: the margin is drawn beyond that too, or
+/// a turn while the frame is made would show black.
+fn held(vfov: f32, most: f32, margin: f32) -> f32 {
+    if (40.0..130.0).contains(&most) { vfov.min(most + 2.0 * margin.clamp(0.0, 20.0)) } else { vfov }
 }
 
 fn whole() -> Option<Cover> {
@@ -539,6 +545,14 @@ pub unsafe fn install(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_margin_is_drawn_beyond_the_shown_view() {
+        assert_eq!(held(112.0, 90.0, 1.0), 92.0);
+        assert_eq!(held(112.0, 90.0, 0.0), 90.0);
+        // Less than is shown stays, and no shown view leaves all of it.
+        assert_eq!((held(80.0, 90.0, 3.0), held(112.0, 0.0, 3.0)), (80.0, 112.0));
+    }
 
     #[test]
     fn only_a_scopes_camera_is_one() {
