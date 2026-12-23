@@ -5,6 +5,7 @@
 //! cells of one image, filled once when the session starts.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use ash::vk::{self, Handle};
@@ -130,15 +131,23 @@ pub(crate) fn aimed() -> Option<(([f32; 4], [f32; 3]), f32, bool)> {
     Some((dot_pose(&dot, &head::center()?), dot.away, dot.mark == Mark::Title))
 }
 
-/// A scope's lens hangs on the line of aim, this many metres from the eye and this many degrees across.
-pub(crate) const LENS_AWAY: f32 = 0.6;
+/// A scope's lens hangs on the line of aim, this many metres from the eye and [`LENS_DEG`] across. Nearer than what is
+/// looked at, the eyes cross for it: a real scope's image is far away.
+static LENS_AWAY: AtomicU32 = AtomicU32::new(6.0f32.to_bits());
+
+pub fn set_lens_away(metres: f32) {
+    LENS_AWAY.store(metres.clamp(0.3, 60.0).to_bits(), Ordering::Relaxed);
+}
+pub(crate) fn lens_away() -> f32 {
+    f32::from_bits(LENS_AWAY.load(Ordering::Relaxed))
+}
 const LENS_DEG: f32 = 40.0;
 
 /// Where a scope's lens hangs in LOCAL, turned to the eye; ahead of the head while nothing says where the title aims.
 pub(crate) fn lens_pose() -> Option<([f32; 4], [f32; 3])> {
     let center = head::center()?;
     let dot = marks().dot.filter(|dot| dot.at.elapsed() < STALE);
-    Some(dot_pose(&Dot { away: LENS_AWAY, ..dot? }, &center))
+    Some(dot_pose(&Dot { away: lens_away(), ..dot? }, &center))
 }
 
 /// The middle of a scope's picture, as wide as it is high: the shader has cut it round.
@@ -153,7 +162,7 @@ pub(crate) fn lens<'a>(
         offset: xr::Offset2Di { x: (extent.width - side) / 2, y: (extent.height - side) / 2 },
         extent: xr::Extent2Di { width: side, height: side },
     });
-    let across = 2.0 * LENS_AWAY * (LENS_DEG * 0.5).to_radians().tan();
+    let across = 2.0 * lens_away() * (LENS_DEG * 0.5).to_radians().tan();
     xr::CompositionLayerQuad::new()
         .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
         .space(space)

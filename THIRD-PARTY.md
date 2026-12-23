@@ -638,3 +638,204 @@ GFX11.0 with patched RADV", latest commit
 `23376d0` and ported onto current main here: the host conflicts are resolved as unions with
 main's swapchain hooks and model reporting, and the six Mesa files' sections in
 `patches/mesa.patch` are regenerated from the merged Mesa tree.
+
+## VI-XR core (`crates/vixr-core`)
+
+`crates/vixr-core` is the host-independent part of the VI-XR virtual-reality layer (GPL-3.0-or-later).
+These files in it are adapted from egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>,
+commit `9ead949`, GPL-3.0); each names its source file and lines in its header:
+`src/motion/grip_target.rs`, `src/motion/two_hand_grip.rs`, `src/motion/model_ik.rs`, `src/motion/arm_rig.rs`,
+`src/motion/gun_aim.rs`,
+`src/pacing/cadence.rs`, `src/pacing/prediction.rs`, `src/comfort/recenter.rs`, `src/fovea/upscale_box.rs`.
+The arm solve in `model_ik.rs`, `two_hand_grip.rs` and `arm_rig.rs` came to larp-vr from kestrel-next (GPL-3.0-or-later).
+`src/frame.rs`'s controller metadata and input-path table were checked against larp-vr's
+`crates/larp-gpu/src/vr/pad.rs` at commit `69cf12b` (GPL-3.0); no code is taken from it.
+
+Adapted or ported from cyberpunk-vr-port (<https://github.com/dariulone/cyberpunk-vr-port>, commit
+`d0b863bac`, MIT License, Copyright (c) 2026 dariulone); each file names its source path and lines in its
+header (`vr-mod/NOTICE.md` there is the upstream notice):
+`src/comfort/body_yaw.rs`, `src/comfort/physical_crouch.rs` (idea and constants only),
+`src/haptics.rs`, `src/interact/ads.rs`, `src/interact/handedness.rs`, `src/ui/overlay.rs` (one helper
+reused), `src/stereo/aer.rs` (history design only), `src/motion/aim.rs` (filter only), `src/motion/blade.rs`,
+`src/motion/cmath.rs`, `src/motion/filter.rs`, `src/motion/fingers.rs`, `src/motion/holster.rs`,
+`src/motion/ik.rs`, `src/motion/ladder.rs`, `src/motion/ladder_hands.rs`, `src/motion/pointer.rs`,
+`src/motion/qmath.rs`, `src/motion/recoil.rs`, `src/motion/swipe.rs`, `src/motion/throw_velocity.rs`,
+`src/motion/trigger.rs`, `src/motion/vec64.rs`, `src/motion/wheel.rs`, `src/motion/wheel_range.rs`,
+`src/motion/xr.rs`, `src/motion/aim_dwell.rs`, `src/fovea/hidden.rs`.
+
+Design ideas and tuning numbers only (no code, no licence to reuse code under, so none is taken):
+GTAVXR — `src/comfort/physical_crouch.rs`, `src/interact/ads.rs`, `src/interact/arbiter.rs`,
+`src/interact/handoff.rs`, `src/interact/pull.rs`, `src/interact/reload.rs`, `src/motion/aim.rs`,
+`src/motion/holster.rs`, `src/motion/pointer.rs`, `src/haptics.rs`, `src/ui/wrist.rs`.
+
+## pengvin-xr (`crates/pengvin-xr`)
+
+`crates/pengvin-xr` is VI-XR's OpenXR/Vulkan layer (GPL-3.0-or-later, own code, no code
+copied in). It depends on `openxr` (the `openxrs` project,
+<https://github.com/Ralith/openxrs>, dual MIT/Apache-2.0, copyright the openxrs
+contributors), pinned to `=0.23.0` in `Cargo.lock`, built with `default-features = false,
+features = ["loaded"]` so the OpenXR loader is dlopen'd at run time and no runtime is
+statically linked. `ash` (already used by `crates/pengvin-experiments`, same MIT/Apache-2.0
+dual licence) is reused unchanged at the version the workspace already locks.
+
+## VI-XR title camera (`apps/pengvin/src/vr_camera.rs`)
+
+From egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
+`crates/larp-hle/src/vrcam.rs`: the address and prologue of `CViewportGame::PropagateFromCamFrame` in title build
+1.0.2.1, the layout of the camera frame it takes, and yaw from the game with the head on top.
+Also from there: that hair is drawn from the published camera frame, and that frame's address.
+`crates/pengvin-xr/src/head.rs` tags frames through the low bits of the near plane as larp-vr's
+`crates/larp-gpu/src/vr/mod.rs` does. The code is written anew.
+
+The camera's axes (right, forward, up rows, Z up) were checked against Villain-FPS
+(<https://github.com/Villain-GH/Villain-FPS>, GPL-3.0, `src/drivecam/game.rs`) and through it fp-drivecam
+(MIT, Copyright (c) 2026 reqlay), and against LeonidaFPV (GPL-3.0, `fpvhost/fpvhost.c`). No code is taken from them.
+
+## VI-XR motion controls (`crates/vixr-play`, `crates/pengvin-xr/src/{input,overlay,interface}.rs`)
+
+Nothing is copied; methods and facts are from:
+
+- egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
+  `crates/larp-gpu/src/vr/mod.rs` and `crates/larp-hle/src/mouselook.rs`: the title's look led by the hand
+  while the picture stays with the head, and walking relative to the head.
+- jokinclown1's `vrprobe.c`: keeping the hand's share of the title's turn out of the picture's heading, and holding
+  the body's heading apart from the look (`crates/vixr-core/src/motion/steer.rs`); and that the same lever aims from a
+  vehicle. Method only.
+- bvrmods' larp-vr (GPL-3.0), `crates/larp-gpu/src/vr/pad.rs`: the Steam Frame controllers' interaction profile, how
+  its extension is asked for, and the layout as a gamepad (`crates/pengvin-xr/src/input.rs`,
+  `crates/vixr-core/src/interact/vr_pad.rs`).
+- egaliTechnology/larp-vr at the same commit, `crates/larp-gpu/src/vr/openxr.rs`: that the headset's
+  runtime gives the eyes' direction through `XR_EXT_eye_gaze_interaction` as a pose action (`input.rs`, `[vr] gaze_log`).
+- Valve's OpenXR utilities (`SteamFrameControllerProfile.cs`, BSD-3-Clause): the profile's component names, read to
+  check the ones above.
+
+- jokinclown1's `gta6-vr-mod` at `7f11c8d` (MIT License, Copyright (c) 2026 jokinclown1), `src/vrprobe.c`: the rules and
+  numbers for kneeling and for a swing that hits (`crates/vixr-core/src/interact/gesture.rs`), written anew; and the idea
+  that a raised gun presses the title's aim (`crates/vixr-play/src/lib.rs`).
+
+The hook on the title's look is PengVIn's own (`crates/rico/src/turn.rs`).
+
+- vilaherba-design's gta6-vr (<https://github.com/vilaherba-design/gta6-vr>, GPL-3.0), `vivr/src/lead.rs`: the calibration
+  with the arms held out, from which the world's scale and the reach follow (`crates/vixr-core/src/comfort/body.rs`);
+  and `twohand.rs`: the magazine taken from the belt to the gun (`crates/vixr-core/src/interact/gesture.rs`).
+
+## VI-XR arms at the hands (`apps/pengvin/src/vr_arms.rs`, `crates/vixr-core/src/motion/arm_rig.rs`)
+
+Adapted from egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
+`crates/larp-hle/src/arm_ik.rs`, `crates/larp-game/src/hooks.rs` and `apps/larp/src/hooks.rs`, which took them from
+kestrel-next (`021b70bb`, GPL-3.0-or-later): the title's two palette routines and the held things' matrix routine in build
+1.0.2.1 with their first bytes and signatures, the layouts of the skeleton and of an attachment's record, finding the arms
+from the bones, the change to them, and how a held thing is told and bound. The gun as the title's animation holds it, with
+the hand turned for its barrel to go along the controller, is the rule of bvrmods/larp-vr
+(<https://github.com/BVRMods/larp-vr>, commit `69cf12bb`, GPL-3.0), `crates/larp-hle/src/arms.rs` and `aimtarget.rs`,
+written anew; so is that a held thing goes by the player's body at the moment it is placed.
+
+A hand that loses tracking and finds it again (`crates/vixr-core/src/motion/reacquire.rs`) is adapted from
+cyberpunk-vr-port at `f5a2684` (MIT), `rust/crates/cvr-body/src/reacquire.rs`.
+
+## VI-XR gameplay ports (`docs-vixr/XR-PORTS.md`)
+
+Translated from jokinclown1's `gta6-vr-mod` (commit `7f11c8d`, MIT License, Copyright (c) 2026 jokinclown1),
+`src/vrprobe.c`; each file names the functions in its header:
+`crates/vixr-core/src/comfort/steady_view.rs` (`va_step`), `crates/vixr-core/src/comfort/roomscale.rs` (`rs_step`,
+`rs_learn`), `crates/vixr-core/src/motion/arm_calm.rs` (`tq_step`, the elbow rule and the shoulders of `aw_apply`).
+
+From bvrmods/larp-vr (commit `69cf12bb`, GPL-3.0), `crates/larp-hle/src/arms.rs`: `Votes` in
+`crates/vixr-core/src/motion/arm_calm.rs`.
+
+Gunplay. From the same `src/vrprobe.c` (MIT), as rules and numbers, written anew: a gun keeps one hold in the bone it hangs
+on (`gh_ffq`; `crates/vixr-core/src/motion/arm_rig.rs`), the picture taken from the aiming eye (`bs_frame`, `bs_glide`;
+`crates/vixr-play/src/lib.rs`), how a scope's camera is told and that its narrow picture is shown large (`bino0`; `apps/pengvin/src/vr_camera.rs`,
+`crates/pengvin-vk/src/vk/swapchain/xr.rs`), the routines of a
+round and of a reload, the body drawn under the wearer's head (`bs20_neck`, `bs20_obj`;
+`crates/vixr-core/src/comfort/own_body.rs`), the sleeves that ride on an arm (`cl71_learn`;
+`crates/vixr-core/src/motion/sleeves.rs`), and that no reload starts unasked (`hk_fireinfo`, `hk_rt`, `rt_decide`; `apps/pengvin/src/vr_shots.rs`),
+and that a round leaves the gun as the hand holds it, unbent (`bs88_shot`, `bs90_start`, `bs_event`, `ab21_install`; the same file).
+The hold learnt once and then kept is egaliTechnology/larp-vr's (`96845cc`, GPL-3.0, `place_with_anim_body`).
+Where the other hand takes the gun is the rule of REFramework (<https://github.com/praydog/REFramework>, commit
+`d8f215ac`, MIT License, Copyright (c) 2019 praydog), `RE8VR.cpp`; no code of it is copied.
+How far each kind of gun kicks back and up, and for how long, are numbers measured in the recoil animations of Valve's
+Half-Life: Alyx (`vr_shots.rs`), and so are the trigger finger's angles (`crates/vixr-core/src/motion/trigger_finger.rs`);
+nothing else of that game, no code, text or asset, is here. That finger's rule, and how a hand's thumb is told, are
+vilaherba-design's gta6-vr, `vivr/src/fingers.rs` (GPL-3.0), written anew.
+How long each class of gun is smoothed (`crates/vixr-core/src/motion/gun_hold.rs`) and when an eye counts as behind the
+sights (`crates/vixr-core/src/interact/ads.rs`) are numbers of CircuitLord's Titanfall 2 VR, a closed mod: no code, text or file of it is here.
+
+## VI-XR background plate (`crates/pengvin-gpu/src/external/plate.comp`, `crates/vixr-core/src/stereo/plate.rs`)
+
+Filling what an eye sees past a near thing from the program's own earlier frame, reprojected and checked by depth, is the
+method of egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, GPL-3.0),
+`crates/larp-gpu/src/vr/hybrid.hlsl`. Nothing is copied; the kept background layer is ours.
+
+## VI-XR finer middle (`crates/vixr-core/src/fovea/inset.rs`, `crates/pengvin-gpu/src/external/inset.rs`)
+
+From cyberpunk-vr-port at `f5a2684` (MIT License, Copyright (c) 2026 dariulone), `rust/crates/cvr-render/src/foveated.rs`,
+`foveated_fsr.rs` and `rust/crates/cvr-gpu/src/foveated_gpu.rs`: the upscaling of a crop with the crop's move in its motion
+vectors and the jump that starts its history anew (`compute_crop_step`), and the crop's field of view. The local linear fit of
+`inset_post.comp` is the method of He, Sun and Tang, "Guided Image Filtering" (2010), written anew.
+
+Showing less of the headset's view so that the same pixels lie closer (`[vr] view_deg`, `crates/vixr-core/src/stereo/camera.rs`) is the
+field of view override of OpenXR-Toolkit (MIT License, Copyright (c) 2021-2022 Matthieu Bucchianeri, Jean-Luc Dupiot - Reality XP), `XR_APILAYER_MBUCCHIA_toolkit/layer.cpp`.
+Nothing is copied.
+
+## VI-XR comfort ports
+
+From Amusingdock25's larp-roomscale-vr (<https://github.com/Amusingdock25/larp-roomscale-vr>, commit `e5931b8`,
+GPL-3.0), `crates/larp-gpu/src/vr/`; in `crates/vixr-core/src/`: `comfort/blink.rs` (`blink.rs`),
+`comfort/crouch_eyes.rs` (`crouch.rs`), `comfort/cutscene.rs` (`play.rs`, the theatre), `ui/wrist_gaze.rs` (`play.rs`, the
+wrist panel). `comfort/step_smooth.rs` takes only a behaviour and numbers noted from Valve's Half-Life: Alyx; no code,
+text or asset of that game is here.
+
+From vivr (GTA6 VR, commit `6abf540`, GPL-3.0-or-later), `vivr/src/body.rs`: `comfort/body_follow.rs`.
+
+From reqlay's fp-drivecam (commit `648513e`, MIT License, Copyright (c) 2026 reqlay), `src/physics.rs`, `src/config.rs`,
+`src/game.rs`: `comfort/vehicle_horizon.rs`.
+
+From cyberpunk-vr-port at `d0b863bac` (MIT License, Copyright (c) 2026 dariulone): the rules and numbers of `motion/gun_hold.rs`,
+from `rust/crates/cvr-rig/src/vrik/two_hand.rs` and `cvr-body/src/hand_filter.rs`. Half the cut-off with both hands there is from
+Amusingdock25's larp-roomscale-vr at `e5931b8` (GPL-3.0), `vr/shoot.rs`, `smooth_dir`.
+
+From cyberpunk-vr-port (commit `f5a2684`, MIT License, Copyright (c) 2026 dariulone): `motion/swim.rs`
+(`rust/crates/cvr-body/src/swim.rs`), `motion/heal.rs` (`rust/crates/cvr-ffi/src/mechanics/vr_healing.rs`).
+
+## VI-XR hand interaction (`crates/vixr-core/src/interact/`)
+
+- `release.rs` `aim_toward_gaze` is translated from cyberpunk-vr-port (<https://github.com/dariulone/cyberpunk-vr-port>,
+  commit `f5a2684`, MIT License, Copyright (c) 2026 dariulone), `rust/crates/cvr-ffi/src/mechanics/weapon_combat.rs`.
+- `grab.rs` takes its grip thresholds from Amusingdock25_larp-roomscale-vr (`e5931b8`, GPL-3.0),
+  `crates/larp-gpu/src/vr/doors.rs`.
+- `strike.rs` takes PLANCK's (adamhynek, `e5f62cc`, GPL-3.0) hit thresholds and test order, and `feel.rs` HIGGS's
+  (`93bf67b`, GPL-3.0) haptic strengths; numbers only, written anew.
+- `hold.rs` `follow_velocity` is translated from Valve's SteamVR Unity Plugin
+  (<https://github.com/ValveSoftware/steamvr_unity_plugin>, commit `056c823`, BSD-3-Clause),
+  `Assets/SteamVR/InteractionSystem/Core/Scripts/Hand.cs`. Its licence:
+
+```
+Copyright (c) Valve Corporation
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met
+
+1. Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation andor
+other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+may be used to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS AS IS AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

@@ -114,6 +114,7 @@ pub mod qmath;
 pub mod reacquire;
 pub mod recoil;
 pub mod steer;
+pub mod trigger_finger;
 pub mod swipe;
 pub mod throw_velocity;
 #[allow(
