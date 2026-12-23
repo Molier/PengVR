@@ -1371,6 +1371,9 @@ pengvin_core::section! {
         #[title = "Depth on the cinema screen"]
         #[help = "Experimental. Use the title's own depth for a shallow stereo effect on scripted shots. Menus and video without depth stay flat."]
         pub flat_depth: bool = false,
+        #[title = "Flat screen width (degrees)"]
+        #[help = "How wide menus, loading screens and scripted shots are shown, 40 to 110 degrees; 0 gives one source pixel to each headset pixel at the centre (about 100 degrees for a 3840 wide picture). Needs flat_quad."]
+        pub flat_deg: f32 = 72.0,
         #[title = "Height (metres)"]
         #[help = "Raises the eyes above where the title puts them, or lowers them, -0.8 to 0.8. Needs head_pose."]
         pub height_m: f32 = 0.0,
@@ -2592,6 +2595,7 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         camera_base: s.vr.camera_base,
         flat_quad: s.vr.flat_quad,
         flat_depth: s.vr.flat_depth,
+        flat_deg: s.vr.flat_deg,
         height_m: s.vr.height_m,
         world_scale: s.vr.world_scale,
         reach: s.vr.reach,

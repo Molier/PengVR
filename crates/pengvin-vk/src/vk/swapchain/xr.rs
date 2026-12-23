@@ -270,6 +270,7 @@ impl Resources {
         display.view_deg = settings.view_deg;
         display.test_lens = settings.test_lens;
         display.steady = settings.steady;
+        display.flat_deg = settings.flat_deg;
         display.trace = settings.vr_trace;
         if settings.pacing == Pacing::Refresh {
             let host = || Host {

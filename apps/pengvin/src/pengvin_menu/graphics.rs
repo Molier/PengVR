@@ -93,6 +93,7 @@ pub(super) const VR_KEYS: &[&str] = &[
     "vr.turn_shade",
     "vr.walk_by_head",
     "vr.interface_deg",
+    "vr.flat_deg",
 ];
 
 /// The place of a `[vr]` row's value in the run's settings: these follow the menu at once.
@@ -146,6 +147,7 @@ fn vr_live<'a>(s: &'a mut pengvin_loader::settings::Settings, key: &str) -> Opti
         "turn_shade" => Number(&mut play.turn_shade),
         "walk_by_head" => Switch(&mut play.walk_by_head),
         "interface_deg" => Number(&mut play.interface_deg),
+        "flat_deg" => Number(&mut s.flat_deg),
         _ => return None,
     })
 }

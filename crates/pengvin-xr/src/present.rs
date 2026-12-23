@@ -24,10 +24,14 @@ const PANEL_DENSITY: f32 = 27.5;
 const TEST_LENS: ([[f32; 4]; 2], u32) = ([[-1.672, 1.208, 1.1767, -1.7258], [-1.208, 1.672, 1.1767, -1.7258]], 3036);
 /// The flat picture without the interface over it, metres wide (62 degrees).
 const QUAD_WIDE: f32 = 2.4;
-/// Match central source samples to the panel. At the edges a planar
-/// display has more samples per degree, never fewer.
-fn screen_width(pixels: u32) -> f32 {
-    interface::AWAY * (pixels as f32).to_radians() / PANEL_DENSITY
+/// Width in metres of the flat screen, `deg` degrees wide. 0 matches central source samples to the panel
+/// (about 101 degrees for 3840 pixels). At the edges a plane has more samples per degree.
+fn screen_width(pixels: u32, deg: f32) -> f32 {
+    if deg > 0.0 {
+        2.0 * interface::AWAY * (deg.clamp(40.0, 110.0).to_radians() / 2.0).tan()
+    } else {
+        interface::AWAY * (pixels as f32).to_radians() / PANEL_DENSITY
+    }
 }
 
 /// Presents without a 3D frame that still show the last one, so that a lone miss is no flash of the quad.
@@ -348,6 +352,8 @@ pub struct Display {
     pub eye_density: f32,
     /// `[vr] view_deg`: how much of the eyes' height is shown; 0 is all.
     pub view_deg: f32,
+    /// `[vr] flat_deg`: see [`screen_width`].
+    pub flat_deg: f32,
     /// `[vr] test_lens`: see [`TEST_LENS`].
     pub test_lens: bool,
 }
@@ -456,6 +462,7 @@ impl Binding {
             eye_scale: 1.0,
             eye_density: 0.0,
             view_deg: 0.0,
+            flat_deg: 0.0,
             test_lens: false,
         })
     }
@@ -603,7 +610,7 @@ impl Display {
 
     fn acquire_quad(&mut self, source: [u32; 2], panel: bool, stereo: bool) -> Result<(Work, Layer), XrError> {
         let pixels = size(source[0], source[1]);
-        let wide = if panel { screen_width(pixels[0]) } else { QUAD_WIDE };
+        let wide = if panel { screen_width(pixels[0], self.flat_deg) } else { QUAD_WIDE };
         let height = wide * source[1] as f32 / source[0].max(1) as f32;
         for slot in [&mut self.quad, &mut self.screen_right].into_iter().take(if stereo { 2 } else { 1 }) {
             if slot.as_ref().is_none_or(|eye| eye.whole.width < pixels[0] as i32 || eye.whole.height < pixels[1] as i32) {
@@ -1080,8 +1087,10 @@ mod tests {
     #[test]
     fn flat_pixel_pitch_matches_the_panel_at_the_centre() {
         for width in [1920, 3072, 3840] {
-            let degrees = (screen_width(width) / (interface::AWAY * width as f32)).atan().to_degrees();
+            let degrees = (screen_width(width, 0.0) / (interface::AWAY * width as f32)).atan().to_degrees();
             assert!((1.0 / degrees - PANEL_DENSITY).abs() < 0.001);
+            let set = 2.0 * (screen_width(width, 72.0) / (2.0 * interface::AWAY)).atan().to_degrees();
+            assert!((set - 72.0).abs() < 0.001);
         }
     }
 

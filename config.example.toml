@@ -66,6 +66,7 @@
 # head_pose = "rotation"         # with late_split = "sbs": "off" (picture fixed to the head), "rotation" or "full" (position too); default: "off"
 # camera_base = "pitch"          # the head is added to the title camera's heading ("level"), heading and pitch ("pitch") or all ("full"); default: "level"
 # flat_quad = true               # shows menus and loading screens in the headset as a flat screen; default: false
+# flat_deg = 72                  # width of menus, loading screens and scripted shots, degrees; 0: one source pixel a headset pixel; default: 72
 # flat_depth = true              # experimental stereo for scripted shots with title depth; default: false
 # blink = true                   # opt in to blackouts on abrupt camera movement and vehicle transitions
 # height_m = 0.1                # raises the eyes this many metres above where the title puts them, -0.8 to 0.8; default: 0
