@@ -94,6 +94,8 @@ pub struct VrPlay {
     pub aim_lock: bool,
     /// A scope's picture is a lens before the eye in the 3D world, not a flat panel.
     pub scope_lens: bool,
+    /// How far away that lens hangs, metres; as wide from the eye at any distance.
+    pub scope_away_m: f32,
     /// The player's own rounds leave the drawn muzzle along the drawn barrel.
     pub barrel_rounds: bool,
     /// How often a second the world around that lens is drawn again; 0 only when the head moves.

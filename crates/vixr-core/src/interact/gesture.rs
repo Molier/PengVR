@@ -184,12 +184,18 @@ impl Swing {
 const FETCH: f32 = 0.30;
 /// How near the well it must come to put it in, and within what time. Wider than Half-Life: Alyx
 /// (0.13 to 0.15 m), as the well's place is not known for each gun; a hand still at the belt stays out of it.
-const INSERT: f32 = 0.18;
+const INSERT: f32 = 0.20;
 /// A hand closed this long before it was at the belt has taken one too: Alyx's window.
 const EARLY: f32 = 0.25;
 const FETCH_KEEPS: f32 = 4.0;
 /// Where the well may be from the gun hand, ahead and below: in the grip of a pistol, before it on a long gun.
 const WELLS: [[f32; 2]; 2] = [[0.0, 0.10], [0.10, 0.12]];
+
+/// Whether a free hand is over its shoulder, `at` from between the eyes: outwards, up and ahead of the head's heading,
+/// metres. The place is Titanfall 2 VR's and Half-Life: Alyx's; its size is ours.
+pub fn over_the_shoulder([out, up, ahead]: [f32; 3]) -> bool {
+    (0.02..0.40).contains(&out) && (-0.32..0.15).contains(&up) && (-0.45..0.0).contains(&ahead)
+}
 
 /// Reloading by hand, after vilaherba-design's gta6-vr (vivr/src/twohand.rs, `mag_step`; GPL-3.0): the free hand goes to
 /// the belt, then to the gun. Ours also wants its grip held from there to there, so that a hand that comes up to steady
@@ -208,8 +214,9 @@ impl Magazine {
     }
 
     /// `free`: the other hand's place from the gun hand; `ahead` and `down`: the gun's; `held`: the other hand's grip.
-    /// `None` without a gun or without both hands. True when the magazine goes in.
-    pub fn step(&mut self, seen: Option<([f32; 3], [f32; 3], [f32; 3])>, held: bool, now: f32) -> bool {
+    /// `None` without a gun or without both hands. `over`: the other hand is over its own shoulder, where a magazine is
+    /// too. True when the magazine goes in.
+    pub fn step(&mut self, seen: Option<([f32; 3], [f32; 3], [f32; 3])>, over: bool, held: bool, now: f32) -> bool {
         if held && !std::mem::replace(&mut self.held, held) {
             self.closed = Some(now);
         }
@@ -219,7 +226,7 @@ impl Magazine {
             return false;
         };
         let along = |axis: [f32; 3]| free.iter().zip(axis).map(|(a, b)| a * b).sum::<f32>();
-        if along(down) > FETCH && self.closed.is_some_and(|at| now - at <= EARLY) {
+        if (over || along(down) > FETCH) && self.closed.is_some_and(|at| now - at <= EARLY) {
             (self.fetched, self.closed) = (Some(now), None);
         }
         if self.fetched.is_some_and(|at| now - at > FETCH_KEEPS) {
@@ -301,23 +308,29 @@ mod tests {
         let (belt, pistol, rifle) = (gun([-0.2, -0.4, 0.1]), gun([0.0, -0.11, 0.02]), gun([0.0, -0.14, -0.12]));
         for well in [pistol, rifle] {
             let mut m = Magazine::default();
-            assert!(!m.step(belt, false, 0.0) && !m.step(belt, true, 0.1) && m.in_hand());
-            assert!(!m.step(gun([-0.15, -0.3, 0.0]), true, 0.5));
-            assert!(m.step(well, true, 0.8) && !m.step(well, true, 0.9) && !m.in_hand());
+            assert!(!m.step(belt, false, false, 0.0) && !m.step(belt, false, true, 0.1) && m.in_hand());
+            assert!(!m.step(gun([-0.15, -0.3, 0.0]), false, true, 0.5));
+            assert!(m.step(well, false, true, 0.8) && !m.step(well, false, true, 0.9) && !m.in_hand());
         }
         // Taken hold of at the gun, let go on the way, or too slow.
         let mut m = Magazine::default();
-        assert!(!m.step(belt, false, 0.0) && !m.step(rifle, true, 0.5));
-        assert!(!m.step(belt, false, 1.0) && !m.step(belt, true, 1.1) && !m.step(belt, false, 1.2) && !m.step(rifle, true, 1.5));
-        assert!(!m.step(belt, false, 2.0) && !m.step(belt, true, 2.1) && !m.step(rifle, true, 7.0));
+        assert!(!m.step(belt, false, false, 0.0) && !m.step(rifle, false, true, 0.5));
+        assert!(!m.step(belt, false, false, 1.0) && !m.step(belt, false, true, 1.1) && !m.step(belt, false, false, 1.2) && !m.step(rifle, false, true, 1.5));
+        assert!(!m.step(belt, false, false, 2.0) && !m.step(belt, false, true, 2.1) && !m.step(rifle, false, true, 7.0));
         // Closed a moment before the belt counts, long before does not.
         for (early, takes) in [(0.2, true), (0.4, false)] {
             let mut m = Magazine::default();
-            assert!(!m.step(gun([-0.3, -0.2, 0.1]), true, 20.0) && !m.step(belt, true, 20.0 + early));
+            assert!(!m.step(gun([-0.3, -0.2, 0.1]), false, true, 20.0) && !m.step(belt, false, true, 20.0 + early));
             assert_eq!(m.in_hand(), takes);
         }
         // The gun is put away.
-        assert!(!m.step(belt, false, 8.0) && !m.step(belt, true, 8.1) && !m.step(None, true, 8.2) && !m.step(rifle, true, 8.3));
+        assert!(!m.step(belt, false, false, 8.0) && !m.step(belt, false, true, 8.1) && !m.step(None, false, true, 8.2) && !m.step(rifle, false, true, 8.3));
+        // Closed just before it was over the shoulder.
+        let up = gun([-0.2, 0.25, 0.3]);
+        let mut m = Magazine::default();
+        assert!(!m.step(up, false, false, 0.0) && !m.step(up, false, true, 0.1) && !m.in_hand());
+        assert!(!m.step(up, true, true, 0.3) && m.in_hand() && m.step(rifle, false, true, 1.0));
+        assert!(over_the_shoulder([0.18, -0.15, -0.1]) && !over_the_shoulder([0.1, -0.2, 0.3]) && !over_the_shoulder([-0.2, -0.1, -0.1]));
     }
 
     #[test]

@@ -27,6 +27,7 @@ use vixr_core::motion::grip_target::{GripPose, WristTarget, camera_basis, grip_o
 use vixr_core::motion::qmath::{dot3, quat_mul, quat_norm, quat_rotate_vec};
 use vixr_core::motion::reacquire::Reacquire;
 use vixr_core::motion::sleeves::Sleeve;
+use vixr_core::motion::trigger_finger::{Fingers, Off};
 use vixr_core::stereo::camera::Basis;
 
 /// `(skeleton, out, flags, remap, count, a, b)`.
@@ -150,6 +151,8 @@ struct Found {
     parents: Vec<i16>,
     /// `None`: no arms in it at that time.
     rig: Result<Rig, Instant>,
+    /// The right hand's.
+    fingers: Option<Fingers>,
 }
 
 #[derive(Default)]
@@ -178,6 +181,8 @@ struct State {
     /// What [`LONG_GUN`] was learnt of.
     long: Option<HeldKey>,
     support: Support,
+    /// The index finger off the trigger: how far now, for the frame of when.
+    off: (Off, f32, Option<Instant>),
     /// For hands that lose tracking and find it again, and when they were last asked for.
     back: [Reacquire; 2],
     asked: Option<Instant>,
@@ -232,6 +237,8 @@ static BONES: AtomicU32 = AtomicU32::new(0);
 static HELD_MOVED: AtomicU32 = AtomicU32::new(0);
 static HELD_LEFT: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicU32 = AtomicU32::new(0);
+/// Poses the title wrote anew while ours were in their place.
+static OVERTAKEN: AtomicU32 = AtomicU32::new(0);
 /// Between a frame's camera and the main picture's palettes: the longest wait (ms), and how far (m) and by how much
 /// (degrees) the body went meanwhile. The arms are off by that.
 static BEHIND: Mutex<[f32; 3]> = Mutex::new([0.0; 3]);
@@ -465,7 +472,7 @@ fn report(led: bool, targets: Option<[Option<WristTarget>; 2]>) {
     drop(since);
     let count = |n: &AtomicU32| n.swap(0, Ordering::Relaxed);
     let wrists = targets.map(|t| t.map(|t| t.map(|t| t.wrist)));
-    tracing::info!(led, ?wrists, palettes = count(&PALETTES), bones = count(&BONES), busy = count(&BUSY),
+    tracing::info!(led, ?wrists, palettes = count(&PALETTES), bones = count(&BONES), busy = count(&BUSY), overtaken = count(&OVERTAKEN), finger = ?state(|s| s.off.1),
         under_cm = ?state(|s| s.under).map(|v| v * 100.0),
         behind_ms_m_deg = ?std::mem::take(&mut *BEHIND.lock().unwrap_or_else(|e| e.into_inner())),
         sleeves = ?state(|s| s.sleeves.each_ref().map(Sleeve::known)),
@@ -476,14 +483,21 @@ fn report(led: bool, targets: Option<[Option<WristTarget>; 2]>) {
 
 /// Puts the title's bones back when the routine they were moved for has returned.
 struct Moved {
-    before: Vec<(usize, Vec<Bone>)>,
+    /// Where, what was there, and what is there of ours.
+    before: Vec<(usize, Vec<Bone>, Vec<Bone>)>,
     _alone: MutexGuard<'static, ()>,
 }
 
 impl Drop for Moved {
     fn drop(&mut self) {
-        for (at, bones) in &self.before {
-            write(*at, bones);
+        for (at, bones, ours) in &self.before {
+            // What the title wrote meanwhile is newer than what was there: only what is still ours goes back.
+            let still = floats::<12>(*at, ours.len()).is_some_and(|now| now.as_flattened().iter().zip(ours.as_flattened()).all(|(a, b)| a.to_bits() == b.to_bits()));
+            if still {
+                write(*at, bones);
+            } else {
+                OVERTAKEN.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -554,7 +568,9 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
                 let beside = arm_rig::beside_the_upper_arms(rig, &parents, &poses, &map);
                 tracing::info!(?beside, "vr.arms: bones by the upper arms that are none of them");
             }
-            s.found = Some(Found { data, parents: parents.clone(), rig: rig.ok_or_else(Instant::now) });
+            let fingers = rig.as_ref().and_then(|rig| Fingers::find(&parents, &as_given, &map, rig[input::RIGHT].joints[2]));
+            tracing::info!(index = ?fingers.as_ref().map(Fingers::index), "vr.arms: the trigger finger");
+            s.found = Some(Found { data, parents: parents.clone(), rig: rig.ok_or_else(Instant::now), fingers });
         }
         let targets = s.on_the_gun(&hands, &poses, &map).unwrap_or(hands.targets);
         let rig = s.found.as_ref()?.rig.as_ref().ok()?;
@@ -564,7 +580,15 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
             s.drawn_under = [0.0; 3];
         }
         let calm = s.shoulders.map(|shoulders| Calm { shoulders, votes: &mut s.worn, sleeves: &mut s.sleeves });
-        let changes = arm_rig::plan_with(rig, &parents, &poses, &map, targets, &mut wrists, calm)?;
+        let mut changes = arm_rig::plan_with(rig, &parents, &poses, &map, targets, &mut wrists, calm)?;
+        if let Some(fingers) = s.found.as_ref().and_then(|f| f.fingers.as_ref()).filter(|_| targets[input::RIGHT].is_some() && s.gun().is_some()) {
+            let (on, pull) = vixr_play::trigger_finger();
+            if s.off.2 != Some(hands.when) {
+                let dt = s.off.2.replace(hands.when).map_or(0.0, |at| hands.when.duration_since(at).as_secs_f32().min(0.1));
+                s.off.1 = s.off.0.step(on, dt);
+            }
+            fingers.pose(&mut changes, &map, s.off.1, pull);
+        }
         if main {
             sized(rig, &poses, &map);
             (s.skeleton, s.data) = (skeleton, data);
@@ -582,17 +606,18 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
             if !write(at, &[*bone]) {
                 return None;
             }
-            moved.before.push((at, vec![as_given[*i]]));
+            moved.before.push((at, vec![as_given[*i]], vec![*bone]));
         }
     } else {
         for (i, bone) in &changes {
             poses[*i] = *bone;
         }
         // All of the body goes with it, in one piece.
-        moved.before.push((first, as_given));
         if !write(first, &poses) {
+            write(first, &as_given);
             return None;
         }
+        moved.before.push((first, as_given, poses));
     }
     PALETTES.fetch_add(1, Ordering::Relaxed);
     if main && let Some(body) = matrix(hands.player + BODY_AT) {
@@ -697,11 +722,14 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
         let kind = (key.2, key.3);
         let mut slot = match known {
             Some(i) => Some(hold.bound[i].binding),
-            None => hold.grips.iter().find(|(k, _)| *k == kind).map(|(_, grip)| *grip),
+            None => hold.grips.iter().find(|(k, _)| *k == kind).map(|(_, grip)| *grip).or_else(|| crate::vr_grips::known(side, kind)),
         };
         let learn = known.is_none_or(|i| hold.bound[i].learnt != posed.when).then(vixr_play::stands_aiming);
         let placed = Binding::place(&mut slot, &posed.wrist, bone, &as_given, learn)?;
         let now = Bound { key, seen: Instant::now(), learnt: posed.when, binding: slot? };
+        if let Some(row) = now.binding.hold() {
+            crate::vr_grips::keep(side, kind, row);
+        }
         if now.binding.kept().1 {
             match hold.grips.iter_mut().find(|(k, _)| *k == kind) {
                 Some((_, grip)) => *grip = now.binding,

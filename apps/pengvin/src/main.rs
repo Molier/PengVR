@@ -43,6 +43,7 @@ mod vr_arms;
 mod vr_shots;
 mod vr_camera;
 mod vr_comfort;
+mod vr_grips;
 mod vr_place;
 
 use std::os::fd::RawFd;
