@@ -13,23 +13,23 @@ Pixels a degree in the middle, output 3840x2560 with FSR 4 "performance":
 | 0 (111.6 degrees drawn) | 7.6 | 15.2 | 22.8 | 18.3 |
 | 90 | 11.2 | 22.3 | 33.5 | 22.5 |
 
-The lower view alone costs no frame rate and no memory; with the finer part at three times the drawn density over it, 42.7 pairs/s against
-44.5 before (one run each). The detail of an eye's picture against flat play at 4K, at the same angles, goes from 0.63 to 0.89 at 5 to 7.5
-cycles a degree and from 0.34 to 0.62 at 7.5 to 10. The price is the view: about 10 degrees above and 10
+The lower view alone costs no frame rate and no memory (44.5 and 45.9 pairs/s, one run each).
+The price is the view: about 10 degrees above and 10
 below are dark, with a soft edge, and 3 at the outer sides. 
 
-**With the finer part on, draw more and upscale less.** The rest of the picture need not be fine where nobody looks. All with `view_deg` 90 and the
-finer part at three times the drawn density; detail against flat play at 5 to 7.5, 7.5 to 10 and 10 to 13 cycles a degree:
+**With the finer part on, draw more and upscale less.** The rest of the picture need not be fine where nobody looks. The finer part at three times the
+drawn density; one run each, head still:
 
-| output, FSR 4 mode | drawn, px/degree | rest, upscaled | finer part | detail | pairs/s | memory, GiB |
-|---|---|---|---|---|---|---|
-| 3840x2560 performance, whole view, before | 7.6 | 15.2 | 22.8 | 0.63 0.34 0.17 | 44.5 | 13.74 |
-| 3840x2560 performance | 11.2 | 22.3 | 33.5 | 0.89 0.62 0.41 | 42.7 | 13.38 |
-| **3072x2048 quality** | 11.9 | 17.9 | 35.7 | 1.03 0.71 0.41 | 44.8 | 13.51 |
-| 3360x2240 quality | 13.0 | 19.5 | 39.1 | 1.02 0.72 0.41 | 42.0 | 13.72 |
-| 3840x2560 quality | 14.9 | 22.3 | 44.7 | 1.05 0.79 0.47 | 37.6 | 14.27 |
+| view, output, FSR 4 mode | drawn, px/degree | rest, upscaled | finer part | pairs/s | memory, GiB |
+|---|---|---|---|---|---|
+| whole, 3840x2560 performance | 7.6 | 15.2 | 22.8 | 44.5 | 13.74 |
+| 90, 3840x2560 performance | 11.2 | 22.3 | 33.5 | 42.7 | 13.38 |
+| **90, 3072x2048 quality** | 11.9 | 17.9 | 35.6 | 44.8 | 13.51 |
+| 90, 3360x2240 quality | 13.0 | 19.5 | 39.1 | 42.0 | 13.72 |
+| 90, 3840x2560 quality | 14.9 | 22.3 | 44.7 | 37.6 | 14.27 |
 
-One run each, head still; runs differ by about 0.05. Flat play draws 24.7 and upscales to 37 pixels a degree.
+The first and the bold row back to back, twice: detail in an eye's picture x1.3 to 1.4 at 5 to 7.5 cycles a degree, x1.4 to 1.6 at 7.5 to 10, x1.8 to 2.0 at
+10 to 13, at 42.4 against 44.1 and 40.5 against 41.9 pairs/s. Flat play at 4K draws 24.7 and upscales to 37 pixels a degree: it is still finer.
 
 `test_lens` gives a simulated headset a Steam Frame's angles and picture sizes, for
 such measurements.
