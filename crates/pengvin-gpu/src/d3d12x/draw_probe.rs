@@ -10,6 +10,7 @@
 //!   `program-ID-STAGE-wave32|wave64.bin`, once each; then `dump` is removed.
 //! - `views` (a number of presents, empty for 3): where each draw and dispatch takes its view from, see `view_census`.
 //! - `twice`: draws go out as a wide and a narrow view side by side, see `view_twice`.
+//! - `near`: the draws of the player's gun and body are left out or drawn again, see `view_near`.
 //!
 //! Off (no folder), a draw reads one atomic.
 
@@ -203,6 +204,7 @@ fn watch(dir: &Path) {
         }
         read_skip(&skip);
         super::list::view_twice::read(&dir.join("twice"));
+        super::list::view_near::read(&dir.join("near"));
         write_programs(dir);
         if let Some(asked) = request(dir, "views")
             && let Err(why) = super::view_census::record(dir, &asked)

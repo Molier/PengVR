@@ -170,10 +170,17 @@ pub(crate) fn active() -> bool {
 
 /// A matrix or a palette the title's own code just made, to be found again in what the card is given.
 pub fn reference(name: &'static str, bytes: impl FnOnce() -> Option<Vec<u8>>) {
-    if STAGE.load(Relaxed) != ON {
+    let (logged, followed) = (STAGE.load(Relaxed) == ON, super::view_near::wants(name));
+    if !logged && !followed {
         return;
     }
     let Some(bytes) = bytes() else { return };
+    if followed {
+        super::view_near::follow(&bytes);
+    }
+    if !logged {
+        return;
+    }
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     let Some(log) = log.as_mut() else { return };
     let start = log.bytes.len();

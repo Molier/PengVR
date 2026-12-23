@@ -135,6 +135,7 @@ mod mesh_stream;
 mod materials;
 mod grids;
 pub mod view_census;
+pub(super) mod view_near;
 pub(super) mod view_twice;
 mod template;
 pub(crate) mod deferred;
@@ -3161,7 +3162,8 @@ impl CommandList {
         }
         let Some(pso) = self.graphics.pso.take() else { return };
         if view_census::active() { self.note_views(true, &pso, call, None); }
-        self.draw_bound(&pso, mesh, call);
+        let times = if view_near::active() { self.near_times(&pso) } else { 1 };
+        for _ in 0..times { self.draw_bound(&pso, mesh, call); }
         self.graphics.pso = Some(pso);
     }
 
