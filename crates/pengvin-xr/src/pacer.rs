@@ -105,7 +105,7 @@ pub(crate) struct Shown {
 pub(crate) enum Backdrop {
     Views { views: Vec<xr::View>, local: bool, chains: [Arc<xr::Swapchain<G>>; 2], extents: [xr::Extent2Di; 2] },
     /// `on_panel`: where the interface hangs instead of fixed to the head.
-    Quad { chain: Arc<xr::Swapchain<G>>, extent: xr::Extent2Di, size: xr::Extent2Df, on_panel: bool },
+    Quad { chain: Arc<xr::Swapchain<G>>, right: Option<Arc<xr::Swapchain<G>>>, extent: xr::Extent2Di, size: xr::Extent2Df, on_panel: bool },
 }
 
 /// The two spaces a picture is shown in: fixed to the head, and to the room.
@@ -118,7 +118,8 @@ impl Shown {
     fn release(&self) -> Result<(), XrError> {
         let backdrop = match &self.backdrop {
             Backdrop::Views { chains: [left, right], .. } => swapchain::release(left).and(swapchain::release(right)),
-            Backdrop::Quad { chain, .. } => swapchain::release(chain),
+            Backdrop::Quad { chain, right, .. } => swapchain::release(chain)
+                .and(right.as_ref().map_or(Ok(()), |chain| swapchain::release(chain))),
         };
         backdrop.and(self.panel.as_ref().map_or(Ok(()), |panel| swapchain::release(&panel.chain)))
     }
@@ -135,7 +136,7 @@ impl Frames {
         shown: &Shown,
     ) -> Result<(), XrError> {
         let Self { stream, over, place, .. } = self;
-        if shown.panel.is_some() {
+        if shown.panel.is_some() || matches!(shown.backdrop, Backdrop::Quad { on_panel: true, .. }) {
             let (flags, views) = views::locate(session, state.predicted_display_time, &spaces.room)?;
             let valid = xr::ViewStateFlags::ORIENTATION_VALID | xr::ViewStateFlags::POSITION_VALID;
             if let ([left, right], true) = (&views[..], flags.contains(valid)) {
@@ -179,9 +180,9 @@ impl Frames {
                 extents,
                 &layers,
             ),
-            Backdrop::Quad { chain, extent, size, on_panel } => {
+            Backdrop::Quad { chain, right, extent, size, on_panel } => {
                 let (space, pose) = if *on_panel { (&spaces.room, place.pose()) } else { (&spaces.head, ahead) };
-                frame::end_quad(stream, state, blend, space, chain, *extent, pose, *size, &layers)
+                frame::end_quad(stream, state, blend, space, chain, right.as_deref(), *extent, pose, *size, &layers)
             }
         }
     }

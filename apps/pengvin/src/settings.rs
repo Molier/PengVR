@@ -1368,6 +1368,12 @@ pengvin_core::section! {
         #[title = "Menus as a flat screen"]
         #[help = "With openxr on and late_split sbs, shows frames without a 3D picture as a screen two metres ahead."]
         pub flat_quad: bool = false,
+        #[title = "Depth on the cinema screen"]
+        #[help = "Experimental. Use the title's own depth for a shallow stereo effect on scripted shots. Menus and video without depth stay flat."]
+        pub flat_depth: bool = false,
+        #[title = "Flat screen width (degrees)"]
+        #[help = "How wide menus, loading screens and scripted shots are shown, 40 to 110 degrees; 0 gives one source pixel to each headset pixel at the centre (about 100 degrees for a 3840 wide picture). Needs flat_quad."]
+        pub flat_deg: f32 = 72.0,
         #[title = "Height (metres)"]
         #[help = "Raises the eyes above where the title puts them, or lowers them, -0.8 to 0.8. Needs head_pose."]
         pub height_m: f32 = 0.0,
@@ -1483,7 +1489,7 @@ pengvin_core::section! {
         pub roomscale: bool = false,
         #[title = "Close the view on sudden motion"]
         #[help = "Closes the view to black while the title's camera turns, falls or changes vehicle seat without your stick asking for it."]
-        pub blink: bool = true,
+        pub blink: bool = false,
         #[title = "Soft stairs"]
         #[help = "Limits how fast stairs and kerbs lift the camera base on foot; your own head movement is never smoothed."]
         pub smooth_steps: bool = true,
@@ -2597,6 +2603,8 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         head_pose: s.vr.head_pose,
         camera_base: s.vr.camera_base,
         flat_quad: s.vr.flat_quad,
+        flat_depth: s.vr.flat_depth,
+        flat_deg: s.vr.flat_deg,
         height_m: s.vr.height_m,
         world_scale: s.vr.world_scale,
         reach: s.vr.reach,

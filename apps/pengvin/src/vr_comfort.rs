@@ -90,7 +90,7 @@ impl BlinkState {
             seat_button: inputs.seat_button,
             in_vehicle,
             in_play: inputs.in_play,
-            // Scripted camera detection is not verified in the title yet.
+            // Scripted cameras call leave_play instead.
             scripted: false,
             held: inputs.held,
             levelled,
@@ -122,6 +122,13 @@ impl StepState {
         };
         (delta, report)
     }
+}
+
+/// A scripted camera has no continuity with either adjacent gameplay camera.
+pub fn leave_play() {
+    BLINK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    STEPS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    pengvin_xr::overlay::clear_black();
 }
 
 /// Observes the title's camera BEFORE head pose / steady_view / step_smooth and holds the view black while

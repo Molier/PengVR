@@ -38,6 +38,8 @@ const SBS: u32 = 16;
 /// Set for the headset when `[vr] view_deg` leaves some of the eyes dark.
 const EDGE: u32 = 32;
 const LENS: u32 = 64;
+const PANEL_UI: u32 = 128;
+const UI_SRGB_VIEW: u32 = 256;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -354,7 +356,9 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         return Err("XR scene cannot be sampled");
     }
     let source = [(end_x - x) as u32, (end_y - y) as u32];
+    let screen = warp.target.tangents == [0.0; 4];
     let mut push = match &warp.eye {
+        Some(eye) if screen => screen_push(eye, source, warp.target.size),
         Some(eye) => eye_push(eye, source, &warp.target)?,
         None => flat_push(source, warp.target.size),
     };
@@ -366,21 +370,42 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     };
     push.white = crate::vk::hdr_settings::settings().ui_white;
     let depth = warp.eye.map_or(image.default_view, |eye| eye.depth);
-    let plate = warp.eye.and_then(|eye| eye.plate);
+    let mut plate = warp.eye.and_then(|eye| eye.plate);
     if plate.is_some() {
         push.mark |= KNOWN;
     }
-    if warp.eye.is_some() && pengvin_loader::settings::settings().view_deg > 0.0 {
+    // A flat screen has no background plate or inset. Reuse those bindings
+    // for the title's own interface, in its original rectangle, after any disparity.
+    if let Some(ui) = warp.ui {
+        let [l, t, r, b] = ui.placement.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        if r > l && b > t && ui.image.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT != 0 {
+            push.mark |= PANEL_UI;
+            if ui.image.format_info.is_srgb {
+                push.mark |= UI_SRGB_VIEW;
+            }
+            plate = Some(ui.image.default_view);
+            push.box_at = [l, t];
+            push.box_scale = [1.0 / (r - l), 1.0 / (b - t)];
+        }
+    }
+    if !screen && warp.eye.is_some() && pengvin_loader::settings::settings().view_deg > 0.0 {
         push.mark |= EDGE;
     }
     if warp.target.lens {
         push.mark |= LENS;
     }
-    let bands = warp.eye.as_ref().map_or_else(Vec::new, |eye| shown(eye, &warp.target));
+    let bands = warp.eye.as_ref().filter(|_| !screen).map_or_else(Vec::new, |eye| shown(eye, &warp.target));
     let finer = warp.eye.and_then(|eye| eye.finer).map(|finer| finer.view);
     dispatch(warp.cmd, image.default_view, depth, warp.output, [plate, finer], &push, &bands)?;
     static FIRST: [OnceLock<()>; 3] = [const { OnceLock::new() }; 3];
     match warp.eye {
+        Some(eye) if screen => {
+            static FIRST_SCREEN: OnceLock<()> = OnceLock::new();
+            if FIRST_SCREEN.set(()).is_ok() {
+                tracing::info!(?source, depth = ?push.depth_size, out = ?push.out_size,
+                    k = push.k, max_px = push.max_px, fov = eye.values.fov.to_degrees(), "vr.theatre: stereo screen");
+            }
+        }
         Some(eye) => {
             if FIRST[usize::from(eye.sign > 0.0)].set(()).is_ok() {
                 tracing::info!(sigma = eye.sign, ?source, depth = ?push.depth_size, out = ?push.out_size,
@@ -508,6 +533,28 @@ fn from_beside(sign: f32, ipd_mm: f32, aside_m: f32, max_px: u32) -> (f32, f32, 
 /// centre - jitter (as in `external::dlss`). Anything beyond a pixel is no jitter.
 fn usable_jitter(jitter: [f32; 2]) -> [f32; 2] {
     if jitter.iter().all(|j| j.abs() <= 1.0) { jitter } else { [0.0; 2] }
+}
+
+/// Preserve framing on the virtual screen. The far plane is on the
+/// screen and nearer surfaces come forward by at most 12 px per eye.
+/// Invalid projection metadata leaves the complete mono picture intact.
+fn screen_push(eye: &xr::Eye, source: [u32; 2], out: [u32; 2]) -> Push {
+    let mut push = flat_push(source, out);
+    let v = eye.values;
+    let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
+    // Small effective baseline for the title's long camera lenses.
+    if let Ok(w) = maths::warp(&p, source[1], 12.0, 12)
+        && !v.render.contains(&0) && w.k.is_finite() && w.a.is_finite()
+    {
+        push.depth_size = pair(v.render);
+        push.sigma = eye.sign;
+        push.k = w.k;
+        push.a = w.a;
+        push.max_px = w.max_px;
+        push.jitter = usable_jitter(v.jitter);
+        push.mark |= MIRROR;
+    }
+    push
 }
 
 /// The whole picture over the whole target: nothing moves, so what is bound as depth has no effect.
@@ -761,6 +808,28 @@ mod tests {
 
     fn p() -> Projection {
         projection_from(0.1, 10000.0, 60f32.to_radians(), 1.0, FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE)
+    }
+
+    #[test]
+    fn screen_keeps_framing_and_only_splits_valid_depth() {
+        let values = xr::Prepare {
+            render: [2048, 1360], jitter: [0.2, -0.3], motion_scale: [0.0; 2], near: 10000.0, far: 0.15,
+            fov: 28f32.to_radians(), upscaler_flags: FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE,
+            camera: None, frame_ms: 0.0, metres: 1.0, reset: false,
+        };
+        let size = [3072, 2048];
+        let flat = flat_push(size, size);
+        for sign in [-1.0, 1.0] {
+            let mut eye = xr::Eye { depth: Default::default(), values, sign, aside_m: 0.0, plate: None, finer: None };
+            let push = screen_push(&eye, size, size);
+            assert_eq!(push.to_source, flat.to_source);
+            assert_eq!((push.sigma, push.max_px, push.mark, push.box_size), (sign, 12, MIRROR, [0; 2]));
+            assert_eq!(push.depth_size, [2048, 1360]);
+            eye.values.fov = f32::NAN;
+            assert_eq!(screen_push(&eye, size, size), flat);
+            eye.values = xr::Prepare { render: [0; 2], ..values };
+            assert_eq!(screen_push(&eye, size, size), flat);
+        }
     }
 
     #[test]

@@ -44,6 +44,8 @@ impl From<xr::Posef> for Pose {
 /// What one title frame was drawn with.
 #[derive(Clone, Copy, Debug)]
 pub struct Rendered {
+    /// A director other than gameplay owns this picture. Keep the shot on a screen.
+    pub theatre: bool,
     /// The head in LOCAL space, as located.
     pub head: Pose,
     /// Which way the title's camera looked, in LOCAL: the head's orientation, or pitched from it.
@@ -277,7 +279,7 @@ pub fn sample(moves: bool) -> Option<Sample> {
     let (head, heading) = (t.last?, t.center.heading?);
     let (orientation, position) = recentred(heading, t.origin, head.orientation, head.position);
     Some(Sample {
-        rendered: Rendered { head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, wanted_ns, sampled: now, camera: None, aside_m: 0.0 },
+        rendered: Rendered { theatre: false, head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, wanted_ns, sampled: now, camera: None, aside_m: 0.0 },
         recentred: Pose { orientation, position },
     })
 }
@@ -423,7 +425,7 @@ mod tests {
 
     fn drawn(target_ns: i64) -> Rendered {
         let head = Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] };
-        Rendered { head, drawn: head.orientation, moved: true, epoch: 0, target_ns, wanted_ns: target_ns, sampled: Instant::now(), camera: None, aside_m: 0.0 }
+        Rendered { theatre: false, head, drawn: head.orientation, moved: true, epoch: 0, target_ns, wanted_ns: target_ns, sampled: Instant::now(), camera: None, aside_m: 0.0 }
     }
 
     #[test]

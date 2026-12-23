@@ -243,9 +243,44 @@ fn cut(title: &Frame) {
     }
 }
 
+// Director slots and comparison from Amusingdock25/larp-roomscale-vr,
+// larp-hle/src/vehicle.rs (GPL-3.0). The first-person preference can stay
+// set while a completely different director supplies the rendered view.
+fn theatre() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    let director = |offset| crate::vr_arms::pointer(base + offset);
+    matches!((director(0x099f_ece8), director(0x098c_14e8)), (Some(play), Some(now)) if play != now)
+}
+
 fn apply(frame: &mut Frame) {
     let s = settings();
     let title = *frame;
+    let scripted = s.flat_quad && head_on(s) && theatre();
+    static THEATRE: AtomicBool = AtomicBool::new(false);
+    if THEATRE.swap(scripted, Ordering::Relaxed) != scripted {
+        tracing::info!(scripted, title_vfov_deg = title.vfov, "vr.theatre: director changed");
+    }
+    if scripted {
+        // Keep the original framing and position, including through the first frame of a cut.
+        // Carry the decision with *this* depth copy, never the latest camera on another thread.
+        pengvin_xr::overlay::no_aim();
+        *SCOPED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::vr_comfort::leave_play();
+        if let Some(sample) = head::sample(false) {
+            let [x, y, z] = title.position;
+            let at = [x, y, z, f32::from_bits(title.steps)];
+            crate::vr_arms::camera(None, at, &sample);
+            crate::vr_arms::stand(None, at, at, &sample);
+            crate::vr_arms::shoulders(None, at, &sample);
+            if title.near.is_finite() && title.near > 0.0 {
+                frame.near = head::stamp(title.near, head::Rendered { theatre: true, ..sample.rendered });
+            }
+        }
+        return;
+    }
     let wide = cover();
     if let Some(wide) = wide {
         frame.vfov = wide.vfov_deg;
