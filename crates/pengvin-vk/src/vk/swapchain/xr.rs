@@ -2,6 +2,7 @@
 //! Reuse the host's queue lock and slot fences, including when a window present fails.
 
 use super::{FRAMES_IN_FLIGHT, Plane, VkContext};
+use crate::vk::VkBufferAlloc;
 use crate::vk::compose::Space;
 use crate::vk::dlssg::{self, OwnImage, barrier, image_barrier, xr_depth};
 pub use crate::vk::dlssg::Prepare;
@@ -133,8 +134,76 @@ impl Plates {
     }
 }
 
+/// How far away what the wearer aims at is: one texel of the frame's depth, read when the frame's slot comes round again.
+#[derive(Default)]
+struct Reach {
+    /// Four bytes a slot; freed with the device.
+    buffer: Option<VkBufferAlloc>,
+    asked: [Option<(dlssg::Prepare, f32)>; FRAMES_IN_FLIGHT],
+}
+
+/// The title's upscaler flags: depth is 1 at the near plane.
+const DEPTH_INVERTED: u32 = 1 << 3;
+
+/// The distance along the camera's axis of a stored depth, view units.
+fn distance(stored: f32, near: f32, far: f32, inverted: bool) -> f32 {
+    let (near, far) = (near.min(far), near.max(far));
+    let d = if inverted { stored } else { 1.0 - stored };
+    near * far / (near + d.clamp(0.0, 1.0) * (far - near))
+}
+
+impl Reach {
+    /// What the slot's last frame found; its fence has passed.
+    fn read(&mut self, slot: usize) {
+        let Some(((values, stretch), buffer)) = self.asked[slot].take().zip(self.buffer.as_ref()) else { return };
+        // SAFETY: mapped and coherent, a float for every slot, and the card is done with this one.
+        let stored = unsafe { buffer.mapped.cast::<f32>().add(slot).read_volatile() };
+        if stored.is_finite() {
+            let away = distance(stored, values.near, values.far, values.upscaler_flags & DEPTH_INVERTED != 0);
+            pengvin_xr::overlay::found(away * stretch * values.metres);
+        }
+    }
+
+    fn ask(&mut self, ctx: &'static VkContext, cmd: VkCommandBuffer, slot: usize, taken: &xr_depth::Taken) {
+        let [wide, high] = taken.values.render;
+        let Some((rendered, true)) = taken.head else { return };
+        let aspect = wide as f32 / high.max(1) as f32;
+        let Some(([x, y], stretch)) = pengvin_xr::overlay::aim_in(&rendered, taken.values.fov, aspect) else { return };
+        if self.buffer.is_none() {
+            let kind = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            let made = ctx.create_buffer(4 * FRAMES_IN_FLIGHT as u64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kind, false);
+            self.buffer = made.ok().filter(|b| !b.mapped.is_null());
+        }
+        let Some(buffer) = &self.buffer else { return };
+        let region = VkBufferImageCopy2 {
+            sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            pNext: std::ptr::null(),
+            bufferOffset: 4 * slot as u64,
+            bufferRowLength: 0,
+            bufferImageHeight: 0,
+            imageSubresource: VkImageSubresourceLayers { aspectMask: taken.depth.range().aspectMask, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 },
+            imageOffset: VkOffset3D { x: (x * wide as f32) as i32, y: (y * high as f32) as i32, z: 0 },
+            imageExtent: VkExtent3D { width: 1, height: 1, depth: 1 },
+        };
+        let info = VkCopyImageToBufferInfo2 {
+            sType: VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+            pNext: std::ptr::null(),
+            srcImage: taken.depth.image,
+            srcImageLayout: VK_IMAGE_LAYOUT_GENERAL,
+            dstBuffer: buffer.buffer,
+            regionCount: 1,
+            pRegions: &region,
+        };
+        // SAFETY: a recording command buffer; the image and the buffer live past its fence, the structures through the call.
+        unsafe { (ctx.dev.cmd_copy_image_to_buffer2)(cmd, &info) };
+        barrier(ctx, cmd, &[]);
+        self.asked[slot] = Some((taken.values, stretch));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Resources {
+    reach: Reach,
     scratch: Option<OwnImage>,
     held: [Vec<Arc<OwnImage>>; FRAMES_IN_FLIGHT],
     plates: Plates,
@@ -165,6 +234,7 @@ impl Resources {
         let &scene = planes.first()?;
         let mut display = ctx.xr.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
         self.held[slot].clear(); // previous use of this slot passed its fence
+        self.reach.read(slot);
         if !display.active() {
             return None;
         }
@@ -253,6 +323,7 @@ impl Resources {
         let result = match (work, taken) {
             (Work::Eyes([left, right]), Some(taken)) => {
                 self.held[slot].push(Arc::clone(&taken.depth));
+                self.reach.ask(ctx, cmd, slot, &taken);
                 let plate = if settings.late_split_holes.remembers() {
                     self.plates.make(ctx, cmd, scene, &taken).unwrap_or_else(|error| {
                         static ONCE: OnceLock<()> = OnceLock::new();
@@ -521,5 +592,14 @@ mod tests {
         assert_eq!((waits[0].semaphore, waits[0].value), (7, 0));
         assert_eq!((waits[1].semaphore, waits[1].value), (9, 8));
         assert_eq!(waits[1].stageMask, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    }
+
+    #[test]
+    fn a_stored_depth_is_a_distance() {
+        for (near, far, inverted, at_near) in [(10000.0, 0.15, true, 1.0), (0.15, 10000.0, false, 0.0)] {
+            assert!((distance(at_near, near, far, inverted) - 0.15).abs() < 1e-4);
+            assert!(distance(1.0 - at_near, near, far, inverted) > 9000.0);
+        }
+        assert!((distance(0.15 / 12.0, 10000.0, 0.15, true) - 12.0).abs() < 0.05);
     }
 }

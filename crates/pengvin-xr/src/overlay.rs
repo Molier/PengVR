@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use ash::vk::{self, Handle};
 use openxr as xr;
 use vixr_core::motion::steer;
-use vixr_core::stereo::orient::{qmul, qrot};
+use vixr_core::stereo::orient::{qconj, qmul, qrot};
 
 use crate::{G, XrError, head, swapchain};
 
@@ -80,6 +80,43 @@ fn marks() -> std::sync::MutexGuard<'static, Marks> {
 /// recentred origin. The interface's middle, with the title's crosshair, goes there too when that is the mark.
 pub fn aim(look: [f32; 2], eye: [f32; 3], away: f32, mark: Mark) {
     marks().dot = Some(Dot { look, eye, away, mark, at: Instant::now() });
+}
+
+/// How far from the eye what is aimed at is, metres, by the picture's own depth.
+static REACH: Mutex<Option<(f32, Instant)>> = Mutex::new(None);
+/// Nearer things are the gun and the hands; beyond the last both eyes see the same.
+const REACHES: [f32; 2] = [0.9, 60.0];
+
+/// The distance found for a frame; it comes over some frames, or an edge under the aim makes the mark jump.
+pub fn found(metres: f32) {
+    if !metres.is_finite() || metres < REACHES[0] {
+        return;
+    }
+    let mut reach = REACH.lock().unwrap_or_else(|e| e.into_inner());
+    let new = metres.min(REACHES[1]);
+    let last = reach.filter(|(_, at)| at.elapsed() < STALE).map_or(new, |(last, _)| last);
+    *reach = Some((last * (new / last).powf(0.35), Instant::now()));
+}
+
+/// How far away the mark belongs.
+pub fn reach() -> Option<f32> {
+    let reach = *REACH.lock().unwrap_or_else(|e| e.into_inner());
+    reach.filter(|(_, at)| at.elapsed() < 2 * STALE).map(|(metres, _)| metres)
+}
+
+/// Where in a frame's picture the aim is, `0..1` from its upper left corner, and how much longer the way there is than
+/// its depth. `None` outside the picture.
+pub fn aim_in(rendered: &head::Rendered, fov_y: f32, aspect: f32) -> Option<([f32; 2], f32)> {
+    let dot = marks().dot.filter(|dot| dot.at.elapsed() < STALE)?;
+    let (_, at) = dot_pose(&dot, &head::center()?);
+    let off = std::array::from_fn(|i| at[i] - rendered.head.position[i]);
+    in_picture(qrot(qconj(rendered.drawn), off), fov_y, aspect)
+}
+
+fn in_picture([x, y, z]: [f32; 3], fov_y: f32, aspect: f32) -> Option<([f32; 2], f32)> {
+    let half = (fov_y * 0.5).tan();
+    let at = [0.5 - x / z / (2.0 * half * aspect), 0.5 + y / z / (2.0 * half)];
+    (z < -1e-3 && at.iter().all(|v| (0.0..1.0).contains(v))).then(|| (at, (x * x + y * y + z * z).sqrt() / -z))
 }
 
 /// The title does not aim apart from the head.
@@ -508,5 +545,16 @@ mod tests {
         for i in 0..3 {
             assert!((p[i] + back[i] - (eye[i] + center.position[i])).abs() < 1e-3, "{p:?} {back:?}");
         }
+    }
+
+    #[test]
+    fn the_aim_is_found_in_the_picture() {
+        let ([x, y], stretch) = in_picture([0.0, 0.0, -5.0], 1.5, 1.5).unwrap();
+        assert!((x - 0.5).abs() < 1e-6 && (y - 0.5).abs() < 1e-6 && (stretch - 1.0).abs() < 1e-6);
+        // To the right and up is right and up in the picture, whose upper edge is half the angle away.
+        let up = (0.75f32).tan() * 5.0;
+        let ([x, y], stretch) = in_picture([1.0, 0.99 * up, -5.0], 1.5, 1.5).unwrap();
+        assert!(x > 0.5 && (0.0..0.01).contains(&y) && stretch > 1.3);
+        assert!(in_picture([0.0, 1.01 * up, -5.0], 1.5, 1.5).is_none() && in_picture([0.0, 0.0, 5.0], 1.5, 1.5).is_none());
     }
 }

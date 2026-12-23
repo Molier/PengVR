@@ -518,7 +518,7 @@ pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
             };
             // The same direction and place, in the room's metres.
             let fit = fit();
-            overlay::aim([wrap(camera[0] - body), camera[1]], fit.into_room(s.eye), AIM_DIST_M * fit.world_scale, mark);
+            overlay::aim([wrap(camera[0] - body), camera[1]], fit.into_room(s.eye), overlay::reach().unwrap_or(AIM_DIST_M) * fit.world_scale, mark);
         } else {
             overlay::no_aim();
         }

@@ -45,7 +45,7 @@ pub(super) fn prepare(cmd: VkCommandBuffer, depth: &crate::upscaler::Image, valu
                 ctx,
                 size,
                 format,
-                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                 aspect,
                 "XR depth",
             )
