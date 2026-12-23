@@ -787,7 +787,7 @@ Nothing is copied.
 From Amusingdock25's larp-roomscale-vr (<https://github.com/Amusingdock25/larp-roomscale-vr>, commit `e5931b8`,
 GPL-3.0), `crates/larp-gpu/src/vr/`; in `crates/vixr-core/src/`: `comfort/blink.rs` (`blink.rs`),
 `comfort/crouch_eyes.rs` (`crouch.rs`), `comfort/cutscene.rs` (`play.rs`, the theatre), `ui/wrist_gaze.rs` (`play.rs`, the
-wrist panel). `comfort/step_smooth.rs` takes only a behaviour and numbers noted from Valve's Half-Life: Alyx; no code,
+wrist panel). `motion/wheel.rs` `title_stick` (`steer.rs`, the title's stick against how far its wheel turns). `comfort/step_smooth.rs` takes only a behaviour and numbers noted from Valve's Half-Life: Alyx; no code,
 text or asset of that game is here.
 
 From vivr (GTA6 VR, commit `6abf540`, GPL-3.0-or-later), `vivr/src/body.rs`: `comfort/body_follow.rs`.

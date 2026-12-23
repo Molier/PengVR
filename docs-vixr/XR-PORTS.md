@@ -30,6 +30,8 @@ What `VI-XR` took from other mods rather than wrote again: where from, which set
 | Near someone who fights the player the gun goes slower than the hand | `aim_help` | Valve's source-sdk-2013 (`GetAutoaimScore`, `AutoaimDeflection`; rules and numbers) | `vixr-core/motion/aim_help.rs`, `pengvin-runtime/vr_people.rs` | unit tests; in the title people are found, the slowing itself not yet seen |
 | The other hand closes round an aimed pistol without its grip held | `two_handed` | ours | `vixr-play/lib.rs`, `apps/pengvin/src/vr_arms.rs` | seen in the title on a simulated headset |
 | A small red dot in the glass of a pistol's red-dot sight, only for an eye behind it, far away on the barrel's line | `sight` | the behaviour of Titanfall 2 VR and Half-Life: Alyx (closed; behaviour only) | `vixr-core/interact/ads.rs` `behind_glass`, `pengvin-xr/overlay.rs` | unit tests; not yet seen in the title |
+| Both grips on a car's wheel steer it; the stick steers without them | `steer_deg` 90 | the title's measured steering curve: Amusingdock25/larp-roomscale-vr `steer.rs` | `vixr-core/motion/wheel.rs`, `vixr-play/lib.rs` | unit tests; seen in the title on a simulated headset: 60 degrees turned the car 44 degrees in 2.5 s |
+| In a seat the head turns the title's look and the hand only while it shoots | `vehicle_aim` | ours | `vixr-play/lib.rs` | unit tests |
 | No reload that was not asked for | `reload_hand` | jokinclown1/gta6-vr-mod `hk_rt` | `apps/pengvin/src/vr_shots.rs` | seen in the title on a simulated headset |
 
 ## Gunplay

@@ -146,6 +146,10 @@ struct Pad {
     wheel: WheelSteering,
     wheel_held: bool,
     wheel_sent: (f32, f32),
+    /// Which mark hangs on the aim and how large, 1 at the hip; for the log.
+    mark: (Option<overlay::Mark>, f32),
+    /// When the log last told what a vehicle is sent.
+    drive_said: f32,
     crouch: Crouch,
     swings: [Swing; 2],
     magazine: Magazine,
@@ -600,6 +604,7 @@ pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
                 () if play.aim_dot => overlay::Mark::Dot,
                 () => overlay::Mark::Title,
             };
+            s.pad.mark = (Some(mark), size);
             // The same direction and place, in the room's metres.
             let fit = fit();
             let reach = overlay::reach().unwrap_or(AIM_DIST_M);
@@ -610,6 +615,7 @@ pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
                 None => overlay::aim([wrap(camera[0] - body), camera[1]], fit.into_room(s.eye), reach * fit.world_scale, mark),
             }
         } else {
+            s.pad.mark = (None, 0.0);
             overlay::no_aim();
         }
         Some(body)
@@ -718,6 +724,10 @@ pub fn pad() -> Option<ControllerState> {
         }
         if shaped.buttons & button::RIGHT_SHOULDER != 0 {
             s.pad.shot_at = Some(Instant::now());
+        }
+        if mode == Mode::Vehicle && now - s.pad.drive_said >= 1.0 {
+            s.pad.drive_said = now;
+            tracing::info!(stick = ?shaped.sticks[0], pedals = ?shaped.triggers, by_hand = s.pad.wheel_held, wheel = s.pad.wheel_sent.0, "vr.play: driving");
         }
         s.pad.last_move_stick = shaped.sticks[0];
         s.pad.last_turn_x = if shaped.turn.abs() > shaped.sticks[1][0].abs() { shaped.turn } else { shaped.sticks[1][0] };
@@ -1179,7 +1189,7 @@ fn report() {
         "vr.play: per second");
     if let Some([now, ahead, held]) = stats.shake.degrees() {
         let (help_deg, help_on, there) = state(|s| (s.help.degrees(), s.help.on.is_some(), s.people.as_ref().map_or_else(Vec::new, |(_, there)| ways(there))));
-        tracing::info!(now, ahead, held, help_deg, help_on, ?there, lead_ms = head::lead_ms(), zoom = state(|s| s.zoom), long = state(|s| s.long), "vr.aim: shake of the gun hand per second, degrees");
+        tracing::info!(now, ahead, held, help_deg, help_on, ?there, lead_ms = head::lead_ms(), zoom = state(|s| s.zoom), mark = ?state(|s| s.pad.mark), long = state(|s| s.long), "vr.aim: shake of the gun hand per second, degrees");
     }
     if !stats.aims.is_empty() {
         tracing::info!(aims = ?stats.aims, "vr.aim: trace");
