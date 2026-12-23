@@ -10,6 +10,7 @@
 
 pub mod crop;
 pub mod gaze;
+pub mod gazecam;
 pub mod hidden;
 pub mod inset;
 pub mod mask;
