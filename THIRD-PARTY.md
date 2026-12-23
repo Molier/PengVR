@@ -678,6 +678,12 @@ features = ["loaded"]` so the OpenXR loader is dlopen'd at run time and no runti
 statically linked. `ash` (already used by `crates/pengvin-experiments`, same MIT/Apache-2.0
 dual licence) is reused unchanged at the version the workspace already locks.
 
+## VI-XR title clock (`apps/pengvin/src/vr_clock.rs`)
+
+From bvrmods/larp-vr (<https://github.com/BVRMods/larp-vr>, GPL-3.0), `crates/larp-game/src/hooks.rs` (`GameTimer`) and
+`apps/larp/src/hooks.rs` (`timer_updated`): the address and prologue of the title's clock update, its last count and
+counter, its step limits, and holding the clock by moving that count.
+
 ## VI-XR title camera (`apps/pengvin/src/vr_camera.rs`)
 
 From egaliTechnology/larp-vr (<https://github.com/egaliTechnology/larp-vr>, commit `9ead949`, GPL-3.0),
