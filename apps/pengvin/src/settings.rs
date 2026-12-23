@@ -1368,6 +1368,9 @@ pengvin_core::section! {
         #[title = "Menus as a flat screen"]
         #[help = "With openxr on and late_split sbs, shows frames without a 3D picture as a screen two metres ahead."]
         pub flat_quad: bool = false,
+        #[title = "Depth on the cinema screen"]
+        #[help = "Experimental. Use the title's own depth for a shallow stereo effect on scripted shots. Menus and video without depth stay flat."]
+        pub flat_depth: bool = false,
         #[title = "Height (metres)"]
         #[help = "Raises the eyes above where the title puts them, or lowers them, -0.8 to 0.8. Needs head_pose."]
         pub height_m: f32 = 0.0,
@@ -2588,6 +2591,7 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         head_pose: s.vr.head_pose,
         camera_base: s.vr.camera_base,
         flat_quad: s.vr.flat_quad,
+        flat_depth: s.vr.flat_depth,
         height_m: s.vr.height_m,
         world_scale: s.vr.world_scale,
         reach: s.vr.reach,

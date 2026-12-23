@@ -24,6 +24,12 @@ const PANEL_DENSITY: f32 = 27.5;
 const TEST_LENS: ([[f32; 4]; 2], u32) = ([[-1.672, 1.208, 1.1767, -1.7258], [-1.208, 1.672, 1.1767, -1.7258]], 3036);
 /// The flat picture without the interface over it, metres wide (62 degrees).
 const QUAD_WIDE: f32 = 2.4;
+/// Match central source samples to the panel. At the edges a planar
+/// display has more samples per degree, never fewer.
+fn screen_width(pixels: u32) -> f32 {
+    interface::AWAY * (pixels as f32).to_radians() / PANEL_DENSITY
+}
+
 /// Presents without a 3D frame that still show the last one, so that a lone miss is no flash of the quad.
 const HELD_PRESENTS: u32 = 6;
 const AHEAD: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -202,7 +208,7 @@ pub enum Content {
     /// A scope's picture of this size: a lens over the last 3D picture, or flat when there is none.
     Lens { size: [u32; 2] },
     /// A confirmed scripted shot. No grace period for missing depth.
-    Theatre { size: [u32; 2] },
+    Theatre { size: [u32; 2], stereo: bool },
 }
 
 /// What to draw for a frame, into images that are ours until [`Display::finish`].
@@ -210,12 +216,14 @@ pub enum Content {
 pub enum Work {
     Eyes([Target; 2]),
     Quad(Target),
+    /// Scripted picture and its depth, with the original framing for each eye.
+    StereoScreen([Target; 2]),
 }
 
 enum Layer {
     Views { views: Vec<xr::View>, local: bool },
     /// Metres; `panel`: where the interface hangs instead of fixed to the head.
-    Quad { wide: f32, height: f32, panel: bool },
+    Quad { wide: f32, height: f32, panel: bool, stereo: bool },
     Lens,
 }
 
@@ -301,6 +309,9 @@ pub struct Display {
     whole: [[f32; 4]; 2],
     set: usize,
     quad: Option<Eye>,
+    screen_right: Option<Eye>,
+    // A previous size can still be in a submitted command buffer.
+    old_screens: Vec<Eye>,
     /// The last projection sent, whose images the runtime still has.
     last: Option<(Vec<xr::View>, bool)>,
     /// When a scope's picture last went into the quad's images as a lens.
@@ -417,6 +428,8 @@ impl Binding {
             whole: [[-1.0, 1.0, 1.0, -1.0]; 2],
             set: 0,
             quad: None,
+            screen_right: None,
+            old_screens: Vec::new(),
             last: None,
             lens: None,
             misses: 0,
@@ -588,15 +601,26 @@ impl Display {
         ))
     }
 
-    fn acquire_quad(&mut self, source: [u32; 2]) -> Result<(Work, Layer), XrError> {
-        if self.quad.is_none() {
-            let format = swapchain_format(&self.session)?;
-            self.quad = Some(Eye::new(&self.session, format, size(source[0], source[1]))?);
+    fn acquire_quad(&mut self, source: [u32; 2], panel: bool, stereo: bool) -> Result<(Work, Layer), XrError> {
+        let pixels = size(source[0], source[1]);
+        let wide = if panel { screen_width(pixels[0]) } else { QUAD_WIDE };
+        let height = wide * source[1] as f32 / source[0].max(1) as f32;
+        for slot in [&mut self.quad, &mut self.screen_right].into_iter().take(if stereo { 2 } else { 1 }) {
+            if slot.as_ref().is_none_or(|eye| eye.whole.width < pixels[0] as i32 || eye.whole.height < pixels[1] as i32) {
+                let format = swapchain_format(&self.session)?;
+                self.old_screens.extend(slot.replace(Eye::new(&self.session, format, pixels)?));
+            }
+            slot.as_mut().unwrap().show_part(pixels);
         }
-        let quad = self.quad.as_mut().unwrap();
-        let height = QUAD_WIDE * source[1] as f32 / source[0].max(1) as f32;
         let queue = self.pacer.as_ref().map(|p| &p.host.queue);
-        Ok((Work::Quad(quad.acquire([0.0; 4], AHEAD, 0.0, queue)?), Layer::Quad { wide: QUAD_WIDE, height, panel: false }))
+        let left = self.quad.as_mut().unwrap().acquire([0.0; 4], AHEAD, 0.0, queue)?;
+        let work = if stereo {
+            let right = self.screen_right.as_mut().unwrap().acquire([0.0; 4], AHEAD, 0.0, queue)?;
+            Work::StereoScreen([left, right])
+        } else {
+            Work::Quad(left)
+        };
+        Ok((work, Layer::Quad { wide, height, panel, stereo }))
     }
 
     fn release(&mut self) -> Result<(), XrError> {
@@ -605,6 +629,9 @@ impl Display {
         }
         if let Some(quad) = &mut self.quad {
             quad.release()?;
+        }
+        if let Some(right) = &mut self.screen_right {
+            right.release()?;
         }
         self.interface.release()
     }
@@ -736,7 +763,7 @@ impl Display {
         let mut step = Step([tenths(self.came, begun), 0, 0, 0, 0, (period.as_nanos() / 100_000) as i32, 0]);
         let prepared = match (&self.pacer, content) {
             (Some(pacer), Content::Scene { .. }) => pacer.make_room(pacer::PENDING),
-            (Some(pacer), Content::Flat { size: [width, _], .. } | Content::Theatre { size: [width, _] }) if width > 0 => pacer.make_room(1),
+            (Some(pacer), Content::Flat { size: [width, _], .. } | Content::Theatre { size: [width, _], .. }) if width > 0 => pacer.make_room(1),
             _ => Ok(()),
         }
         .and_then(|()| self.prepare(&state, content))
@@ -775,7 +802,7 @@ impl Display {
         let source = match content {
             Content::Nothing => return Ok(None),
             Content::Scene { .. } => None,
-            Content::Flat { size, .. } | Content::Theatre { size } | Content::Lens { size } => Some(size),
+            Content::Flat { size, .. } | Content::Theatre { size, .. } | Content::Lens { size } => Some(size),
         };
         let Some(fixed) = self.locate(state, &self.spaces.head)? else {
             self.counts.invalid += 1;
@@ -788,7 +815,7 @@ impl Display {
         }
         if let (Content::Lens { size }, true, None) = (content, self.last.is_some(), &self.pacer) {
             self.misses = 0;
-            let (work, _) = self.acquire_quad(size)?;
+            let (work, _) = self.acquire_quad(size, false, false)?;
             let work = match work {
                 Work::Quad(target) => Work::Quad(Target { lens: true, ..target }),
                 eyes => eyes,
@@ -802,7 +829,9 @@ impl Display {
         match source {
             Some(size) if size[0] > 0 && (self.last.is_none() || matches!(content, Content::Theatre { .. } | Content::Lens { .. }) || self.misses > HELD_PRESENTS) => {
                 self.last = None;
-                self.acquire_quad(size).map(Some)
+                let panel = !matches!(content, Content::Lens { .. });
+                let stereo = matches!(content, Content::Theatre { stereo: true, .. });
+                self.acquire_quad(size, panel, stereo).map(Some)
             }
             _ => Ok(None),
         }
@@ -816,7 +845,8 @@ impl Display {
         picture: Option<interface::Picture>,
     ) -> Result<Option<(Work, Layer, Option<Target>)>, XrError> {
         let Some((work, layer)) = made else { return Ok(None) };
-        let Some(picture) = picture else {
+        // The title interface is already composited into the flat picture.
+        let Some(picture) = picture.filter(|_| !matches!(layer, Layer::Quad { panel: true, .. })) else {
             self.interface.hide();
             return Ok(Some((work, layer, None)));
         };
@@ -826,7 +856,7 @@ impl Display {
             // The flat picture is the interface's background: both hang in the same place.
             Layer::Quad { height, .. } if target.is_some() => {
                 let wide = interface::metres(picture.wide_deg);
-                Layer::Quad { wide, height: height * wide / QUAD_WIDE, panel: true }
+                Layer::Quad { wide, height: height * wide / QUAD_WIDE, panel: true, stereo: false }
             }
             layer => layer,
         };
@@ -865,7 +895,7 @@ impl Display {
         let ending = Instant::now();
         let release = if self.pacer.is_some() && submitted {
             // The pacer releases them, when the card has drawn them.
-            self.eyes.iter_mut().flatten().chain(&mut self.quad).for_each(Eye::give);
+            self.eyes.iter_mut().flatten().chain(&mut self.quad).chain(&mut self.screen_right).for_each(Eye::give);
             self.interface.give();
             Ok(())
         } else {
@@ -916,10 +946,11 @@ impl Display {
                     None => self.end_empty(&pair.state)?,
                 }
             }
-            Layer::Quad { wide, height, panel } => {
+            Layer::Quad { wide, height, panel, stereo } => {
                 let quad = self.quad.as_ref().unwrap();
                 let backdrop = Backdrop::Quad {
                     chain: Arc::clone(&quad.chain),
+                    right: stereo.then(|| Arc::clone(&self.screen_right.as_ref().unwrap().chain)),
                     extent: quad.extent,
                     size: xr::Extent2Df { width: wide, height },
                     on_panel: panel,
@@ -1032,6 +1063,14 @@ mod tests {
         assert!(!even.early(std::time::Duration::ZERO, i64::MAX));
         (0..60).for_each(|_| even.shown(1));
         assert!(!even.holds(1, false) && !even.holds(2, true));
+    }
+
+    #[test]
+    fn flat_pixel_pitch_matches_the_panel_at_the_centre() {
+        for width in [1920, 3072, 3840] {
+            let degrees = (screen_width(width) / (interface::AWAY * width as f32)).atan().to_degrees();
+            assert!((1.0 / degrees - PANEL_DENSITY).abs() < 0.001);
+        }
     }
 
     #[test]

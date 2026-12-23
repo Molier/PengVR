@@ -21,6 +21,8 @@ use std::sync::{Arc, OnceLock};
 pub struct Warp<'a> {
     pub cmd: VkCommandBuffer,
     pub scene: Plane<'a>,
+    /// A flat screen composites the premultiplied interface after the scene.
+    pub ui: Option<Plane<'a>>,
     /// Which eye and from what; none fills the target with the whole picture as it is.
     pub eye: Option<Eye>,
     pub output: VkImageView,
@@ -209,6 +211,8 @@ impl Reach {
 #[derive(Default)]
 pub(super) struct Resources {
     reach: Reach,
+    /// Read only after this present slot's fence, never wait on a query.
+    screen_times: [Option<(Arc<super::CompositionQuery>, bool)>; FRAMES_IN_FLIGHT],
     scratch: Option<OwnImage>,
     held: [Vec<Arc<OwnImage>>; FRAMES_IN_FLIGHT],
     plates: Plates,
@@ -240,6 +244,12 @@ impl Resources {
         let mut display = ctx.xr.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
         self.held[slot].clear(); // previous use of this slot passed its fence
         self.reach.read(slot);
+        let mut previous = self.screen_times[slot].take();
+        if let Some((query, stereo)) = &previous
+            && let Ok(Some(ns)) = query.duration_ns(1_000_000_000)
+        {
+            tracing::info!(stereo, gpu_ms = ns as f64 / 1e6, "vr.theatre: screen timing");
+        }
         if !display.active() {
             return None;
         }
@@ -291,7 +301,7 @@ impl Resources {
                     tracing::info!(?source, depth = ?t.values.render, fov = t.values.fov.to_degrees(), tagged = t.head.unwrap().1,
                         "vr.theatre: title depth");
                 }
-                Content::Theatre { size: source }
+                Content::Theatre { size: source, stereo: settings.flat_depth && t.head.is_some_and(|(_, exact)| exact) }
             }
             // Through a scope: a lens in the world, or on the panel, where its zoom is one.
             (Some(_), _) if scope && settings.vr_play.scope_lens && settings.pacing != Pacing::Refresh => Content::Lens { size: source },
@@ -338,6 +348,16 @@ impl Resources {
             recorded: false,
             point,
         };
+        if settings.vr_trace && matches!(work, Work::StereoScreen(_) | Work::Quad(_))
+            && let Some(clock) = super::CompositionClock::for_queue(ctx, ctx.graphics_queue().family())
+            && let Some(mut q) = previous.take().map(|(q, _)| q).or_else(|| clock.allocate())
+            && let Some(pool) = Arc::get_mut(&mut q)
+        {
+            clock.reset(pool, 1);
+            // SAFETY: this slot is idle and the command buffer is recording.
+            unsafe { (ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, q.pool(), 0) };
+            self.screen_times[slot] = Some((q, matches!(work, Work::StereoScreen(_))));
+        }
         let result = match (work, taken) {
             (Work::Eyes([left, right]), Some(taken)) => {
                 self.held[slot].push(Arc::clone(&taken.depth));
@@ -371,17 +391,31 @@ impl Resources {
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
                 let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer });
                 self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
-                    record(Warp { cmd, scene, eye, output, target })
+                    record(Warp { cmd, scene, ui: None, eye, output, target })
                 })
             }
             (Work::Quad(target), taken) => {
                 self.held[slot].extend(taken.map(|taken| Arc::clone(&taken.depth)));
+                let ui = over.copied().filter(|_| !target.lens && interface.is_none());
                 self.draw(ctx, cmd, &[(target, None)], |target, eye, output| {
-                    record(Warp { cmd, scene, eye, output, target })
+                    record(Warp { cmd, scene, ui, eye, output, target })
                 })
             }
-            (Work::Eyes(_), None) => Err("eyes without a 3D picture".to_owned()),
+            (Work::StereoScreen([left, right]), Some(taken)) => {
+                self.held[slot].push(Arc::clone(&taken.depth));
+                let at = |sign| Some(Eye {
+                    depth: taken.depth.view, values: taken.values, sign, aside_m: 0.0, plate: None, finer: None,
+                });
+                self.draw(ctx, cmd, &[(left, at(-1.0)), (right, at(1.0))], |target, eye, output| {
+                    record(Warp { cmd, scene, ui: over.copied(), eye, output, target })
+                })
+            }
+            (Work::Eyes(_) | Work::StereoScreen(_), None) => Err("eyes without a 3D picture".to_owned()),
         };
+        if let Some((q, _)) = &self.screen_times[slot] {
+            // SAFETY: the matching pool lives on the slot until its next fence.
+            unsafe { (ctx.dev.cmd_write_timestamp2)(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, q.pool(), 1) };
+        }
         if let Some((plane, target)) = interface {
             copy(ctx, cmd, plane.image.image, &target);
         }

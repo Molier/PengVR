@@ -36,6 +36,7 @@ pub struct Settings {
     pub head_pose: crate::stereo::HeadPose,
     pub camera_base: crate::stereo::CameraBase,
     pub flat_quad: bool,
+    pub flat_depth: bool,
     /// Metres the eyes are above where the title puts them.
     pub height_m: f32,
     /// Above 1 the world seems larger; 0 is 1.
