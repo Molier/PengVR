@@ -147,6 +147,8 @@ struct Pad {
     /// The gun is at an eye.
     sights: EyeGate,
     sights_at: f32,
+    /// How far the eye is beside the sights' line and behind the hand (cm), and off the barrel's way (degrees); for the log.
+    to_sights: [f32; 3],
     /// When the title's reload button was sent last.
     reload_at: Option<Instant>,
     aims_since: Option<Instant>,
@@ -934,6 +936,7 @@ impl State {
         });
         let was = self.pad.sights.active;
         let ((beside, behind, side), facing) = at.unwrap_or(((f32::INFINITY, f32::INFINITY, 0.0), 180.0));
+        self.pad.to_sights = [beside * 100.0, behind * 100.0, facing];
         let keeps = if self.zoom > 1.5 { ads::RELEASE_HOLD_S } else { 0.0 };
         let at_eye = self.pad.sights.step(at.map(|_| (beside, behind, facing)), keeps, dt);
         if at_eye && !was && self.pad.eye_share <= 0.0 {
@@ -1054,14 +1057,14 @@ fn report() {
             let stats = std::mem::replace(&mut s.stats, Stats { since: Some(Instant::now()), ..Stats::default() });
             s.stats.asked = stats.asked;
             let ready = s.ready.is_some_and(|at| at.elapsed() < READY);
-            (stats, s.steer, s.look, s.head_yaw, s.armed, ready, s.grips)
+            (stats, s.steer, s.look, s.head_yaw, s.armed, ready, s.grips, s.pad.to_sights)
         })
     }) else {
         return;
     };
-    let (stats, steer, look, head_yaw, armed, ready, grips) = line;
+    let (stats, steer, look, head_yaw, armed, ready, grips, sights) = line;
     let deg = |a: [f32; 2]| a.map(f32::to_degrees);
-    tracing::info!(looks = stats.looks, nudges = stats.nudges, led = stats.led, locked = stats.locked, lead = ?steer.lead(), armed, ready, ?grips,
+    tracing::info!(looks = stats.looks, nudges = stats.nudges, led = stats.led, locked = stats.locked, lead = ?steer.lead(), armed, ready, ?grips, ?sights,
         first_person = ?first_person::shown(), vehicle = turn::in_vehicle(), body_deg = ?steer.base().map(f32::to_degrees),
         head_yaw_deg = head_yaw.to_degrees(), hand_deg = ?stats.hand.map(deg), look_deg = ?deg(look),
         camera_deg = ?deg(stats.camera), miss_deg = stats.miss / stats.led.max(1) as f32, miss_max_deg = stats.miss_max,
