@@ -770,7 +770,7 @@ mod tests {
     fn a_plate_follows_the_camera_and_starts_anew_without_one() {
         let values = xr::Prepare {
             render: [1920, 1280], jitter: [0.2, -0.3], motion_scale: [0.0; 2], near: 10000.0, far: 0.15,
-            fov: 90f32.to_radians(), upscaler_flags: FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE, camera: None, frame_ms: 0.0, metres: 1.0,
+            fov: 90f32.to_radians(), upscaler_flags: FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE, camera: None, frame_ms: 0.0, metres: 1.0, reset: false,
         };
         let rows = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
         let now = xr::Seen { values, camera: (rows, [10.0, 0.0, 0.0]) };
