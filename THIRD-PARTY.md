@@ -744,12 +744,17 @@ on (`gh_ffq`; `crates/vixr-core/src/motion/arm_rig.rs`), the picture taken from 
 `crates/pengvin-vk/src/vk/swapchain/xr.rs`), the routines of a
 round and of a reload, the body drawn under the wearer's head (`bs20_neck`, `bs20_obj`;
 `crates/vixr-core/src/comfort/own_body.rs`), the sleeves that ride on an arm (`cl71_learn`;
-`crates/vixr-core/src/motion/sleeves.rs`), and that no reload starts unasked (`hk_fireinfo`, `hk_rt`, `rt_decide`; `apps/pengvin/src/vr_shots.rs`).
+`crates/vixr-core/src/motion/sleeves.rs`), and that no reload starts unasked (`hk_fireinfo`, `hk_rt`, `rt_decide`; `apps/pengvin/src/vr_shots.rs`),
+and that a round leaves the gun as the hand holds it, unbent (`bs88_shot`, `bs90_start`, `bs_event`, `ab21_install`; the same file).
 The hold learnt once and then kept is egaliTechnology/larp-vr's (`96845cc`, GPL-3.0, `place_with_anim_body`).
 Where the other hand takes the gun is the rule of REFramework (<https://github.com/praydog/REFramework>, commit
 `d8f215ac`, MIT License, Copyright (c) 2019 praydog), `RE8VR.cpp`; no code of it is copied.
 How far each kind of gun kicks back and up, and for how long, are numbers measured in the recoil animations of Valve's
-Half-Life: Alyx (`vr_shots.rs`); nothing else of that game, no code, text or asset, is here.
+Half-Life: Alyx (`vr_shots.rs`), and so are the trigger finger's angles (`crates/vixr-core/src/motion/trigger_finger.rs`);
+nothing else of that game, no code, text or asset, is here. That finger's rule, and how a hand's thumb is told, are
+vilaherba-design's gta6-vr, `vivr/src/fingers.rs` (GPL-3.0), written anew.
+How long each class of gun is smoothed (`crates/vixr-core/src/motion/gun_hold.rs`) and when an eye counts as behind the
+sights (`crates/vixr-core/src/interact/ads.rs`) are numbers of CircuitLord's Titanfall 2 VR, a closed mod: no code, text or file of it is here.
 
 ## VI-XR background plate (`crates/pengvin-gpu/src/external/plate.comp`, `crates/vixr-core/src/stereo/plate.rs`)
 

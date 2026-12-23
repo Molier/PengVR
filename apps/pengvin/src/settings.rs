@@ -1265,7 +1265,7 @@ pengvin_core::section! {
         #[help = "Steps the camera to first person once, when play begins. Needs title.first_person."]
         pub first_person_start: bool = false,
         #[title = "Arms at the hands"]
-        #[help = "In first person on foot, the player's own arms and the gun are drawn where the controllers are. Reloads and other hand animations are then not seen. Needs controllers, and aim = hand or head; not with left_handed."]
+        #[help = "In first person on foot, the player's own arms and the gun are drawn where the controllers are. Reloads and other hand animations are then not seen. Needs controllers, and aim = hand or head. With left_handed the character's right arm holds the gun at the left controller."]
         pub arms: bool = false,
         #[title = "Aim from vehicles"]
         #[help = "In first person in a vehicle, aim works as on foot: the view stays with the head and the car, the gun follows the hand while one is out. The right stick then does not look around. Needs aim = hand or head."]

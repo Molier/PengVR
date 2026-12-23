@@ -432,6 +432,11 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample, gun: bool) -> Op
     let fit = Fit::new(s.world_scale, s.height_m);
     let eye = fit.into_title(seen.recentred.position);
     let mut hands = input::hands_at(seen);
+    // The title holds guns in its right hand, whichever hand of the wearer's that is: a left-handed one's gun is in the
+    // left controller, held by the title's right arm.
+    if s.vr_play.left_handed {
+        hands.swap(input::LEFT, input::RIGHT);
+    }
     // The very hand the title was made to aim, or the gun would point beside its rounds and tremble.
     if let Some(held) = vixr_play::gun().filter(|_| gun) {
         hands[input::RIGHT] = Some(held);
@@ -861,10 +866,6 @@ unsafe extern "win64" fn held_matrix(entity: usize, out: *mut Matrix, flag: u8) 
 /// `base` is the title's image, `size` bytes, mapped, and none of its code has run yet.
 pub unsafe fn install(base: usize, size: usize) {
     if !asked() {
-        return;
-    }
-    if settings().vr_play.left_handed {
-        tracing::warn!("vr.arms: the title holds guns in the right hand; with left_handed the arms stay the animation's");
         return;
     }
     let hooks: [(usize, &[u8], usize, &AtomicUsize); 3] = [
