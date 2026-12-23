@@ -6,8 +6,8 @@ use crate::d3d12x::backend::{
 use crate::d3d12x::indirect;
 use crate::d3d12x::marks::{self, Kind};
 
-#[cfg_attr(feature = "frame-work", derive(Debug, serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy)]
+#[cfg_attr(feature = "frame-work", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum DrawCall {
     Vertices { count: u32, instances: u32, first: u32, first_instance: u32 },
     Indexed { count: u32, instances: u32, first: u32, base_vertex: i32, first_instance: u32 },
