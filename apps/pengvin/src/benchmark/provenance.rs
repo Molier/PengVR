@@ -541,6 +541,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "dev.dlss_frame_generation_camera"
         | "dev.benchmark_allow_fg"
         | "dev.fg_capture_on_measured"
+        | "dev.upscaler_capture_on_go"
         | "dev.upscaler_capture_on_measured" => Rule::Bool,
         "dev.fg_capture_frames"
         | "dev.fg_capture_sample"

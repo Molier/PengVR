@@ -1653,6 +1653,8 @@ pengvin_core::section! {
         pub upscaler_capture_skip: u32 = 0,
         #[help = "Wait until the benchmark route enters its measured segment before starting dev.upscaler_capture."]
         pub upscaler_capture_on_measured: bool = false,
+        #[help = "Record dev.upscaler_capture each time a file of its name with .go added appears, and log each frame's camera (VR)."]
+        pub upscaler_capture_on_go: bool = false,
         #[help = "Keep frame generation active during benchmark present sampling (diagnostic runs)."]
         pub benchmark_allow_fg: bool = false,
     }
@@ -2828,12 +2830,14 @@ fn gpu_settings(
             frames: s.dev.fg_capture_frames,
             skip: s.dev.fg_capture_skip,
             on_measured: s.dev.fg_capture_on_measured,
+            on_go: false,
         }),
         upscaler_capture: s.dev.upscaler_capture.clone().map(|path| pengvin_gpu::settings::UpscalerCapture {
             path,
             frames: s.dev.upscaler_capture_frames,
             skip: s.dev.upscaler_capture_skip,
             on_measured: s.dev.upscaler_capture_on_measured,
+            on_go: s.dev.upscaler_capture_on_go,
         }),
         benchmark_allow_fg: s.dev.benchmark_allow_fg,
         dlssg: s.prepare_dlssg().then(|| dlssg::Asked {

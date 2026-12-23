@@ -238,6 +238,27 @@ fn ffx_to_vk(desc: &[u32; 8]) -> Option<(VkFormat, VkFlags, u32)> {
 struct Recorder {
     recording: Recording<FileHeader>,
     buffers: Arc<()>,
+    /// Captures begun by a go file, and upscalings until the next look for one.
+    begun: u32,
+    look: u32,
+    frame: u32,
+}
+
+/// So many frames may wait for the disk when started by a go file: the title must not slow down while it is recorded.
+const GO_BUFFERS: usize = 32;
+
+/// The capture to begin now when `<path>.go` has appeared.
+fn gone(cfg: &'static crate::settings::Capture, begun: u32) -> Option<&'static crate::settings::Capture> {
+    let path = cfg.path.as_ref();
+    let named = |end: String| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(end);
+        std::path::PathBuf::from(name)
+    };
+    std::fs::remove_file(named(".go".into())).ok()?;
+    let path = if begun == 0 { path.to_owned() } else { named(format!(".{begun}")) };
+    // A few a run, of a developer's switch.
+    Some(Box::leak(Box::new(crate::settings::Capture { path: pengvin_core::paths::Place::new(path), ..cfg.clone() })))
 }
 
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
@@ -249,9 +270,21 @@ pub fn record(cmd: VkCommandBuffer, color: &Image, depth: &Image, motion: &Image
     let rec = guard.get_or_insert_with(|| {
         tracing::info!(path = %cfg.path.as_ref().display(), frames = cfg.frames, skip = cfg.skip,
             on_measured = cfg.on_measured, "Upscaler capture armed");
-        Recorder { recording: Recording::new(cfg, cfg.frames), buffers: Arc::new(()) }
+        let frames = if cfg.on_go { 0 } else { cfg.frames };
+        Recorder { recording: Recording::new(cfg, frames), buffers: Arc::new(()), begun: 0, look: 0, frame: 0 }
     });
-    if !rec.recording.ready() || Arc::strong_count(&rec.buffers) > MAX_BUFFERS {
+    let most = if cfg.on_go { GO_BUFFERS } else { MAX_BUFFERS };
+    if cfg.on_go && !rec.recording.ready() {
+        rec.look += 1;
+        if rec.look % 8 != 0 {
+            return;
+        }
+        let Some(next) = gone(cfg, rec.begun) else { return };
+        tracing::info!(path = %next.path.as_ref().display(), "Upscaler capture: go");
+        rec.recording = Recording::new(next, cfg.frames);
+        (rec.begun, rec.frame) = (rec.begun + 1, 0);
+    }
+    if !rec.recording.ready() || Arc::strong_count(&rec.buffers) > most {
         return;
     }
     let [Some((cf, ca, cbpp)), Some((df, da, dbpp)), Some((mf, ma, mbpp)), Some((of, oa, obpp))] =
@@ -273,9 +306,16 @@ pub fn record(cmd: VkCommandBuffer, color: &Image, depth: &Image, motion: &Image
     };
     let (cb, db, mb) = (header.color_bytes(), header.depth_bytes(), header.motion_bytes());
     let total = cb + db + mb + header.output_bytes();
-    let Some(frame) = rec.recording.next(header, meta.to_bytes(), total, 4, |h, frame_count, _| {
+    let Some(frame) = rec.recording.next(header, meta.to_bytes(), total, most, |h, frame_count, _| {
         FileHeader { frame_count, ..h }.to_bytes()
     }) else { return };
+    if cfg.on_go {
+        let seen = pengvin_xr::head::seen(meta.near, meta.far);
+        tracing::info!(capture = rec.begun - 1, frame = rec.frame, exact = seen.as_ref().is_some_and(|(_, exact)| *exact),
+            camera = ?seen.and_then(|(r, _)| r.camera), head = ?seen.map(|(r, _)| r.head), target_ns = seen.map(|(r, _)| r.target_ns),
+            title_frame = crate::frame::current(), "Upscaler capture: frame");
+        rec.frame += 1;
+    }
     if !readback::capture(vk, cmd, frame, Arc::clone(&rec.buffers), &[
         (color.image, 0, ca, header.render_size),
         (depth.image, cb, da, header.render_size),

@@ -153,6 +153,8 @@ pub struct Capture {
     pub frames: u32,
     pub skip: u32,
     pub on_measured: bool,
+    /// Waits for a file `<path>.go`, takes it away and records; each time it comes back, once more to `<path>.1`, `.2`...
+    pub on_go: bool,
 }
 
 pub type UpscalerCapture = Capture;
