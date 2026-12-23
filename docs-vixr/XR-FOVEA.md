@@ -46,6 +46,9 @@ runtime is a loss that nothing after it makes good. `eye_density` sets the pixel
 - **A second layer for the finer part** would gain nothing there: the tile is cut at the main picture's density.
 - It follows the menu at once: the images have room for 27.5, or for what was asked at the start if that is more, and a corner of them is used for less.
 - `eye_compare_s` shows SteamVR's size and this one in turn.
+- **Measured** on a simulated headset, both sizes in turn in one run (two places, two pairs of captures): the detail of 10 to 13 cycles a degree is x1.24 to
+  1.34 as strong in the eye's picture, 7.5 to 10 x1.04 to 1.09. A model of the headset's own last resampling keeps x1.16 to 1.33 and x1.16 to 1.25.
+  It costs 51.8 to 49.9 pairs/s.
 
 ## The finer part (`inset`)
 
