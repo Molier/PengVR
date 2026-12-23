@@ -1212,7 +1212,8 @@ fn prepare_generation(
     depth: &pengvin_gpu::external::Image,
     motion: &pengvin_gpu::external::Image,
 ) {
-    if !pengvin_gpu::vk::framegen::needs_inputs() {
+    // The headset warps by the same depth.
+    if !pengvin_gpu::vk::framegen::needs_inputs() && !pengvin_loader::settings::settings().openxr {
         return;
     }
     let f = |i: usize| f32::from_bits(title.settings[i]);
