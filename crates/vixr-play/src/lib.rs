@@ -99,6 +99,8 @@ struct State {
     long: bool,
     /// How many times larger than play the title draws what is aimed at.
     zoom: f32,
+    /// And the way up from it.
+    bore_up: [f32; 3],
     /// A finger rests on the gun hand's trigger.
     touched: bool,
     /// The drawn gun's barrel: when, the head it is told from, the muzzle from that, the way.
@@ -407,10 +409,12 @@ pub fn aiming() -> bool {
     state(|s| s.pad.sights.active || s.triggers.iter().any(|&t| t > LT_AIM_THRESHOLD))
 }
 
-/// Whether it has been made to for long enough to stand so.
+/// Whether it has been made to for long enough to stand so. By its aim button: a gun's trigger half pulled does not make
+/// the character take the gun as it aims it.
 pub fn stands_aiming() -> bool {
-    let aims = aiming();
+    let Some(play) = asked() else { return false };
     state(|s| {
+        let aims = s.pad.sights.active || s.triggers[sides(&play).1] > LT_AIM_THRESHOLD;
         let since = if aims { s.pad.aims_since.get_or_insert_with(Instant::now).elapsed() } else { Default::default() };
         if !aims {
             s.pad.aims_since = None;
@@ -474,10 +478,10 @@ pub fn long_gun(long: bool) {
     state(|s| s.long = long);
 }
 
-/// The drawn gun's barrel: `from` its muzzle to `head` (the room's metres, from the recentred origin) and `way` along it,
-/// both in the room's axes and the title's metres.
-pub fn bore(head: [f32; 3], from: [f32; 3], way: [f32; 3]) {
-    state(|s| s.bore = Some((Instant::now(), head, from, way)));
+/// The drawn gun's barrel: `from` its muzzle to `head` (the room's metres, from the recentred origin) `way` along it and `up`
+/// from it, in the room's axes and the title's metres.
+pub fn bore(head: [f32; 3], from: [f32; 3], way: [f32; 3], up: [f32; 3]) {
+    state(|s| (s.bore, s.bore_up) = (Some((Instant::now(), head, from, way)), up));
 }
 
 /// The title gave its play camera this vertical view angle (degrees), before ours went over it.
@@ -916,7 +920,17 @@ impl State {
             let eyes = (head.position, qrot(head.orientation, [1.0, 0.0, 0.0]));
             let (ahead, looks) = (qrot(q, [0.0, 0.0, -1.0]), qrot(head.orientation, [0.0, 0.0, -1.0]));
             let facing = (0..3).map(|i| ahead[i] * looks[i]).sum::<f32>().clamp(-1.0, 1.0).acos().to_degrees();
-            Some((ads::eye_to_sights(eyes, 0.064, usual, hand.aim.position, ahead, qrot(q, [0.0, 1.0, 0.0]))?, facing))
+            let up = qrot(q, [0.0, 1.0, 0.0]);
+            let drawn = self.bore.filter(|(at, ..)| at.elapsed() < LIVE).map(|(_, head, from, way)| {
+                // Beside the hand on the drawn barrel's line, and up to the sights.
+                let muzzle = fit().into_room(from);
+                let muzzle: [f32; 3] = std::array::from_fn(|i| head[i] + muzzle[i]);
+                let back = (0..3).map(|i| (hand.aim.position[i] - muzzle[i]) * way[i]).sum::<f32>();
+                let over = ads::SIGHTS_OVER_BORE_M[usize::from(self.long)];
+                (std::array::from_fn(|i| muzzle[i] + way[i] * back + self.bore_up[i] * over), way)
+            });
+            let (sights, ahead) = drawn.unwrap_or_else(|| (std::array::from_fn(|i| hand.aim.position[i] + up[i] * ads::SIGHTS_OVER_M), ahead));
+            Some((ads::eye_to_sights(eyes, 0.064, usual, sights, ahead)?, facing))
         });
         let was = self.pad.sights.active;
         let ((beside, behind, side), facing) = at.unwrap_or(((f32::INFINITY, f32::INFINITY, 0.0), 180.0));

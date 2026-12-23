@@ -99,6 +99,11 @@ pub fn kick() -> [f32; 2] {
     [back / 1000.0, up]
 }
 
+/// A round has just left: the title still shakes the gun in the character's hand.
+pub fn fired_lately() -> bool {
+    FIRED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(600))
+}
+
 fn degrees(a: [f32; 3], b: [f32; 3]) -> Option<f32> {
     let n = (dot3(&a, &a) * dot3(&b, &b)).sqrt();
     (n > 1e-6).then(|| (dot3(&a, &b) / n).clamp(-1.0, 1.0).acos().to_degrees())

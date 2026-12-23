@@ -205,8 +205,11 @@ impl EyeGate {
     }
 }
 
-/// How far the sights of a held gun are over the line of the controller, metres: a guess for all guns.
+/// How far the sights of a held gun are over the line of the controller, metres: a guess for all guns, for want of the
+/// drawn one's barrel.
 pub const SIGHTS_OVER_M: f32 = 0.06;
+/// How far they are over the barrel's line: a pistol's, a long gun's.
+pub const SIGHTS_OVER_BORE_M: [f32; 2] = [0.02, 0.065];
 
 /// By how much nearer the other eye has to be than the usual one, metres: a gun raised between them is meant for that.
 /// In an owner's log 3 of 16 raises went to the other eye, each a step of the picture to the side.
@@ -215,14 +218,14 @@ const OTHER_EYE_M: f32 = 0.03;
 /// How far the eye that is meant is beside the line of a gun's sights, how far behind the hand along it, and which eye it is
 /// (-0.5 the left, 0.5 the right); `None` when the
 /// hand is not ahead of the eyes. `head` is the place between the eyes and the way to the right one, `ipd_m` their
-/// distance; `ahead` and `up` are the gun's; `usual` is the eye the wearer aims with.
-pub fn eye_to_sights(head: ([f32; 3], [f32; 3]), ipd_m: f32, usual: f32, gun: [f32; 3], ahead: [f32; 3], up: [f32; 3]) -> Option<(f32, f32, f32)> {
+/// distance; `sights` is a place on that line and `ahead` its way; `usual` is the eye the wearer aims with.
+pub fn eye_to_sights(head: ([f32; 3], [f32; 3]), ipd_m: f32, usual: f32, sights: [f32; 3], ahead: [f32; 3]) -> Option<(f32, f32, f32)> {
     let dot = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
     let (between, right) = head;
     [-0.5, 0.5]
         .into_iter()
         .filter_map(|side| {
-            let to: [f32; 3] = std::array::from_fn(|i| gun[i] + up[i] * SIGHTS_OVER_M - between[i] - right[i] * side * ipd_m);
+            let to: [f32; 3] = std::array::from_fn(|i| sights[i] - between[i] - right[i] * side * ipd_m);
             let behind = dot(to, ahead);
             let beside = (dot(to, to) - behind * behind).max(0.0).sqrt();
             (behind > 0.0 && beside.is_finite()).then_some((beside, behind, side))
@@ -365,23 +368,23 @@ mod tests {
     #[test]
     fn a_gun_raised_to_either_eye_is_at_the_sights_and_one_at_the_hip_is_not() {
         let head = ([0.0, 1.6, 0.0], [1.0, 0.0, 0.0]);
-        let (ahead, up) = ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]);
+        let ahead = [0.0, 0.0, -1.0];
         for x in [-0.032, 0.032] {
-            let (beside, behind, side) = eye_to_sights(head, 0.064, x, [x, 1.54, -0.4], ahead, up).unwrap();
+            let (beside, behind, side) = eye_to_sights(head, 0.064, x, [x, 1.6, -0.4], ahead).unwrap();
             assert_eq!(side, 0.5f32.copysign(x));
             assert!(beside < 1e-3 && (behind - 0.4).abs() < 1e-4);
             assert!(AdsState::new().update(beside, behind, SightType::Iron, 0.01));
         }
-        let (beside, behind, _) = eye_to_sights(head, 0.064, 0.5, [0.2, 1.2, -0.3], ahead, up).unwrap();
+        let (beside, behind, _) = eye_to_sights(head, 0.064, 0.5, [0.2, 1.2, -0.3], ahead).unwrap();
         assert!(!AdsState::new().update(beside, behind, SightType::Iron, 0.01));
         // Held up before the face but pointed away.
         let (s, c) = 30f32.to_radians().sin_cos();
-        let (beside, ..) = eye_to_sights(head, 0.064, 0.5, [0.03, 1.54, -0.4], [s, 0.0, -c], up).unwrap();
+        let (beside, ..) = eye_to_sights(head, 0.064, 0.5, [0.03, 1.6, -0.4], [s, 0.0, -c]).unwrap();
         assert!(beside > IRON.leave_m);
         // Between the eyes, a little to the left: the usual eye's; before the left one it is the left one's.
-        let side = |x: f32, usual: f32| eye_to_sights(head, 0.064, usual, [x, 1.54, -0.4], ahead, up).unwrap().2;
+        let side = |x: f32, usual: f32| eye_to_sights(head, 0.064, usual, [x, 1.6, -0.4], ahead).unwrap().2;
         assert_eq!([side(-0.01, 0.5), side(-0.01, -0.5), side(0.01, -0.5), side(-0.032, 0.5)], [0.5, -0.5, -0.5, -0.5]);
-        assert!(eye_to_sights(head, 0.064, 0.5, [0.0, 1.6, 0.3], ahead, up).is_none(), "behind the head");
+        assert!(eye_to_sights(head, 0.064, 0.5, [0.0, 1.6, 0.3], ahead).is_none(), "behind the head");
     }
 
     #[test]

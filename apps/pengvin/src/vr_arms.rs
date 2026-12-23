@@ -729,7 +729,7 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
             Some(i) => Some(hold.bound[i].binding),
             None => hold.grips.iter().find(|(k, _)| *k == kind).map(|(_, grip)| *grip).or_else(|| crate::vr_grips::known(side, kind)),
         };
-        let learn = known.is_none_or(|i| hold.bound[i].learnt != posed.when).then(vixr_play::stands_aiming);
+        let learn = known.is_none_or(|i| hold.bound[i].learnt != posed.when).then(|| vixr_play::stands_aiming() && !crate::vr_shots::fired_lately());
         let placed = Binding::place(&mut slot, &posed.wrist, bone, &as_given, learn)?;
         let now = Bound { key, seen: Instant::now(), learnt: posed.when, binding: slot? };
         if let Some(row) = now.binding.hold() {
@@ -800,7 +800,7 @@ fn bore(hands: &Hands, gun: &Matrix) {
     let muzzle = crate::vr_shots::muzzle();
     let off = between(*place, gun[3]);
     let from = std::array::from_fn(|i| off[i] + (0..3).map(|k| gun[k][i] * muzzle[k]).sum::<f32>());
-    vixr_play::bore(*head, room(from), room(xyz(gun[0])));
+    vixr_play::bore(*head, room(from), room(xyz(gun[0])), room(xyz(gun[2])));
 }
 
 /// The matrix the gun `thing` is drawn with in the right hand, before its kick, and whether it is that very thing: a
