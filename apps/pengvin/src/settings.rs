@@ -1229,8 +1229,17 @@ pengvin_core::section! {
         #[help = "Tilts the gun against the controller; positive is up."]
         pub aim_pitch_deg: f32 = 0.0,
         #[title = "Aim dot"]
-        #[help = "A dot where the title aims, while the hand aims."]
+        #[help = "A small dot where the rounds go, in place of the title's crosshair; none while the gun is at an eye. Off: the title's own crosshair."]
         pub aim_dot: bool = false,
+        #[title = "Steady aim"]
+        #[help = "Takes the tremor out of the gun hand: 0 not at all, 1 a little, 3 the most. More of it follows a fast hand later."]
+        pub aim_steady: f32 = 1.0,
+        #[title = "Steadier when zoomed"]
+        #[help = "The more the title zooms, the steadier the aim. With the gun at an eye, the other hand's trigger held is a held breath."]
+        pub aim_lock: bool = true,
+        #[title = "Scope as a lens"]
+        #[help = "Looking through a scope, its picture is a round lens on the line of aim and the world stays 3D around it, at a quarter of the pictures. Off: the picture on the flat panel. Needs pacing by the title."]
+        pub scope_lens: bool = true,
         #[title = "Two-handed guns"]
         #[help = "Gripping with the other hand along the barrel aims the gun along both hands."]
         pub two_handed: bool = false,
@@ -2278,6 +2287,9 @@ fn loader_settings(s: &Settings) -> (pengvin_loader::settings::Settings, Option<
             walk_by_head: s.vr.walk_by_head,
             aim_pitch_deg: s.vr.aim_pitch_deg,
             aim_dot: s.vr.aim_dot,
+            aim_steady: s.vr.aim_steady,
+            aim_lock: s.vr.aim_lock,
+            scope_lens: s.vr.scope_lens,
             two_handed: s.vr.two_handed,
             holsters: s.vr.holsters,
             wheel_by_hand: s.vr.wheel_by_hand,

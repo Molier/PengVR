@@ -205,7 +205,8 @@ impl Resources {
         let scope = settings.flat_quad && taken.as_ref().is_some_and(|taken| pengvin_xr::head::through_a_lens(taken.values.fov));
         pengvin_xr::head::show_lens(scope);
         let content = match (&taken, settings.late_split) {
-            // Through a scope: on the panel, where its zoom is one.
+            // Through a scope: a lens in the world, or on the panel, where its zoom is one.
+            (Some(_), _) if scope && settings.vr_play.scope_lens && settings.pacing != Pacing::Refresh => Content::Lens { size: source },
             (Some(_), _) if scope => {
                 Content::Flat { size: source, lost: false }
             }

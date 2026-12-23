@@ -93,6 +93,42 @@ pub(crate) fn aimed() -> Option<(([f32; 4], [f32; 3]), f32, bool)> {
     Some((dot_pose(&dot, &head::center()?), dot.away, dot.mark == Mark::Title))
 }
 
+/// A scope's lens hangs on the line of aim, this many metres from the eye and this many degrees across.
+pub(crate) const LENS_AWAY: f32 = 0.6;
+const LENS_DEG: f32 = 40.0;
+
+/// Where a scope's lens hangs in LOCAL, turned to the eye; ahead of the head while nothing says where the title aims.
+pub(crate) fn lens_pose() -> Option<([f32; 4], [f32; 3])> {
+    let center = head::center()?;
+    let dot = marks().dot.filter(|dot| dot.at.elapsed() < STALE);
+    Some(dot_pose(&Dot { away: LENS_AWAY, ..dot? }, &center))
+}
+
+/// The middle of a scope's picture, as wide as it is high: the shader has cut it round.
+pub(crate) fn lens<'a>(
+    chain: &'a xr::Swapchain<G>,
+    extent: xr::Extent2Di,
+    space: &'a xr::Space,
+    ([x, y, z, w], position): ([f32; 4], [f32; 3]),
+) -> xr::CompositionLayerQuad<'a, G> {
+    let side = extent.height.min(extent.width);
+    let image = xr::SwapchainSubImage::new().swapchain(chain).image_array_index(0).image_rect(xr::Rect2Di {
+        offset: xr::Offset2Di { x: (extent.width - side) / 2, y: (extent.height - side) / 2 },
+        extent: xr::Extent2Di { width: side, height: side },
+    });
+    let across = 2.0 * LENS_AWAY * (LENS_DEG * 0.5).to_radians().tan();
+    xr::CompositionLayerQuad::new()
+        .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+        .space(space)
+        .eye_visibility(xr::EyeVisibility::BOTH)
+        .sub_image(image)
+        .pose(xr::Posef {
+            orientation: xr::Quaternionf { x, y, z, w },
+            position: xr::Vector3f { x: position[0], y: position[1], z: position[2] },
+        })
+        .size(xr::Extent2Df { width: across, height: across })
+}
+
 /// How far the edge of the view is darkened, `0..=1`.
 pub fn dark_edge(amount: f32) {
     marks().edge = amount;
@@ -231,12 +267,12 @@ impl Overlay {
             .size(xr::Extent2Df { width, height })
     }
 
-    /// The layers to go over the title's picture now.
-    pub fn layers<'a>(&'a self, local: &'a xr::Space, view: &'a xr::Space) -> Vec<xr::CompositionLayerQuad<'a, G>> {
+    /// The layers to go over the title's picture now; the dot only `with_dot`, a lens has its own.
+    pub fn layers<'a>(&'a self, local: &'a xr::Space, view: &'a xr::Space, with_dot: bool) -> Vec<xr::CompositionLayerQuad<'a, G>> {
         let (dot, edge, black) = {
             let marks = marks();
             let black = marks.black.and_then(|(at, back)| black_step(at.elapsed(), back));
-            (marks.dot.filter(|dot| dot.mark == Mark::Dot && dot.at.elapsed() < STALE), marks.edge, black)
+            (marks.dot.filter(|dot| with_dot && dot.mark == Mark::Dot && dot.at.elapsed() < STALE), marks.edge, black)
         };
         let mut layers = Vec::new();
         if edge > 0.05 {

@@ -27,7 +27,6 @@ use vixr_core::motion::grip_target::{GripPose, WristTarget, camera_basis, grip_o
 use vixr_core::motion::qmath::{dot3, quat_mul, quat_norm, quat_rotate_vec};
 use vixr_core::motion::reacquire::Reacquire;
 use vixr_core::motion::sleeves::Sleeve;
-use vixr_core::motion::two_hand_grip::{Target, TwoHandGrip};
 use vixr_core::stereo::camera::Basis;
 
 /// `(skeleton, out, flags, remap, count, a, b)`.
@@ -118,15 +117,19 @@ const SUPPORT_NEAR_M: [f32; 2] = [0.12, 0.30];
 impl Support {
     /// How much of the way the left hand goes to `spot`, for the frame of `when`.
     fn step(&mut self, when: Instant, hand: Option<&WristTarget>, spot: Option<&WristTarget>, aims: bool) -> f32 {
-        if self.stepped.replace(when) == Some(when) {
-            return self.share;
+        let before = self.stepped.replace(when);
+        if before == Some(when) {
+            return self.share * self.share * (3.0 - 2.0 * self.share);
         }
+        let dt = before.map_or(0.0, |before| when.duration_since(before).as_secs_f32().min(0.1));
         self.on = hand.zip(spot).is_some_and(|(hand, spot)| {
             let off: [f32; 3] = std::array::from_fn(|i| hand.wrist[i] - spot.wrist[i]);
-            self.on || dot3(&off, &off).sqrt() < SUPPORT_NEAR_M[usize::from(aims)]
+            // Let go a quarter further than taken: Half-Life: Alyx takes at 11.4 cm and lets go at 12.7, for a hand tracked at 90 Hz.
+            dot3(&off, &off).sqrt() < SUPPORT_NEAR_M[usize::from(aims)] * if self.on { 1.25 } else { 1.0 }
         });
-        self.share = (self.share + if self.on { 0.25 } else { -0.25 }).clamp(0.0, 1.0);
-        self.share
+        // In within 0.22 s and out within 0.40: cyberpunk-vr-port's two_hand.rs.
+        self.share = (self.share + if self.on { dt / 0.22 } else { -dt / 0.40 }).clamp(0.0, 1.0);
+        self.share * self.share * (3.0 - 2.0 * self.share)
     }
 }
 
@@ -165,7 +168,6 @@ struct State {
     holds: [Hold; 2],
     /// Things near a hand that stayed where the title has them, told once each.
     left: Vec<(u32, i16, i16)>,
-    two_handed: TwoHandGrip,
     /// What [`LONG_GUN`] was learnt of.
     long: Option<HeldKey>,
     support: Support,
@@ -187,6 +189,7 @@ impl State {
         let key = self.holds[input::RIGHT].bound.iter().find(|b| b.seen.elapsed() < HELD_LIVE).map(|b| b.key);
         if std::mem::replace(&mut self.long, key) != key {
             LONG_GUN.store(false, Ordering::Relaxed);
+            vixr_play::long_gun(false);
         }
         let [left, right] = self.found.as_ref()?.rig.as_ref().ok()?.each_ref().map(|arm| arm.joints[2]);
         let [mut other, aim] = hands.targets;
@@ -195,9 +198,10 @@ impl State {
         let support = arm_rig::between(poses, map, left, gun.bone());
         if let Some(at) = support.filter(|_| vixr_play::stands_aiming()) {
             LONG_GUN.store((0.2..0.55).contains(&at.from_origin()), Ordering::Relaxed);
+            vixr_play::long_gun(long_gun());
         }
         let spot = support.and_then(|at| Binding::support(&goal, &palm, &at));
-        let share = self.support.step(hands.when, hands.support.as_ref(), spot.as_ref(), self.two_handed.held());
+        let share = self.support.step(hands.when, hands.support.as_ref(), spot.as_ref(), vixr_play::both_hands());
         if let (Some(hand), Some(spot)) = (&mut other, spot) {
             *hand = blend(*hand, spot, share);
         }
@@ -331,11 +335,7 @@ pub fn camera(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
     let instance = hands.map_or(0, |h| h.instance);
     state(|s| {
         s.hands = hands.map(|mut h| {
-            let armed = settings().vr_play.two_handed && vixr_play::both_hands();
-            let mut pair = h.targets.map(|t| t.map(|t| Target { wrist: t.wrist, rotation: t.rotation }));
-            s.two_handed.step(&mut pair, armed);
             h.support = h.targets[input::LEFT].filter(|_| settings().vr_play.two_handed && vixr_play::supports());
-            h.targets = pair.map(|t| t.map(|t| WristTarget { wrist: t.wrist, rotation: t.rotation }));
             h
         });
     });
@@ -411,7 +411,11 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample, gun: bool) -> Op
     let s = settings();
     let fit = Fit::new(s.world_scale, s.height_m);
     let eye = fit.into_title(seen.recentred.position);
-    let hands = input::hands_at(seen);
+    let mut hands = input::hands_at(seen);
+    // The very hand the title was made to aim, or the gun would point beside its rounds and tremble.
+    if let Some(held) = vixr_play::gun().filter(|_| gun) {
+        hands[input::RIGHT] = Some(held);
+    }
     let targets = [input::LEFT, input::RIGHT].map(|side| {
         let hand = hands[side]?;
         let real: [f32; 3] = std::array::from_fn(|i| hand.grip.position[i] - seen.recentred.position[i]);
@@ -421,12 +425,6 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample, gun: bool) -> Op
         let at = fit.into_title(hand.grip.position);
         // The way the shots go, not the way the handle leans.
         let q = quat_mul(&hand.aim.orientation, &wrist_tilt(s.vr_play.aim_pitch_deg, side == input::RIGHT && !gun));
-        // A round kicks the gun back and up in the picture, never the aim.
-        let [back_m, up_deg] = if gun && side == input::RIGHT { crate::vr_shots::kick() } else { [0.0; 2] };
-        let (up, w) = (up_deg.to_radians() * 0.5).sin_cos();
-        let q = quat_mul(&q, &[up, 0.0, 0.0, w]);
-        let back = quat_rotate_vec(&q, &[0.0, 0.0, back_m]);
-        let at: [f32; 3] = std::array::from_fn(|i| at[i] + back[i]);
         let grip = GripPose {
             offset: vixr_core::comfort::body::reach(std::array::from_fn(|i| at[i] - eye[i]), s.reach),
             forward: quat_rotate_vec(&q, &[0.0, 0.0, -1.0]),
@@ -595,6 +593,23 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
     Some(moved)
 }
 
+/// The gun with its last round's kick: back along the barrel and up about the grip. The hand keeps still under it, as in
+/// Half-Life: Alyx, whose numbers it goes by, and the aim is not touched.
+fn kicked(gun: Held, aim: &WristTarget) -> Held {
+    let [back_m, up_deg] = crate::vr_shots::kick();
+    if back_m == 0.0 && up_deg == 0.0 {
+        return gun;
+    }
+    let (sin, cos) = (up_deg.to_radians() * 0.5).sin_cos();
+    // A wrist's +x is along the barrel, +y up and +z to the right.
+    let right = quat_rotate_vec(&aim.rotation, &[0.0, 0.0, 1.0]);
+    let up = [right[0] * sin, right[1] * sin, right[2] * sin, cos];
+    let ahead = quat_rotate_vec(&aim.rotation, &[1.0, 0.0, 0.0]);
+    let from: [f32; 3] = std::array::from_fn(|i| gun.at[i] - aim.wrist[i]);
+    let turned = quat_rotate_vec(&up, &from);
+    Held { axes: gun.axes.map(|axis| quat_rotate_vec(&up, &axis)), at: std::array::from_fn(|i| aim.wrist[i] + turned[i] - ahead[i] * back_m) }
+}
+
 /// Where a thing attached to the player's moved hand is drawn, for the matrix the title gave it.
 fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Option<Matrix> {
     let instance = INSTANCE.load(Ordering::Acquire);
@@ -676,7 +691,7 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
             hold.bound.truncate(8);
             tracing::info!(side, bone, own, things = hold.bound.len(), direct = parent == owner, ours, "vr.arms: a held thing goes with the hand");
         }
-        Some(placed)
+        Some(if side == input::RIGHT { kicked(placed, hands.targets[side].as_ref()?) } else { placed })
     });
     let placed = placed.or_else(|| (ours && under != [0.0; 3]).then_some(as_given));
     let Some(placed) = placed else {

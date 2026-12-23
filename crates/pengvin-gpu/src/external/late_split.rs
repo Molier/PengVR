@@ -35,6 +35,7 @@ const DEPTH: u32 = 4;
 const KNOWN: u32 = 2;
 const MIRROR: u32 = 8;
 const SBS: u32 = 16;
+const LENS: u32 = 32;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -368,6 +369,9 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     let plate = warp.eye.and_then(|eye| eye.plate);
     if plate.is_some() {
         push.mark |= KNOWN;
+    }
+    if warp.target.lens {
+        push.mark |= LENS;
     }
     let bands = warp.eye.as_ref().map_or_else(Vec::new, |eye| shown(eye, &warp.target));
     let finer = warp.eye.and_then(|eye| eye.finer).map(|finer| finer.view);

@@ -85,6 +85,11 @@ pub struct VrPlay {
     pub walk_by_head: bool,
     pub aim_pitch_deg: f32,
     pub aim_dot: bool,
+    /// How strongly the aim is steadied, 0 to 3; and more the more the title enlarges what is aimed at.
+    pub aim_steady: f32,
+    pub aim_lock: bool,
+    /// A scope's picture is a lens before the eye in the 3D world, not a flat panel.
+    pub scope_lens: bool,
     pub two_handed: bool,
     pub holsters: bool,
     pub wheel_by_hand: bool,

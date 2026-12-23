@@ -25,7 +25,7 @@ use std::sync::{Mutex, Once};
 use std::time::Instant;
 
 use pengvin_loader::settings::settings;
-use pengvin_loader::stereo::{CameraBase, CameraFov, LateSplit};
+use pengvin_loader::stereo::{CameraBase, CameraFov, LateSplit, Pacing};
 use pengvin_xr::head;
 use vixr_core::comfort::recenter::quat_to_ypr;
 use vixr_core::comfort::scale::{Fit, scale_ipd};
@@ -91,6 +91,7 @@ static OWN_VFOV: AtomicU32 = AtomicU32::new(0);
 /// Whether a play camera of the title at `vfov` degrees is a scope's, which keeps its zoom.
 pub fn scoped(vfov: f32) -> bool {
     OWN_VFOV.store(vfov.to_bits(), Ordering::Relaxed);
+    vixr_play::drawn_angle(vfov);
     let s = settings();
     s.openxr && s.vr_play.sight && vfov > 0.0 && (vfov < SCOPE_DEG || SCOPE.load(Ordering::Relaxed))
 }
@@ -312,8 +313,11 @@ fn apply(frame: &mut Frame) {
     }
     let through = SCOPE.load(Ordering::Relaxed);
     if s.vr_play.sight && title.vfov > 0.0 && (title.vfov < SCOPE_DEG || through) {
-        // Its zoom and its mask are the title's own: without a head on the camera the picture goes on the flat panel.
-        *frame = title;
+        // Its zoom is the title's own: without a head on the camera the picture goes on the flat panel or in the lens.
+        // Around a lens the world goes on: every fourth frame stays the headset's.
+        static TURN: AtomicU32 = AtomicU32::new(0);
+        let around = s.vr_play.scope_lens && s.pacing == Pacing::Title && TURN.fetch_add(1, Ordering::Relaxed) % 4 == 0;
+        let world = std::mem::replace(frame, title);
         let own = f32::from_bits(OWN_VFOV.load(Ordering::Relaxed));
         // Ours is the wider one; a lens the title gives no play camera leaves an old `own`.
         if through && (1.0..frame.vfov).contains(&own) {
@@ -321,6 +325,9 @@ fn apply(frame: &mut Frame) {
         }
         head::set_lens(frame.vfov);
         *SCOPED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), frame.rows[1]));
+        if around {
+            *frame = world;
+        }
     }
     let since = *stats.since.get_or_insert_with(Instant::now);
     if since.elapsed().as_secs_f64() < 1.0 {

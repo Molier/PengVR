@@ -88,6 +88,7 @@ impl Eye {
             tangents,
             turn,
             ipd_mm,
+            lens: false,
         })
     }
 
@@ -114,6 +115,8 @@ pub struct Target {
     pub turn: [f32; 4],
     /// The distance between the eyes as the headset is set, millimetres; 0 for a flat picture.
     pub ipd_mm: f32,
+    /// A scope's picture, cut round.
+    pub lens: bool,
 }
 
 /// The lenses' outlines (XR_KHR_visibility_mask), empty without.
@@ -168,6 +171,9 @@ fn swapchain_format(session: &xr::Session<G>) -> Result<u32, XrError> {
         .ok_or(XrError::Unsupported("no RGBA/BGRA sRGB swapchain"))
 }
 
+/// A scope's last picture stays this long over the world.
+const LENS_STAYS: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// What the title's present has for the headset.
 #[derive(Clone, Copy, Debug)]
 pub enum Content {
@@ -179,6 +185,8 @@ pub enum Content {
     /// A picture of this size without depth. An empty size shows nothing for it. `lost` tells a 3D frame whose depth did
     /// not reach its present from a menu or a loading screen, where the title draws no 3D.
     Flat { size: [u32; 2], lost: bool },
+    /// A scope's picture of this size: a lens over the last 3D picture, or flat when there is none.
+    Lens { size: [u32; 2] },
 }
 
 /// What to draw for a frame, into images that are ours until [`Display::finish`].
@@ -192,6 +200,7 @@ enum Layer {
     Views { views: Vec<xr::View>, local: bool },
     /// Metres; `panel`: where the interface hangs instead of fixed to the head.
     Quad { wide: f32, height: f32, panel: bool },
+    Lens,
 }
 
 /// Keeps pairs two refreshes apart while the title makes a little more than half the headset's rate. Without it every
@@ -261,6 +270,8 @@ pub struct Display {
     quad: Option<Eye>,
     /// The last projection sent, whose images the runtime still has.
     last: Option<(Vec<xr::View>, bool)>,
+    /// When a scope's picture last went into the quad's images as a lens.
+    lens: Option<Instant>,
     misses: u32,
     configs: [xr::ViewConfigurationView; 2],
     interface: interface::Interface,
@@ -365,6 +376,7 @@ impl Binding {
             set: 0,
             quad: None,
             last: None,
+            lens: None,
             misses: 0,
             configs,
             interface: interface::Interface::new(),
@@ -680,7 +692,7 @@ impl Display {
         let source = match content {
             Content::Nothing => return Ok(None),
             Content::Scene { .. } => None,
-            Content::Flat { size, .. } => Some(size),
+            Content::Flat { size, .. } | Content::Lens { size } => Some(size),
         };
         let Some(fixed) = self.locate(state, &self.spaces.head)? else {
             self.counts.invalid += 1;
@@ -691,11 +703,21 @@ impl Display {
             self.misses = 0;
             return self.acquire(state, fixed, fov_y, head).map(Some);
         }
+        if let (Content::Lens { size }, true, None) = (content, self.last.is_some(), &self.pacer) {
+            self.misses = 0;
+            let (work, _) = self.acquire_quad(size)?;
+            let work = match work {
+                Work::Quad(target) => Work::Quad(Target { lens: true, ..target }),
+                eyes => eyes,
+            };
+            return Ok(Some((work, Layer::Lens)));
+        }
+        self.lens = None;
         let lost = matches!(content, Content::Flat { lost: true, .. });
         *(if lost { &mut self.counts.lost } else { &mut self.counts.flat }) += 1;
         self.misses = self.misses.saturating_add(1);
         match source {
-            Some(size) if size[0] > 0 && (self.last.is_none() || self.misses > HELD_PRESENTS) => {
+            Some(size) if size[0] > 0 && (self.last.is_none() || matches!(content, Content::Lens { .. }) || self.misses > HELD_PRESENTS) => {
                 self.last = None;
                 self.acquire_quad(size).map(Some)
             }
@@ -737,7 +759,9 @@ impl Display {
             chains: [0, 1].map(|i| Arc::clone(&eyes[i].chain)),
             extents: [0, 1].map(|i| eyes[i].extent),
         };
-        self.show(state, Shown { backdrop, panel: self.interface.panel() }, point)?;
+        let lens = self.quad.as_ref().filter(|_| self.lens.is_some_and(|at| at.elapsed() < LENS_STAYS));
+        let lens = lens.map(|quad| (Arc::clone(&quad.chain), quad.extent));
+        self.show(state, Shown { backdrop, panel: self.interface.panel(), lens }, point)?;
         self.last = Some((views, local));
         Ok(())
     }
@@ -801,6 +825,14 @@ impl Display {
                     self.counts.gap_most_ns = self.counts.gap_most_ns.max(gap);
                 }
             }
+            Layer::Lens => {
+                self.lens = Some(Instant::now());
+                self.counts.quads += 1;
+                match self.last.take() {
+                    Some((views, local)) => self.project(&pair.state, views, local, point)?,
+                    None => self.end_empty(&pair.state)?,
+                }
+            }
             Layer::Quad { wide, height, panel } => {
                 let quad = self.quad.as_ref().unwrap();
                 let backdrop = Backdrop::Quad {
@@ -809,7 +841,7 @@ impl Display {
                     size: xr::Extent2Df { width: wide, height },
                     on_panel: panel,
                 };
-                self.show(&pair.state, Shown { backdrop, panel: self.interface.panel() }, point)?;
+                self.show(&pair.state, Shown { backdrop, panel: self.interface.panel(), lens: None }, point)?;
                 self.counts.quads += 1;
             }
         }

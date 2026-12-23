@@ -98,6 +98,8 @@ pub(crate) struct Shown {
     pub backdrop: Backdrop,
     /// The title's interface over it.
     pub panel: Option<Panel>,
+    /// A scope's picture on the line of aim over the 3D one.
+    pub lens: Option<(Arc<xr::Swapchain<G>>, xr::Extent2Di)>,
 }
 
 pub(crate) enum Backdrop {
@@ -153,8 +155,13 @@ impl Frames {
                 let Pose { orientation, position } = Pose::from(pose);
                 layers.extend(over.in_scope(space, (orientation, position), crate::interface::AWAY));
             }
+            let lens = shown.lens.as_ref().filter(|_| scene).zip(overlay::lens_pose());
+            if let Some(((chain, extent), at)) = lens {
+                layers.push(overlay::lens(chain, *extent, &spaces.room, at));
+                layers.extend(over.in_scope(&spaces.room, at, overlay::LENS_AWAY));
+            }
             if scene {
-                layers.extend(over.layers(&spaces.room, &spaces.head));
+                layers.extend(over.layers(&spaces.room, &spaces.head, lens.is_none()));
             }
             if let Some(size) = shown.panel.as_ref().and_then(Panel::whole) {
                 let xr::Posef { orientation: q, position: p } = place.pose();
