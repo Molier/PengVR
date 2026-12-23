@@ -17,7 +17,7 @@ use pengvin_probe::Mutex;
 
 use super::{
     BindPoint, CommandList, DYN_CULL, DYN_DEPTH_BIAS, DYN_DEPTH_BOUNDS, DYN_DRAW, DYN_SCISSOR, DYN_STENCIL, DYN_VIEWPORT, DrawCall,
-    PipelineRef, RootLayout, RootLocation, This, UNRESOLVED, USER_DATA, VkClearValue, VkRect2D, VkViewport, backend, begin_rendering,
+    PipelineRef, RootLayout, RootLocation, UNRESOLVED, USER_DATA, VkClearValue, VkRect2D, VkViewport, backend, begin_rendering,
     crumbs, param_set, pipeline, rendering_targets, root_word,
 };
 use crate::d3d12x::descriptors::{Held, held};
