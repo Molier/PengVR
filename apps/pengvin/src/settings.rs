@@ -1474,7 +1474,7 @@ pengvin_core::section! {
         pub roomscale: bool = false,
         #[title = "Close the view on sudden motion"]
         #[help = "Closes the view to black while the title's camera turns, falls or changes vehicle seat without your stick asking for it."]
-        pub blink: bool = true,
+        pub blink: bool = false,
         #[title = "Soft stairs"]
         #[help = "Limits how fast stairs and kerbs lift the camera base on foot; your own head movement is never smoothed."]
         pub smooth_steps: bool = true,
