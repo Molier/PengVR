@@ -118,10 +118,6 @@ pub fn seen(near: f32, far: f32) -> Option<(Rendered, bool)> {
     settings().gaze_cam.then(|| pengvin_xr::head::seen(near, far)).flatten()
 }
 
-pub fn context() -> Option<&'static VkContext> {
-    crate::console_side::made_context().filter(|ctx| ctx.xr.is_some())
-}
-
 /// What a frame's upscaling is given besides the title's own.
 #[derive(Clone, Copy)]
 pub struct Moves {

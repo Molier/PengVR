@@ -415,7 +415,7 @@ impl Resources {
                         })
                         .ok()
                 });
-                let finer = merged.as_ref().map(|merged| merged.finer).filter(|_| in_turn(settings.inset_compare_s)).or(finer);
+                let finer = merged.as_ref().map(|merged| merged.finer).or(finer);
                 let picture = merged.as_ref().map(|merged| merged.picture.view);
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
                 let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer, picture });

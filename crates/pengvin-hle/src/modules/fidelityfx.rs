@@ -18,7 +18,6 @@ use crate::{HleModule, hle_export};
 pub mod apex;
 pub mod models;
 pub mod rr;
-mod turns;
 mod win;
 mod wmma;
 pub mod xess;
@@ -306,6 +305,7 @@ macro_rules! once {
 
 // After `once!`, which it uses.
 mod inset;
+mod turns;
 
 static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
@@ -1306,6 +1306,7 @@ mod tests {
             amd: provider(0), retired: Vec::new(), checked: 0, dlss: None, intel: None,
             last: None, models: Models::default(), fsr: pengvin_gpu::upscaler::Provider::Fsr4,
             second: inset::Second::default(),
+            views: turns::Views::default(),
         }
     }
 

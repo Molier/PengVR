@@ -27,6 +27,11 @@ pub fn wanted() -> Option<&'static VkContext> {
     if !settings.openxr || settings.late_split != LateSplit::Sbs || !settings.inset || settings.gaze_cam {
         return None;
     }
+    context()
+}
+
+/// The card's context, while a headset is on it.
+pub fn context() -> Option<&'static VkContext> {
     crate::console_side::made_context().filter(|ctx| ctx.xr.is_some())
 }
 
