@@ -152,6 +152,11 @@ fn distance(stored: f32, near: f32, far: f32, inverted: bool) -> f32 {
     near * far / (near + d.clamp(0.0, 1.0) * (far - near))
 }
 
+/// Metres in a view unit: a title that leaves its upscaler's field at zero counts in metres.
+fn metres_of(given: f32) -> f32 {
+    if given.is_finite() && given > 0.0 { given } else { 1.0 }
+}
+
 impl Reach {
     /// What the slot's last frame found; its fence has passed.
     fn read(&mut self, slot: usize) {
@@ -160,7 +165,7 @@ impl Reach {
         let stored = unsafe { buffer.mapped.cast::<f32>().add(slot).read_volatile() };
         if stored.is_finite() {
             let away = distance(stored, values.near, values.far, values.upscaler_flags & DEPTH_INVERTED != 0);
-            pengvin_xr::overlay::found(away * stretch * values.metres);
+            pengvin_xr::overlay::found(away * stretch * metres_of(values.metres));
         }
     }
 
@@ -603,5 +608,6 @@ mod tests {
             assert!(distance(1.0 - at_near, near, far, inverted) > 9000.0);
         }
         assert!((distance(0.15 / 12.0, 10000.0, 0.15, true) - 12.0).abs() < 0.05);
+        assert_eq!([0.0, f32::NAN, 0.01].map(metres_of), [1.0, 1.0, 0.01]);
     }
 }
