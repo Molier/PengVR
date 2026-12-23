@@ -498,7 +498,7 @@ fn by_rate(bands: &[[u32; 4]], [x, y, wide, high]: [u32; 4]) -> (Vec<[u32; 4]>, 
         let (left, top, right, bottom) = (bx & !1, by & !1, (bx + bw).next_multiple_of(2), (by + bh).next_multiple_of(2));
         let (in_top, in_bottom) = (y.clamp(top, bottom), (y + high).clamp(top, bottom));
         let (in_left, in_right) = (x.clamp(left, right), (x + wide).clamp(left, right));
-        let mut add = |to: &mut Vec<[u32; 4]>, [l, t, r, b]: [u32; 4], per: u32| {
+        let add = |to: &mut Vec<[u32; 4]>, [l, t, r, b]: [u32; 4], per: u32| {
             if r > l && b > t {
                 to.push([l / per, t / per, (r - l) / per, (b - t) / per]);
             }
@@ -519,7 +519,7 @@ fn by_rate(bands: &[[u32; 4]], [x, y, wide, high]: [u32; 4]) -> (Vec<[u32; 4]>, 
 /// The sides at which a view `view_deg` high and of `source`'s shape cuts the eye, which go dark softly.
 fn dark_sides([left, right, ..]: [f32; 4], source: [u32; 2], view_deg: f32) -> u32 {
     let side = 0.98 * (view_deg.to_radians() * 0.5).tan() * source[0] as f32 / source[1].max(1) as f32;
-    if left <= -side { DARK_LEFT } else { 0 } | if right >= side { DARK_RIGHT } else { 0 }
+    (if left <= -side { DARK_LEFT } else { 0 }) | (if right >= side { DARK_RIGHT } else { 0 })
 }
 
 /// The background plate of a frame, from the one before.
