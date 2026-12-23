@@ -84,6 +84,8 @@ pub struct Plate<'a> {
     pub depth: VkImageView,
     pub now: Seen,
     pub before: Option<(Seen, VkImageView)>,
+    /// The title's motion vectors from this frame to `before`, for `vr.still_background`.
+    pub motion: Option<VkImageView>,
     /// As large as the depth, four half floats.
     pub output: VkImageView,
 }
@@ -109,7 +111,7 @@ pub fn install(record: Record, plate: RecordPlate, finish: RecordFinish) {
 struct Plates {
     images: Option<([Arc<OwnImage>; 2], [u32; 2])>,
     newest: usize,
-    last: Option<Seen>,
+    last: Option<(Seen, u64)>,
 }
 
 impl Plates {
@@ -120,6 +122,7 @@ impl Plates {
         cmd: VkCommandBuffer,
         scene: Plane<'_>,
         taken: &xr_depth::Taken,
+        title_frame: u64,
     ) -> Result<Option<[Arc<OwnImage>; 2]>, String> {
         let last = self.last.take();
         // Only the frame's own tag tells its camera: a guess would drag the background along.
@@ -135,12 +138,15 @@ impl Plates {
         }
         let Some((images, _)) = &self.images else { return Ok(None) };
         let fresh: Vec<_> = images.iter().filter_map(|image| image.to_general()).collect();
-        let before = last.filter(|_| fresh.is_empty()).map(|seen| (seen, images[self.newest].view));
+        let last = last.filter(|_| fresh.is_empty());
+        // The vectors lead to the frame before this one, and to no other.
+        let motion = last.filter(|(_, frame)| frame + 1 == title_frame).and(taken.near.as_ref()).and_then(|near| near.motion.as_ref()).map(|motion| motion.view);
+        let before = last.map(|(seen, _)| (seen, images[self.newest].view));
         barrier(ctx, cmd, &fresh);
         self.newest ^= 1;
         let [output, other] = [self.newest, self.newest ^ 1].map(|n| Arc::clone(&images[n]));
-        record(Plate { cmd, scene, depth: taken.depth.view, now, before, output: output.view })?;
-        self.last = Some(now);
+        record(Plate { cmd, scene, depth: taken.depth.view, now, before, motion, output: output.view })?;
+        self.last = Some((now, title_frame));
         Ok(Some([output, other]))
     }
 }
@@ -386,7 +392,7 @@ impl Resources {
                 self.held[slot].push(Arc::clone(&taken.depth));
                 self.reach.ask(ctx, cmd, slot, &taken);
                 let plate = if settings.late_split_holes.remembers() {
-                    self.plates.make(ctx, cmd, scene, &taken).unwrap_or_else(|error| {
+                    self.plates.make(ctx, cmd, scene, &taken, title_frame).unwrap_or_else(|error| {
                         static ONCE: OnceLock<()> = OnceLock::new();
                         if ONCE.set(()).is_ok() {
                             tracing::warn!(%error, "vr.openxr: no background plate; holes are filled from beside them");
@@ -412,13 +418,13 @@ impl Resources {
                         .ok()
                 });
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
-                self.held[slot].extend(taken.near.iter().filter_map(|near| near.image.clone()));
+                self.held[slot].extend(taken.near.iter().flat_map(|near| near.image.iter().chain(&near.motion).cloned()));
                 static NEAR: AtomicU64 = AtomicU64::new(u64::MAX);
                 let show_near = settings.near_stereo && in_turn(settings.near_compare_s, &NEAR, "vr.near_stereo: compared");
                 let near = taken.near.as_ref().filter(|_| show_near).and_then(|near| near.image.as_ref()).map(|near| (near.view, near.size()));
                 let drawn = taken.head.filter(|_| show_near).map(|(rendered, _)| rendered.drawn);
                 let keep = near.is_some() && drawn.is_some() && taken.near.as_ref().is_some_and(|near| near.keep);
-                let without = taken.near.as_ref().is_some_and(|near| near.image.is_none());
+                let without = taken.near.as_ref().is_some_and(|near| near.away);
                 let kept = self.kept.of.take().zip(drawn).filter(|_| without).and_then(|((_, before, was), drawn)| {
                     let images = self.kept.images.as_ref()?;
                     self.held[slot].extend(images.iter().cloned());

@@ -32,6 +32,8 @@ pub struct Settings {
     pub near_stereo: bool,
     pub near_compare_s: f32,
     pub fresh_background_s: f32,
+    pub still_background: bool,
+    pub background_age_s: f32,
     pub debug_view: crate::stereo::DebugView,
     /// `[vr] camera_*`, `head_pose` and `flat_quad`: the headset's view on the title's camera.
     pub camera_fov: crate::stereo::CameraFov,

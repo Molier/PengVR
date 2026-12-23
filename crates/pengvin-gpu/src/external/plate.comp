@@ -15,6 +15,7 @@ layout(binding = 1) uniform texture2D depth;
 layout(binding = 2, rgba16f) writeonly uniform image2D dst;
 layout(binding = 3) uniform sampler nearest;
 layout(binding = 4) uniform texture2D before;
+layout(binding = 6) uniform texture2D motion; // the title's, with MOTION
 layout(push_constant) uniform Push {
     // A point of this frame's camera (right, up, forward) in the last frame's: vixr_core::stereo::plate::step.
     vec4 to_before[3];
@@ -27,11 +28,19 @@ layout(push_constant) uniform Push {
     float inverse;
     float inverse_before;
     float shift; // texels an eye moves for a unit of stored depth
-    uint known; // there is a last frame
+    uint known; // there is a last frame, and the bits below
     uint unused;
     uvec2 source_size;
     ivec2 origin;
+    vec2 motion_scale; // the title's vectors to texels
 } pc;
+
+const uint KNOWN = 1u;
+const uint MOTION = 2u; // `vr.still_background`: what goes by itself is never learned, only what is behind it
+const uint OLDER = 4u; // `vr.background_age_s`: what is not seen now is a step older than in the last frame,
+const uint FORGETS = 8u; // and forgotten at the last step. The signs of the colour are the steps.
+const uint LAST_AGE = 7u;
+const float GOES = 0.35; // texels a frame beyond the camera's own: the title's vectors are half floats
 
 const float STEP = 1.0; // late_split.comp's
 const int GUESSES = 6;
@@ -65,6 +74,7 @@ vec3 resample(vec2 at, float far) {
     for (int y = 0; y < 4; ++y) {
         for (int x = 0; x < 4; ++x) {
             vec4 c = texelFetch(before, clamp(ivec2(corner) + ivec2(x - 1, y - 1), ivec2(0), ivec2(pc.size) - 1), 0);
+            c.rgb = abs(c.rgb);
             bool same = c.a > 0.0 && abs(c.a - far) * pc.shift <= STEP;
             whole = whole && same;
             sum += c.rgb * (wx[x] * wy[y]);
@@ -82,7 +92,8 @@ vec3 resample(vec2 at, float far) {
 
 // What the last frame knew behind the middle of texel p, farther than `near`; alpha in this frame's terms, 0 when it
 // knew nothing there.
-vec4 recall(vec2 at, float near) {
+vec4 recall(vec2 at, float near, out uint age) {
+    age = 0u;
     vec2 middle = 0.5 * vec2(pc.size);
     vec3 ray = vec3((at - middle) / pc.focal.x * vec2(1.0, -1.0), 1.0);
     vec3 turned = vec3(dot(pc.to_before[0].xyz, ray), dot(pc.to_before[1].xyz, ray), dot(pc.to_before[2].xyz, ray));
@@ -114,6 +125,8 @@ vec4 recall(vec2 at, float near) {
             if (settled) {
                 float stored = max(inv / pc.inverse, FARTHEST);
                 if ((near - stored) * pc.shift > STEP) {
+                    uvec3 signs = floatBitsToUint(texelFetch(before, ivec2(place), 0).rgb) >> 31;
+                    age = signs.r | signs.g << 1 | signs.b << 2;
                     return vec4(resample(place, far), stored);
                 }
                 break;
@@ -121,6 +134,20 @@ vec4 recall(vec2 at, float near) {
         }
     }
     return vec4(0.0);
+}
+
+// Whether the thing at this texel of the depth went by itself since the last frame.
+bool goes(ivec2 held, float own) {
+    vec2 middle = 0.5 * vec2(pc.size), here = vec2(held) + 0.5 - pc.jitter;
+    vec4 seen = vec4((here - middle) / pc.focal.x * vec2(1.0, -1.0), 1.0, own * pc.inverse);
+    vec3 was = vec3(dot(vec4(pc.to_before[0].xyz, 0.0), seen), dot(vec4(pc.to_before[1].xyz, 0.0), seen), dot(vec4(pc.to_before[2].xyz, 0.0), seen))
+        + vec3(pc.to_before[0].w, pc.to_before[1].w, pc.to_before[2].w) * seen.w;
+    if (was.z < 1e-3) {
+        return false;
+    }
+    vec2 still = middle + pc.focal.y * vec2(was.x, -was.y) / was.z;
+    vec2 beyond = here + texelFetch(motion, held, 0).xy * pc.motion_scale - still;
+    return dot(beyond, beyond) > GOES * GOES;
 }
 
 void main() {
@@ -142,16 +169,24 @@ void main() {
     }
     vec4 c = vec4(0.0);
     // Only what moves by more than a step between the eyes can hide anything.
-    if (pc.known != 0u && near * pc.shift > STEP) {
-        c = recall(at, near);
+    bool hides = near * pc.shift > STEP;
+    bool alone = hides && (pc.known & (KNOWN | MOTION)) == (KNOWN | MOTION) && goes(held, own);
+    uint age = 0u;
+    if ((pc.known & KNOWN) != 0u && hides) {
+        c = recall(at, near, age);
     }
-    if (c.a <= 0.0 && (near - own) * pc.shift <= STEP) {
+    if (c.a <= 0.0 && !alone && (near - own) * pc.shift <= STEP) {
         vec2 scale = vec2(pc.source_size) / vec2(pc.size);
         c = vec4(bilinear(at * scale), max(own, FARTHEST));
     }
     // Pure black is a faded screen, not the world: learned, it stays behind the hands until they move.
     if (max(max(c.r, c.g), c.b) < 1.0 / 1024.0) {
         c.a = 0.0;
+    }
+    if ((pc.known & FORGETS) != 0u && age + ((pc.known & OLDER) != 0u && c.a > 0.0 ? 1u : 0u) > 0u) {
+        age += (pc.known & OLDER) != 0u ? 1u : 0u;
+        // Zero has no sign to go by.
+        c = age >= LAST_AGE ? vec4(0.0) : vec4(max(c.rgb, vec3(6.2e-5)) * (1.0 - 2.0 * vec3(age & 1u, age >> 1 & 1u, age >> 2 & 1u)), c.a);
     }
     imageStore(dst, p, c);
 }

@@ -85,8 +85,10 @@ fn tell(turn: Turn, left_out: u32) {
 
 /// Makes this frame's near layer ready and hands it to the present; none where the frame drew none.
 pub(super) fn pack(u: &Upscale) {
+    let motion = super::moving::copy(u);
     if !near_eyes::wanted() {
         near_eyes::leave_out(false);
+        xr_near::offer(motion.is_some().then_some(Near { motion, ..Near::default() }));
         return;
     }
     static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
@@ -108,7 +110,8 @@ pub(super) fn pack(u: &Upscale) {
     let left_out = near_eyes::leave_out(turn == Turn::Keep);
     drop(turns);
     tell(turn, left_out);
-    xr_near::offer((image.is_some() || turn != Turn::Plain).then_some(Near { image, keep: turn == Turn::Keep }));
+    let some = image.is_some() || motion.is_some() || turn != Turn::Plain;
+    xr_near::offer(some.then_some(Near { image, keep: turn == Turn::Keep, away: turn == Turn::Away, motion }));
 }
 
 fn record(u: &Upscale, layer: &near_eyes::Layer, pool: &mut Pool) -> Result<Arc<OwnImage>, String> {

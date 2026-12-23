@@ -6,12 +6,16 @@ use super::*;
 /// Four half floats a pixel of the drawn picture: how near the first-person thing is that the left eye sees there, the
 /// right eye, and the picture itself (negative: only beside one), all as stored depth above its value at infinity; and the
 /// picture's stored depth with those things taken out.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Near {
-    /// None in a frame that was drawn without them.
+    /// None in a frame that was drawn without them, or where nobody asked.
     pub image: Option<Arc<OwnImage>>,
     /// The next frame goes without them: what the eyes show of them now is to be kept.
     pub keep: bool,
+    /// This one was drawn without them.
+    pub away: bool,
+    /// The title's motion vectors, for `vr.still_background`.
+    pub motion: Option<Arc<OwnImage>>,
 }
 
 /// The present shows near things apart, and the head is still enough for a frame to show the last one's.

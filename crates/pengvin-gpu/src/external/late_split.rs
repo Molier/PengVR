@@ -97,6 +97,27 @@ struct PlatePush {
     unused: u32,
     source_size: [u32; 2],
     origin: [i32; 2],
+    motion_scale: [f32; 2],
+}
+
+/// Of `known` besides 1: the title's motion is bound, what is remembered grows a step older, and it is forgotten at the last.
+const PLATE_MOTION: u32 = 2;
+const PLATE_OLDER: u32 = 4;
+const PLATE_FORGETS: u32 = 8;
+/// The steps of age: three bits.
+const PLATE_AGES: f32 = 7.0;
+
+/// The bits for `vr.background_age_s`; `told` is when the last step was.
+fn ages(limit_s: f32, told: &mut Option<Instant>, now: Instant) -> u32 {
+    if limit_s <= 0.0 {
+        *told = None;
+        return 0;
+    }
+    if now.saturating_duration_since(*told.get_or_insert(now)).as_secs_f32() < limit_s / PLATE_AGES {
+        return PLATE_FORGETS;
+    }
+    *told = Some(now);
+    PLATE_FORGETS | PLATE_OLDER
 }
 
 /// The title's projection for the upscaling about to be recorded, set by the upscaler's HLE.
@@ -474,13 +495,25 @@ fn record_plate(plate: xr::Plate<'_>) -> Result<(), &'static str> {
     let image = plate.scene.image;
     let [x, y, end_x, end_y] = plate.scene.source.unwrap_or([0, 0, image.desc.width as i32, image.desc.height as i32]);
     let source = [(end_x - x).max(0) as u32, (end_y - y).max(0) as u32];
-    let push = PlatePush { origin: [x, y], ..plate_push(&plate.now, plate.before.as_ref().map(|(seen, _)| seen), source)? };
+    let mut push = PlatePush { origin: [x, y], ..plate_push(&plate.now, plate.before.as_ref().map(|(seen, _)| seen), source)? };
+    if push.known != 0 && plate.motion.is_some() {
+        push.known |= PLATE_MOTION;
+    }
+    static TOLD: Mutex<Option<Instant>> = Mutex::new(None);
+    push.known |= ages(pengvin_loader::settings::settings().background_age_s, &mut TOLD.lock().unwrap_or_else(|e| e.into_inner()), Instant::now());
     let before = plate.before.map_or(image.default_view, |(_, view)| view);
     static ONCE: OnceLock<()> = OnceLock::new();
     if ONCE.set(()).is_ok() {
         tracing::info!(?push, "vr.openxr: the first background plate");
     }
-    run(plate.cmd, plates()?, [image.default_view, plate.depth, plate.output, before, before], &push, &[[0, 0, push.size[0].div_ceil(GROUP), push.size[1].div_ceil(GROUP)]], |_, _| ())
+    if push.known & PLATE_MOTION != 0 {
+        static FIRST: OnceLock<()> = OnceLock::new();
+        if FIRST.set(()).is_ok() {
+            tracing::info!(scale = ?push.motion_scale, "vr.still_background: the first memory without what moves");
+        }
+    }
+    let motion = plate.motion.unwrap_or(before);
+    run_with(plate.cmd, plates()?, [image.default_view, plate.depth, plate.output, before, before], motion, &push, &[[0, 0, push.size[0].div_ceil(GROUP), push.size[1].div_ceil(GROUP)]], |_, _| ())
 }
 
 fn plate_push(now: &xr::Seen, before: Option<&xr::Seen>, source: [u32; 2]) -> Result<PlatePush, &'static str> {
@@ -514,6 +547,7 @@ fn plate_push(now: &xr::Seen, before: Option<&xr::Seen>, source: [u32; 2]) -> Re
         unused: 0,
         source_size: source,
         origin: [0; 2],
+        motion_scale: now.values.motion_scale,
     })
 }
 
@@ -895,6 +929,19 @@ mod tests {
             eye.values = xr::Prepare { render: [0; 2], ..values };
             assert_eq!(screen_push(&eye, size, size), flat);
         }
+    }
+
+    #[test]
+    fn what_is_remembered_ages_in_seven_steps() {
+        let start = Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut told = None;
+        assert_eq!(ages(0.0, &mut told, start), 0);
+        let steps = (0..=7000).step_by(20).filter(|&ms| ages(7.0, &mut told, at(ms)) == PLATE_FORGETS | PLATE_OLDER).count();
+        assert_eq!(steps, 7);
+        assert_eq!(ages(7.0, &mut told, at(7010)), PLATE_FORGETS);
+        assert_eq!((ages(0.0, &mut told, at(9000)), told), (0, None));
+        assert!(size_of::<PlatePush>() <= size_of::<Push>());
     }
 
     #[test]

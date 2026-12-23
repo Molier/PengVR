@@ -477,7 +477,7 @@ bool remembered(vec2 from, float ahead, out vec4 c) {
         vec4 q = texelFetch(plate, clamp(corner + o, ivec2(0), size - 1), 0);
         if (q.a > 0.0 && abs(shifts(vec4(q.a + pc.a)).x - shift) <= STEP) {
             float weight = (o.x == 0 ? 1.0 - t.x : t.x) * (o.y == 0 ? 1.0 - t.y : t.y);
-            c += weight * vec4(q.rgb, 1.0);
+            c += weight * vec4(abs(q.rgb), 1.0); // the signs are how old it is
             weights += weight;
         }
     }

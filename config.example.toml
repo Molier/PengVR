@@ -64,6 +64,8 @@
 # near_stereo = true             # with openxr and late_split = "sbs": the first-person gun and arms drawn once more for each eye, for a true outline and depth; default: false
 # near_compare_s = 3             # shows that and the view without it in turn, seconds each; default: 0, always with it
 # fresh_background_s = 2         # with near_stereo: this often one frame is drawn without gun and hands, so that what is seen past them is what is there now; default: 0, never
+# still_background = true        # what is remembered behind near things leaves out people and all else that moves by itself; default: false
+# background_age_s = 10          # and is forgotten when it was not seen for so many seconds; default: 0, kept
 # debug_view = "both"            # with openxr: "draws" tints each pixel by where it is from (green drawn for each eye, orange warped but near, blue remembered, magenta made up), "bounds" outlines the sharp box, the gaze, the near things, the view and the panels; default: "off"
 # camera_fov = "eyes"            # with openxr: "title" (its own), "eyes" (as wide as both eyes see), "whole" (all both eyes see; use a 3:2 output and head_pose) or "lens" (all the lenses show; an output like 3072x2560 and head_pose); default: "title"
 # camera_margin_deg = 3          # degrees drawn beyond the eyes' width on each side; default: 3
