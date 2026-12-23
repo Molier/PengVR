@@ -550,6 +550,12 @@ pub fn newer() -> bool {
     in_turn(pengvin_loader::settings::settings().picture_compare_s, &TURN, "vr.picture: compared")
 }
 
+/// Whether `[vr] eye_outer` is on now (`[vr] eye_outer_compare_s`).
+pub fn outer_half() -> bool {
+    static TURN: AtomicU64 = AtomicU64::new(u64::MAX);
+    in_turn(pengvin_loader::settings::settings().eye_outer_compare_s, &TURN, "vr.eye_outer: compared")
+}
+
 /// Whether the inset is shown now: always, or every other `seconds` to compare.
 fn in_turn(seconds: f32, shown: &AtomicU64, what: &str) -> bool {
     if !(seconds > 0.0) {

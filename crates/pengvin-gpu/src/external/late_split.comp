@@ -49,6 +49,8 @@ uvec2 pair(uint both) {
 #define ORIGIN ivec2(pair(pc.origin_pair))
 #define FIRST pair(pc.first_pair)
 #define BOX_SIZE pair(pc.box_pair)
+// Eye pixels a ray stands for, each way.
+#define STRIDE ((pc.mark & 4096u) != 0u ? 2.0 : 1.0)
 
 const uint MARK = 1u;
 const uint KNOWN = 2u;
@@ -63,6 +65,7 @@ const uint UI_SRGB_VIEW = 256u;
 const uint EDGE_FILL = 512u; // past the picture's end it is shown mirrored, and the soft edge stays with the eye
 const uint DARK_LEFT = 1024u;
 const uint DARK_RIGHT = 2048u;
+const uint COARSE = 4096u; // one ray for four pixels: far from where the eye looks
 const float FILL_SHARE = 0.25; // of the picture, at most
 const float STEP = 1.0;
 const int SLIVER = 3;
@@ -505,7 +508,7 @@ void find_reach(vec2 scale, bool again) {
     vec2 low = vec2(1e30), high = vec2(-1e30), first = low, last = high;
     bool whole = pc.transfer != 0u;
     for (int n = 0; n < 4; ++n) {
-        vec2 corner = vec2((gl_WorkGroupID.xy + FIRST) * gl_WorkGroupSize.xy) + 0.5 + 7.0 * vec2(n & 1, n >> 1);
+        vec2 corner = STRIDE * (vec2((gl_WorkGroupID.xy + FIRST) * gl_WorkGroupSize.xy) + 0.5 + 7.0 * vec2(n & 1, n >> 1));
         vec3 seen = look(corner);
         whole = whole && seen.z > 0.0;
         vec2 at = seen.xy / scale + pc.jitter;
@@ -566,6 +569,15 @@ void find_reach(vec2 scale, bool again) {
     }
 }
 
+void put(ivec2 p, vec4 c) {
+    imageStore(dst, p, c);
+    if ((pc.mark & COARSE) != 0u) {
+        imageStore(dst, p + ivec2(1, 0), c);
+        imageStore(dst, p + ivec2(0, 1), c);
+        imageStore(dst, p + ivec2(1, 1), c);
+    }
+}
+
 // Match the SDR presenter's premultiplied blend in display encoding.
 // "plate" holds the title UI for a screen, never a depth history.
 vec3 encode_srgb(vec3 c) {
@@ -606,7 +618,7 @@ void main() {
     }
     memoryBarrierShared();
     barrier();
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy + FIRST * gl_WorkGroupSize.xy);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy + FIRST * gl_WorkGroupSize.xy) * int(STRIDE);
     vec2 source = vec2(SOURCE_SIZE);
     vec2 scale = source / vec2(DEPTH_SIZE);
     to_depth = 1.0 / scale.x;
@@ -620,7 +632,7 @@ void main() {
     if (any(greaterThanEqual(p, ivec2(OUT_SIZE)))) {
         return;
     }
-    vec2 ray = vec2(p) + 0.5;
+    vec2 ray = vec2(p) + 0.5 * STRIDE;
     // Source pixels an output pixel spans.
     vec2 span = vec2(1.0);
     float light = 1.0;
@@ -631,7 +643,7 @@ void main() {
         vec2 straight = (pc.mark & EDGE_FILL) != 0u ? look_past(ray).xy : seen.xy;
         ray = seen.xy;
         if (any(lessThan(ray, vec2(0.0))) || any(greaterThanEqual(ray, source))) {
-            imageStore(dst, p, vec4(0.0, 0.0, 0.0, 1.0));
+            put(p, vec4(0.0, 0.0, 0.0, 1.0));
             return;
         }
         if ((pc.mark & (EDGE | EDGE_FILL)) == (EDGE | EDGE_FILL)) {
@@ -647,7 +659,7 @@ void main() {
         }
         vec2 dx = (vec2(pc.to_source[0].x, pc.to_source[1].x) - straight * pc.to_source[2].x) / seen.z;
         vec2 dy = (vec2(pc.to_source[0].y, pc.to_source[1].y) - straight * pc.to_source[2].y) / seen.z;
-        span = abs(dx) + abs(dy);
+        span = STRIDE * (abs(dx) + abs(dy));
     } else if ((pc.mark & SBS) != 0u) {
         int half_width = int(OUT_SIZE.x) / 2;
         bool left = p.x < half_width;
@@ -708,5 +720,5 @@ void main() {
         float r = length((vec2(p) + 0.5 - 0.5 * vec2(OUT_SIZE)) / (0.5 * float(OUT_SIZE.y)));
         c = vec4(c.rgb * (1.0 - smoothstep(0.90, 0.95, r)), 1.0) * (1.0 - smoothstep(0.985, 1.0, r));
     }
-    imageStore(dst, p, c);
+    put(p, c);
 }

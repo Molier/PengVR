@@ -1526,6 +1526,12 @@ pengvin_core::section! {
         #[title = "Compare the eye pictures (seconds)"]
         #[help = "Shows the size SteamVR asks for and the sharper pictures in turn, this many seconds each, to see the difference. 0 keeps the sharper ones."]
         pub eye_compare_s: f32 = 0.0,
+        #[title = "Lighter eye pictures outside the gaze"]
+        #[help = "Outside the sharp box the eyes' pictures are made at half their density, still finer than what a streamed headset gets there. Gives the graphics card time for an even pace."]
+        pub eye_outer: bool = true,
+        #[title = "Compare the lighter outside (seconds)"]
+        #[help = "Shows the eyes' pictures with and without the lighter outside in turn, this many seconds each. 0 follows the switch."]
+        pub eye_outer_compare_s: f32 = 0.0,
         #[title = "Clean colours for the upscaler"]
         #[help = "Takes broken values out of the title's picture before it is upscaled; the log counts them."]
         pub clean_colour: bool = true,
@@ -2670,6 +2676,8 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         view_deg: s.vr.view_deg,
         eye_density: s.vr.eye_density,
         eye_compare_s: s.vr.eye_compare_s,
+        eye_outer: s.vr.eye_outer,
+        eye_outer_compare_s: s.vr.eye_outer_compare_s,
         clean_colour: s.vr.clean_colour,
         spark_limit: s.vr.spark_limit,
         edge_fill: s.vr.edge_fill,

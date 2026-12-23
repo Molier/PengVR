@@ -44,6 +44,8 @@ const UI_SRGB_VIEW: u32 = 256;
 const EDGE_FILL: u32 = 512;
 const DARK_LEFT: u32 = 1024;
 const DARK_RIGHT: u32 = 2048;
+/// `[vr] eye_outer`: this dispatch makes four pixels of one ray.
+const COARSE: u32 = 4096;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -406,7 +408,29 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     }
     let bands = warp.eye.as_ref().filter(|_| !screen).map_or_else(Vec::new, |eye| shown(eye, &warp.target));
     let finer = warp.eye.and_then(|eye| eye.finer).map(|finer| finer.view);
-    dispatch(warp.cmd, image.default_view, depth, warp.output, [plate, finer], &push, &bands)?;
+    let sharp = (!screen && !warp.target.lens && pengvin_loader::settings::settings().eye_outer && xr::outer_half())
+        .then(|| warp.eye.as_ref()?.finer.as_ref().and_then(|_| sharp_part(&push)))
+        .flatten();
+    if let Some(sharp) = sharp {
+        // Far from the gaze the picture has no such detail, and a streamed headset is sent less than half of it.
+        let whole = [[0, 0, u32::from(push.out_size[0]).div_ceil(GROUP), u32::from(push.out_size[1]).div_ceil(GROUP)]];
+        let (fine, coarse) = by_rate(if bands.is_empty() { &whole } else { &bands }, sharp);
+        // To the dispatch, no bands are the whole eye.
+        if !fine.is_empty() {
+            dispatch(warp.cmd, image.default_view, depth, warp.output, [plate, finer], &push, &fine)?;
+        }
+        let rest = Push { mark: push.mark | COARSE, ..push };
+        if !coarse.is_empty() {
+            dispatch(warp.cmd, image.default_view, depth, warp.output, [plate, finer], &rest, &coarse)?;
+        }
+        static ONCE: OnceLock<()> = OnceLock::new();
+        if ONCE.set(()).is_ok() {
+            tracing::info!(?sharp, fine = fine.iter().map(|b| b[2] * b[3]).sum::<u32>(), coarse = coarse.iter().map(|b| b[2] * b[3]).sum::<u32>(),
+                all = whole[0][2] * whole[0][3], "vr.eye_outer: the first eye at two rates, groups");
+        }
+    } else {
+        dispatch(warp.cmd, image.default_view, depth, warp.output, [plate, finer], &push, &bands)?;
+    }
     static FIRST: [OnceLock<()>; 3] = [const { OnceLock::new() }; 3];
     match warp.eye {
         Some(eye) if screen => {
@@ -430,6 +454,66 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+/// The groups (first column, first row, columns, rows; all even) of the eye's picture round the finer box, which is where
+/// the wearer looks; `None` when the box is not all before the eye.
+fn sharp_part(push: &Push) -> Option<[u32; 4]> {
+    /// Of the box's width more on every side: the next box may have moved.
+    const MORE: f32 = 0.06;
+    let back = inverse(push.to_source.map(|[a, b, c, _]| [a, b, c]))?;
+    let size: [f32; 2] = std::array::from_fn(|i| f32::from(push.box_size[i]) / push.box_scale[i]);
+    let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for corner in 0..4 {
+        let at: [f32; 2] = std::array::from_fn(|i| push.box_at[i] + size[i] * if corner >> i & 1 == 1 { 1.0 + MORE } else { -MORE });
+        let [x, y, z] = back.map(|row| row[0] * at[0] + row[1] * at[1] + row[2]);
+        // The homography's scale is free, its sign is not: one a ray ahead gives.
+        if !(z.is_finite() && z > 1e-9) {
+            return None;
+        }
+        for (i, n) in [x / z, y / z].into_iter().enumerate() {
+            (low[i], high[i]) = (low[i].min(n), high[i].max(n));
+        }
+    }
+    let first: [u32; 2] = std::array::from_fn(|i| low[i].clamp(0.0, f32::from(push.out_size[i])) as u32 / (2 * GROUP) * 2);
+    let last: [u32; 2] = std::array::from_fn(|i| (high[i].clamp(0.0, f32::from(push.out_size[i])) as u32).div_ceil(2 * GROUP) * 2);
+    (last[0] > first[0] && last[1] > first[1]).then(|| [first[0], first[1], last[0] - first[0], last[1] - first[1]])
+}
+
+fn inverse(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
+    let m = m.map(|row| row.map(f64::from));
+    let minor = |r: usize, c: usize| {
+        let (r1, r2, c1, c2) = ((r + 1) % 3, (r + 2) % 3, (c + 1) % 3, (c + 2) % 3);
+        m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1]
+    };
+    let whole = (0..3).map(|c| m[0][c] * minor(0, c)).sum::<f64>();
+    (whole.is_finite() && whole != 0.0).then(|| std::array::from_fn(|r| std::array::from_fn(|c| (minor(c, r) / whole) as f32)))
+}
+
+/// `bands` parted into the groups within `sharp` and, in groups twice as large, the rest. A band is widened to even
+/// groups, so no pixel is made at both rates.
+fn by_rate(bands: &[[u32; 4]], [x, y, wide, high]: [u32; 4]) -> (Vec<[u32; 4]>, Vec<[u32; 4]>) {
+    let (mut fine, mut coarse) = (Vec::new(), Vec::new());
+    for &[bx, by, bw, bh] in bands {
+        let (left, top, right, bottom) = (bx & !1, by & !1, (bx + bw).next_multiple_of(2), (by + bh).next_multiple_of(2));
+        let (in_top, in_bottom) = (y.clamp(top, bottom), (y + high).clamp(top, bottom));
+        let (in_left, in_right) = (x.clamp(left, right), (x + wide).clamp(left, right));
+        let mut add = |to: &mut Vec<[u32; 4]>, [l, t, r, b]: [u32; 4], per: u32| {
+            if r > l && b > t {
+                to.push([l / per, t / per, (r - l) / per, (b - t) / per]);
+            }
+        };
+        if in_top >= in_bottom || in_left >= in_right {
+            add(&mut coarse, [left, top, right, bottom], 2);
+            continue;
+        }
+        add(&mut fine, [in_left, in_top, in_right, in_bottom], 1);
+        add(&mut coarse, [left, top, right, in_top], 2);
+        add(&mut coarse, [left, in_bottom, right, bottom], 2);
+        add(&mut coarse, [left, in_top, in_left, in_bottom], 2);
+        add(&mut coarse, [in_right, in_top, right, in_bottom], 2);
+    }
+    (fine, coarse)
 }
 
 /// The sides at which a view `view_deg` high and of `source`'s shape cuts the eye, which go dark softly.
@@ -824,6 +908,55 @@ mod tests {
 
     fn p() -> Projection {
         projection_from(0.1, 10000.0, 60f32.to_radians(), 1.0, FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE)
+    }
+
+    #[test]
+    fn each_group_is_made_once_at_one_rate() {
+        let bands = [[3, 0, 20, 8], [0, 8, 41, 8], [1, 16, 39, 5]];
+        let sharp = [10, 4, 12, 14];
+        let (fine, coarse) = by_rate(&bands, sharp);
+        let mut made = [[0u8; 48]; 24];
+        for (list, per) in [(&fine, 1), (&coarse, 2)] {
+            for &[x, y, w, h] in list {
+                for (r, row) in made.iter_mut().enumerate() {
+                    for (c, n) in row.iter_mut().enumerate() {
+                        let (c, r) = (c as u32, r as u32);
+                        if (x * per..(x + w) * per).contains(&c) && (y * per..(y + h) * per).contains(&r) {
+                            *n += 1;
+                            assert_eq!(per == 1, (10..22).contains(&c) && (4..18).contains(&r), "{c} {r}");
+                        }
+                    }
+                }
+            }
+        }
+        for &[x, y, w, h] in &bands {
+            assert!((y..y + h).all(|r| (x..x + w).all(|c| made[r as usize][c as usize] == 1)));
+        }
+        assert!(made.as_flattened().iter().all(|&n| n <= 1));
+        // A dispatch of no groups at all is none: the whole eye may be outside.
+        assert!(by_rate(&bands, [46, 22, 2, 2]).0.is_empty());
+    }
+
+    #[test]
+    fn the_sharp_part_holds_the_box_in_the_eye() {
+        let (source, tangents, out) = ([3072, 2048], [-1.5, 1.205, 0.833, -1.2], [4268, 3180]);
+        let mut push = flat_push(source, out);
+        push.to_source = maths::eye_homography(source, 1024.0, tangents, out, [0.05, -0.08, 0.0, 0.9955]).unwrap();
+        (push.box_at, push.box_scale, push.box_size) = ([1100.0, 600.0], [2.0; 2], [1900, 1900]);
+        let [x, y, w, h] = sharp_part(&push).unwrap();
+        assert!([x, y, w, h].iter().all(|n| n % 2 == 0));
+        let m = push.to_source;
+        let mut inside = 0;
+        for row in (0..out[1]).step_by(40) {
+            for col in (0..out[0]).step_by(40) {
+                let [u, v, z] = [0, 1, 2].map(|r| m[r][0] * col as f32 + m[r][1] * row as f32 + m[r][2]);
+                if z > 0.0 && (1100.0..2050.0).contains(&(u / z)) && (600.0..1550.0).contains(&(v / z)) {
+                    inside += 1;
+                    assert!((x * 8..(x + w) * 8).contains(&col) && (y * 8..(y + h) * 8).contains(&row), "{col} {row}");
+                }
+            }
+        }
+        assert!(inside > 200, "{inside}");
     }
 
     #[test]

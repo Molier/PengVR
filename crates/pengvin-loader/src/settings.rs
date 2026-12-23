@@ -53,6 +53,8 @@ pub struct Settings {
     pub view_deg: f32,
     pub eye_density: f32,
     pub eye_compare_s: f32,
+    pub eye_outer: bool,
+    pub eye_outer_compare_s: f32,
     pub clean_colour: bool,
     pub spark_limit: f32,
     pub edge_fill: bool,
