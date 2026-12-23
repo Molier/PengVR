@@ -874,7 +874,8 @@ mod tests {
             .collect();
         let tree = Tree { _dir: dir, written };
         save(&tree, picks.iter().map(|(_, change)| change.clone()));
-        for (item, (label, (key, _))) in open(&tree).iter_mut().zip(&picks) {
+        // The rows of the VR tab stand at the run's value, which this test does not change.
+        for (item, (label, (key, _))) in open(&tree).iter_mut().zip(&picks).filter(|(item, _)| !VR_KEYS.contains(&item.key)) {
             let row = item.menu_row();
             assert_eq!(row.labels[row.selected].trim_start_matches("Custom "), label, "{key}");
         }

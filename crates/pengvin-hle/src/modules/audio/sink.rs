@@ -2005,7 +2005,7 @@ mod tests {
         };
         let spec = AudioSpec::default();
         let again: BackendFactory = Box::new(|| Some(Counted::new()));
-        let sink = AudioSink::from_backend(spec, || Ok(Counted::new()), Some(again), INITIAL_REOPEN_BACKOFF, false, "test").unwrap();
+        let sink = AudioSink::from_backend(spec, || Ok(Counted::new()), Some(again), false, "test").unwrap();
         sink.start();
         thread::sleep(PARK_AFTER * 3);
         assert_eq!(OPEN.load(Ordering::SeqCst), 1);

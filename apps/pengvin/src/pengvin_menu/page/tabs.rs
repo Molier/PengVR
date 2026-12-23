@@ -1024,6 +1024,19 @@ mod tests {
     }
 
     #[test]
+    fn every_row_of_the_vr_tab_is_a_setting_that_follows_at_once() {
+        let vr = TABS.iter().find(|tab| tab.id == TAB_VR_ID).unwrap();
+        let keys: Vec<&str> = vr.parts.iter().flat_map(Part::rows).filter_map(|row| match row {
+            Row::Listed(key) => Some(*key),
+            _ => None,
+        }).collect();
+        assert_eq!(keys.len(), graphics::VR_KEYS.len());
+        for key in keys {
+            assert!(graphics::listed_sid(key).is_some() && graphics::follows_at_once(key), "{key}");
+        }
+    }
+
+    #[test]
     fn the_tabs_are_the_launchers_groups_and_diagnostics_only_when_asked_for() {
         let ids = |diagnostics, mods| menu_tabs(diagnostics, mods).map(|(id, _)| id).collect::<Vec<_>>();
         assert_eq!(ids(false, false), [TAB_GENERAL_ID, TAB_DISPLAY_ID, TAB_GRAPHICS_ID, TAB_INPUT_ID, TAB_OVERLAYS_ID, save_names::TAB_ID]);

@@ -1078,7 +1078,7 @@ mod tests {
             assert!(!headset_shape(size), "{size:?}");
         }
         // The largest still fits the title's own allocator for its render targets.
-        let pool_mb = crate::pool_sizes::output_pool_2_mb(4608 * 3072).unwrap();
+        let (pool_mb, _) = crate::pool_sizes::sized(4608 * 3072).unwrap();
         assert!(pool_mb <= crate::pool_sizes::POOL_2_LARGEST_MB);
     }
 
