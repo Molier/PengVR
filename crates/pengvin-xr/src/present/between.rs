@@ -2,6 +2,8 @@
 //! the refresh after that pair's, and shown right behind it, so the title's next pair is not held back.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// The images of the picture between, and where the eyes will be then.
 pub struct Between {
@@ -19,6 +21,17 @@ fn amount(refresh_ns: i64, before_ns: i64, now_ns: i64) -> Option<f32> {
     (refresh_ns > 0 && step > 0 && step <= 5 * refresh_ns + refresh_ns / 2).then(|| (refresh_ns as f32 / step as f32).min(1.0))
 }
 
+/// See [`space_between`].
+static APART: AtomicBool = AtomicBool::new(false);
+
+/// Whether the picture between is handed over a good part of a refresh after the title's, instead of right behind it.
+pub fn space_between(apart: bool) {
+    APART.store(apart, Ordering::Relaxed);
+}
+
+/// Of a refresh, between the two when spaced: the runtime's own wait has the rest.
+const APART_OF_REFRESH: f64 = 0.8;
+
 #[derive(Default)]
 pub(super) struct Counted {
     pub made: u32,
@@ -26,6 +39,9 @@ pub(super) struct Counted {
     /// Shown at another refresh than drawn for.
     pub late: u32,
     pub wait_us: u64,
+    /// By where the runtime puts it after the title's picture, to the nearest half of a refresh:
+    /// 0, 0.5, 1 (as drawn for), 1.5, more.
+    pub after: [u32; 5],
 }
 
 impl Display {
@@ -71,6 +87,12 @@ impl Display {
         }
         let Some(frames) = self.frames.as_mut().filter(|frames| frames.machine.should_render()) else { return Ok(()) };
         let start = Instant::now();
+        if APART.load(Ordering::Relaxed)
+            && let Some(ended) = self.ended
+        {
+            let apart = Duration::from_nanos((self.refresh_ns as f64 * APART_OF_REFRESH) as u64);
+            std::thread::sleep(apart.saturating_sub(ended.elapsed()));
+        }
         let state = frame::wait(&mut frames.waiter)?;
         self.tween.wait_us += start.elapsed().as_micros() as u64;
         let _queue = lock();
@@ -80,6 +102,8 @@ impl Display {
             return self.end_empty(&state);
         }
         let late = (state.predicted_display_time.as_nanos() - between.shown_ns).abs() > self.refresh_ns / 2;
+        let after = state.predicted_display_time.as_nanos() - (between.shown_ns - self.refresh_ns);
+        self.tween.after[((after * 2 + self.refresh_ns / 2) / self.refresh_ns).clamp(0, 4) as usize] += 1;
         self.tween.shown += 1;
         self.tween.late += u32::from(late);
         let eyes = self.tween_eyes.as_ref().expect("drawn into");
@@ -97,7 +121,7 @@ impl Display {
     pub(super) fn report_between(&mut self) {
         let c = std::mem::take(&mut self.tween);
         if c.made > 0 {
-            tracing::info!(made = c.made, shown = c.shown, late = c.late, wait_ms = c.wait_us as f64 / 1e3 / f64::from(c.shown.max(1)), "vr.tween: per second");
+            tracing::info!(made = c.made, shown = c.shown, late = c.late, after = ?c.after, wait_ms = c.wait_us as f64 / 1e3 / f64::from(c.shown.max(1)), "vr.tween: per second");
         }
     }
 }
