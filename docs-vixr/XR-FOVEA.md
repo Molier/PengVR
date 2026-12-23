@@ -13,7 +13,9 @@ Pixels a degree in the middle, output 3840x2560 with FSR 4 "performance":
 | 0 (111.6 degrees drawn) | 7.6 | 15.2 | 22.8 | 18.3 |
 | 90 | 11.2 | 22.3 | 33.5 | 22.5 |
 
-It costs no frame rate and no memory (measured, one run each: 44.5 and 45.9 pairs/s). The price is the view: about 10 degrees above and 10
+The lower view alone costs no frame rate and no memory; with the finer part at three times the drawn density over it, 42.7 pairs/s against
+44.5 before (one run each). The detail of an eye's picture against flat play at 4K, at the same angles, goes from 0.63 to 0.89 at 5 to 7.5
+cycles a degree and from 0.34 to 0.62 at 7.5 to 10. The price is the view: about 10 degrees above and 10
 below are dark, with a soft edge, and 3 at the outer sides. `test_lens` gives a simulated headset a Steam Frame's angles and picture sizes, for
 such measurements.
 
