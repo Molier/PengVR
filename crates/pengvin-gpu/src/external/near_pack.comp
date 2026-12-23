@@ -1,0 +1,116 @@
+#version 450
+// VI-XR vr.near_stereo: a frame's first-person things apart from its depth, for late_split.comp (NEAR).
+//
+// In: the near layer (d3d12x/list/near_eyes.rs), three views beside each other, the title's, the left eye's and the right
+// eye's; and the title's depth. Out, as stored depth above its value at infinity: x the left eye's near things, y the
+// right eye's, z the title's own view of them (-1 within two texels of one: the picture's colour there is mixed with
+// it); w the title's depth without them. What they hide is the straight line between what lies on both sides in the row:
+// a plane's stored depth is linear over the screen, so the ground and walls behind an arm come out right.
+//
+// A group makes a row: every invocation 32 texels, which then look along the row for the next group's edges.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 128) in;
+layout(binding = 0) uniform texture2D layer;
+layout(binding = 1) uniform texture2D depth;
+layout(binding = 2, rgba16f) writeonly uniform image2D dst;
+layout(binding = 3) uniform sampler nearest;
+layout(push_constant) uniform Push {
+    uvec2 size;
+    float scale;
+} pc;
+
+const int CHUNK = 32;
+// The first and the last texel of each invocation's that is no near thing's, -1: none; and the depth there.
+shared int first_at[128], last_at[128];
+shared float first_depth[128], last_depth[128];
+
+bool beside(ivec2 p) {
+    int left = int(pc.size.x);
+    for (int y = -1; y <= 2; y += 1) {
+        // Two rows and two columns a gather; the view's own columns only.
+        if (y == 0) {
+            continue;
+        }
+        for (int x = -1; x <= 2; ++x) {
+            if (x == 0) {
+                continue;
+            }
+            ivec2 corner = ivec2(clamp(p.x + x, 1, left - 1), p.y + y);
+            vec4 four = textureGather(sampler2D(layer, nearest), vec2(corner) / vec2(pc.size * uvec2(3u, 1u)));
+            if (any(greaterThan(four, vec4(0.0)))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void main() {
+    int me = int(gl_LocalInvocationID.x);
+    int row = int(gl_WorkGroupID.y);
+    int wide = int(pc.size.x);
+    vec4 made[CHUNK];
+    bool hidden[CHUNK];
+    int first = -1, last = -1;
+    int from = me * CHUNK;
+    int many = clamp(wide - from, 0, CHUNK);
+    first_at[me] = -1;
+    last_at[me] = -1;
+    for (int n = 0; n < many; ++n) {
+        ivec2 p = ivec2(from + n, row);
+        float own = texelFetch(layer, p, 0).r * pc.scale;
+        hidden[n] = own > 0.0 || beside(p);
+        made[n] = vec4(
+            texelFetch(layer, p + ivec2(wide, 0), 0).r * pc.scale,
+            texelFetch(layer, p + ivec2(2 * wide, 0), 0).r * pc.scale,
+            own > 0.0 ? own : hidden[n] ? -1.0 : 0.0,
+            texelFetch(depth, p, 0).r);
+        if (!hidden[n]) {
+            if (first < 0) {
+                first = n;
+                first_at[me] = from + n;
+                first_depth[me] = made[n].w;
+            }
+            last = n;
+            last_at[me] = from + n;
+            last_depth[me] = made[n].w;
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+    // What lies left and right of the texel, from the next invocations that have any.
+    vec2 left = vec2(-1.0, 0.0), right = vec2(-1.0, 0.0);
+    if (many > 0 && (first < 0 || hidden[0] || hidden[many - 1])) {
+        for (int n = me - 1; n >= 0; --n) {
+            if (last_at[n] >= 0) {
+                left = vec2(last_at[n], last_depth[n]);
+                break;
+            }
+        }
+        for (int n = me + 1; n < 128; ++n) {
+            if (first_at[n] >= 0) {
+                right = vec2(first_at[n], first_depth[n]);
+                break;
+            }
+        }
+    }
+    for (int n = 0; n < many; ++n) {
+        if (!hidden[n]) {
+            left = vec2(from + n, made[n].w);
+        } else {
+            vec2 next = right;
+            for (int m = n + 1; m < many; ++m) {
+                if (!hidden[m]) {
+                    next = vec2(from + m, made[m].w);
+                    break;
+                }
+            }
+            if (left.x >= 0.0 && next.x >= 0.0) {
+                made[n].w = mix(left.y, next.y, (float(from + n) - left.x) / (next.x - left.x));
+            } else {
+                made[n].w = left.x >= 0.0 ? left.y : next.x >= 0.0 ? next.y : 0.0;
+            }
+        }
+        imageStore(dst, ivec2(from + n, row), made[n]);
+    }
+}

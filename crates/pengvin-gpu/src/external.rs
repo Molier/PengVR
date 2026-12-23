@@ -14,6 +14,7 @@ pub mod capture;
 mod e5b9;
 pub mod late_split;
 pub mod inset;
+mod near_stereo;
 pub mod dlss;
 pub mod raw;
 pub mod replay;
@@ -375,6 +376,7 @@ pub fn upscale(
             }
         }
         if ran {
+            near_stereo::pack(&args);
             after(&args);
             late_split::record(&args, &out_img);
             textures::clear_dirty(out_va, out_img.image);

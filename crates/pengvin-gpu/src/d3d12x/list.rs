@@ -137,6 +137,7 @@ mod grids;
 pub mod view_census;
 pub(super) mod view_near;
 pub(super) mod view_twice;
+pub(crate) mod near_eyes;
 mod template;
 pub(crate) mod deferred;
 pub(super) mod stock;
@@ -1500,6 +1501,9 @@ pub(crate) struct CommandList {
     c2_clears: Vec<super::c2::Initialization>,
     read_depth: Option<BoundAttachment>,
     aside: std::sync::atomic::AtomicU32,
+    /// First-person draws of the pass being recorded, for `vr.near_stereo`.
+    near: Vec<near_eyes::NearDraw>,
+    near_replay: u8,
 }
 
 const _: () = assert!(offset_of!(CommandList, put) == 0x18);
@@ -1834,6 +1838,7 @@ impl CommandList {
         self.pending_clears.clear();
         self.c2_pass = None;
         self.read_depth = None;
+        self.near.clear();
         self.twin_same = None;
         self.targets = pipeline::Targets::default();
         self.reset_api_state();
@@ -2187,6 +2192,7 @@ impl CommandList {
         if self.read_depth.is_some() {
             self.restore_depth();
         }
+        if !self.near.is_empty() { self.draw_near(); }
     }
 
     fn sync_packed4(&mut self, clears: &[Option<VkClearValue>; 8], mut sync: impl FnMut(VkCommandBuffer, &BoundAttachment) -> bool) {
@@ -3164,6 +3170,7 @@ impl CommandList {
         if view_census::active() { self.note_views(true, &pso, call, None); }
         let times = if view_near::active() { self.near_times(&pso) } else { 1 };
         for _ in 0..times { self.draw_bound(&pso, mesh, call); }
+        self.note_near(&pso, mesh, call);
         self.graphics.pso = Some(pso);
     }
 
@@ -4294,6 +4301,8 @@ impl CommandList {
             c2_clears: Vec::new(),
             read_depth: None,
             aside: Default::default(),
+            near: Vec::new(),
+            near_replay: 0,
         })
     }
 }

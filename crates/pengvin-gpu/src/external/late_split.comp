@@ -58,6 +58,7 @@ const uint SBS = 16u;
 const uint EDGE = 32u; // the picture ends inside the eye's: over a soft edge
 const float EDGE_SHARE = 0.025; // of the picture's height
 const uint LENS = 64u;
+const uint NEAR = 128u; // the depth is near_pack.comp's: near things apart (x, y, z), and the rest without them (w)
 const float STEP = 1.0;
 const int SLIVER = 3;
 const float SPREAD = 0.75;
@@ -78,7 +79,8 @@ vec4 shifts(vec4 stored) {
 
 // The shifts of the four texels that meet at a corner: (0, 1), (1, 1), (1, 0), (0, 0).
 vec4 corner_shifts(ivec2 corner) {
-    return shifts(textureGather(sampler2D(depth, nearest), vec2(corner) / vec2(DEPTH_SIZE)));
+    vec2 at = vec2(corner) / vec2(DEPTH_SIZE);
+    return shifts((pc.mark & NEAR) != 0u ? textureGather(sampler2D(depth, nearest), at, 3) : textureGather(sampler2D(depth, nearest), at));
 }
 
 // Where nothing steps the surface is followed to where it lands on the pixel (vixr_core's Shifts::smooth).
@@ -477,6 +479,100 @@ vec3 look(vec2 p) {
     return seen.z > 1e-4 ? vec3(seen.xy / seen.z, seen.z) : vec3(-1.0, -1.0, 0.0);
 }
 
+// How far a near thing's texel moves: not clamped, the eye's own drawing tells where it is.
+float near_shift(float above) {
+    return pc.k * above * to_depth;
+}
+
+vec4 parts_at(ivec2 at) {
+    return texelFetch(depth, clamp(at, ivec2(0), ivec2(DEPTH_SIZE) - 1), 0);
+}
+
+// The near thing an eye pixel shows (its drawing has the depth), in the picture's colour and light: from where the picture
+// shows the same point; where something of the near things hides it there, from the nearest place of that surface it does
+// show. How much of the pixel it covers is the weight. `made_up`: the picture does not show the point.
+vec4 near_seen(vec2 from, float ahead, vec2 scale, vec2 span, out float cover, out bool made_up) {
+    made_up = false;
+    vec2 corner = floor(from - 0.5);
+    vec2 t = from - 0.5 - corner;
+    float sum = 0.0;
+    cover = 0.0;
+    for (int n = 0; n < 4; ++n) {
+        ivec2 o = ivec2(n & 1, n >> 1);
+        vec4 there = parts_at(ivec2(corner) + o);
+        float own = ahead > 0.0 ? there.y : there.x;
+        float weight = (o.x == 0 ? 1.0 - t.x : t.x) * (o.y == 0 ? 1.0 - t.y : t.y);
+        if (own > 0.0) {
+            sum += weight * own;
+            cover += weight;
+        }
+    }
+    if (cover <= 0.0) {
+        return vec4(0.0);
+    }
+    float shift = near_shift(sum / cover);
+    vec2 at = vec2(from.x + ahead * shift, from.y);
+    const float SAME = 1.5;
+    ivec2 p = ivec2(floor(at));
+    float there = parts_at(p).z;
+    if (there <= 0.0 || abs(near_shift(there) - shift) > SAME) {
+        made_up = true;
+        for (int n = 1; n <= 96; ++n) {
+            // A surface that turns away changes its depth along the way.
+            float same = SAME + 0.2 * float(n);
+            float before = parts_at(p + ivec2(-n, 0)).z, after = parts_at(p + ivec2(n, 0)).z;
+            bool left = before > 0.0 && abs(near_shift(before) - shift) <= same;
+            bool right = after > 0.0 && abs(near_shift(after) - shift) <= same;
+            if (left || right) {
+                at.x += left ? -float(n) : float(n);
+                made_up = n > 2;
+                break;
+            }
+        }
+    }
+    // The picture's colour at the thing's edge is mixed with what is behind it: a little further in.
+    vec2 away = vec2(0.0);
+    p = ivec2(floor(at));
+    for (int n = 0; n < 8; ++n) {
+        ivec2 o = ivec2[8](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1), ivec2(-1, -1), ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1))[n];
+        if (parts_at(p + o).z <= 0.0) {
+            away -= vec2(o);
+        }
+    }
+    if (dot(away, away) > 0.0) {
+        at += normalize(away) * 1.25;
+    }
+    return seen_at((at - pc.jitter) * scale, span);
+}
+
+// The background at a place of the depth that a near thing covers in the picture: what earlier frames showed there, else
+// the background beside the near thing, continued backwards from its nearer edge in this row.
+vec4 behind(vec2 from, vec2 at, float ahead, vec2 scale) {
+    vec4 c = vec4(0.0);
+    background = shifts(parts_at(ivec2(floor(at))).wwww).x;
+    if ((pc.mark & KNOWN) != 0u && remembered(from - pc.jitter, ahead, c)) {
+        return c;
+    }
+    if ((pc.mark & MARK) != 0u) {
+        return vec4(1.0, 0.0, 1.0, 1.0);
+    }
+    ivec2 p = ivec2(floor(at));
+    int wide = int(DEPTH_SIZE.x);
+    for (int n = 2; n < wide; n += 2) {
+        for (int dir = -1; dir <= 1; dir += 2) {
+            int x = p.x + dir * n;
+            if (x >= 0 && x < wide && parts_at(ivec2(x, p.y)).z == 0.0) {
+                float edge = float(x) + 0.5 + float(dir) * 1.0;
+                int back = x + dir * (n + 1);
+                bool whole = back >= 0 && back < wide && parts_at(ivec2(back, p.y)).z == 0.0;
+                float place = whole ? float(back) + fract(at.x) : clamp(edge, 0.5, float(wide) - 0.5);
+                return bilinear((vec2(place, at.y) - pc.jitter) * scale);
+            }
+        }
+    }
+    return bilinear((at - pc.jitter) * scale);
+}
+
 // A texel matters to a pixel only if its shift takes it there. The group reads the rows and columns its
 // pixels can reach once, together (two or three gathers a pixel), and keeps the farthest that does: most
 // of a picture moves by a few texels, where the greatest shift allowed is about sixty.
@@ -587,6 +683,17 @@ void main() {
         ray.x = min(float((left ? p.x : p.x - half_width) * 2) + 0.5, source.x - 0.5);
     }
     vec2 from = ray / scale + pc.jitter;
+    float ahead = sigma > 0.0 ? 1.0 : -1.0;
+    bool apart = (pc.mark & NEAR) != 0u;
+    float near_cover = 0.0;
+    vec4 near = vec4(0.0);
+    if (apart) {
+        bool made_up;
+        near = near_seen(from, ahead, scale, span, near_cover, made_up);
+        if (made_up && (pc.mark & MARK) != 0u) {
+            near = vec4(0.0, 1.0, 1.0, 1.0);
+        }
+    }
     Part parts[3];
     bool hole = false;
     if (even) {
@@ -606,7 +713,12 @@ void main() {
         c = vec4(1.0, 0.0, 1.0, 1.0);
     } else {
         for (int n = 0; n < 3; ++n) {
-            if (parts[n].weight <= 0.0) {
+            if (parts[n].weight <= 0.0 || near_cover >= 1.0) {
+                continue;
+            }
+            vec2 place = vec2(parts[n].place, from.y);
+            if (apart && parts_at(ivec2(floor(place))).z != 0.0) {
+                c += parts[n].weight * behind(from, place, ahead, scale);
                 continue;
             }
             vec2 at = vec2((parts[n].place - pc.jitter.x) * scale.x, ray.y);
@@ -626,13 +738,14 @@ void main() {
             c += parts[n].weight * seen;
         }
     }
+    c = mix(c, near, near_cover);
     if (pc.transfer != 0u) {
         c = vec4(light * linear_colour(c.rgb), 1.0);
     }
     if ((pc.mark & DEPTH) != 0u) {
         float shift = shifts(texelFetch(depth, clamp(ivec2(floor(vec2(parts[parts[1].weight > parts[0].weight ? 1 : 0].place, from.y))), ivec2(0), ivec2(DEPTH_SIZE) - 1), 0).xxxx).x;
-        float near = shift / (shift + 8.0);
-        vec3 tint = clamp(vec3(2.0 * near - 0.6, 1.0 - abs(2.4 * near - 1.2), 1.0 - 2.5 * near), 0.0, 1.0);
+        float close = shift / (shift + 8.0);
+        vec3 tint = clamp(vec3(2.0 * close - 0.6, 1.0 - abs(2.4 * close - 1.2), 1.0 - 2.5 * close), 0.0, 1.0);
         c.rgb = mix(vec3(dot(c.rgb, vec3(0.2126, 0.7152, 0.0722))), tint, 0.4);
     }
     if ((pc.mark & LENS) != 0u) {

@@ -38,6 +38,8 @@ const SBS: u32 = 16;
 /// Set for the headset when `[vr] view_deg` leaves some of the eyes dark.
 const EDGE: u32 = 32;
 const LENS: u32 = 64;
+/// The depth is `near_pack.comp`'s, with the near things apart.
+const NEAR: u32 = 128;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -97,10 +99,11 @@ static PROJECTION: Mutex<Option<(Projection, u32)>> = Mutex::new(None);
 /// metres per view unit, and the upscaler's context flags (depth inverted / infinite).
 pub fn projection(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) {
     let cfg = pengvin_loader::settings::settings();
+    let p = projection_from(near, far, fov_y, metres, flags);
+    super::near_stereo::projection(&p);
     if cfg.openxr || cfg.late_split == LateSplit::Off {
         return;
     }
-    let p = projection_from(near, far, fov_y, metres, flags);
     *PROJECTION.lock().unwrap_or_else(|e| e.into_inner()) = Some((p, flags));
 }
 
@@ -365,7 +368,13 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         crate::vk::compose::Space::Srgb => 1,
     };
     push.white = crate::vk::hdr_settings::settings().ui_white;
-    let depth = warp.eye.map_or(image.default_view, |eye| eye.depth);
+    let mut depth = warp.eye.map_or(image.default_view, |eye| eye.depth);
+    if let Some(eye) = &warp.eye && let Some((near, size)) = eye.near
+        && eye.aside_m == 0.0 && size == eye.values.render
+    {
+        depth = near;
+        push.mark |= NEAR;
+    }
     let plate = warp.eye.and_then(|eye| eye.plate);
     if plate.is_some() {
         push.mark |= KNOWN;
@@ -473,6 +482,9 @@ fn eye_push(eye: &xr::Eye, source: [u32; 2], target: &xr::Target) -> Result<Push
     let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
     let (sigma, ipd_mm, max_px) = from_beside(eye.sign, ipd_mm, eye.aside_m, cfg.late_split_max_px);
     let (mut push, w) = plan(LateSplit::Eye2, cfg.late_split_holes, cfg.late_split_fill, ipd_mm, max_px, &p, source, v.render, 0)?;
+    if eye.aside_m == 0.0 {
+        super::near_stereo::eyes_are(w.half_ipd_view);
+    }
     push.sigma = sigma;
     push.out_size = pair(target.size);
     push.to_source = maths::eye_homography(source, w.focal_px, target.tangents, target.size, target.turn)

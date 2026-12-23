@@ -61,6 +61,8 @@
 # inset_compare_s = 3            # shows the view with it and without it in turn, seconds each; default: 0, always with it
 # late_split_ipd_mm = 63         # eye distance in millimetres, 0 for the headset's own with openxr; default: 63
 # late_split_max_px = 96         # largest per-eye shift searched, output pixels (max 256); default: 96
+# near_stereo = true             # with openxr and late_split = "sbs": the first-person gun and arms drawn once more for each eye, for a true outline and depth; default: false
+# near_compare_s = 3             # shows that and the view without it in turn, seconds each; default: 0, always with it
 # camera_fov = "eyes"            # with openxr: "title" (its own), "eyes" (as wide as both eyes see), "whole" (all both eyes see; use a 3:2 output and head_pose) or "lens" (all the lenses show; an output like 3072x2560 and head_pose); default: "title"
 # camera_margin_deg = 3          # degrees drawn beyond the eyes' width on each side; default: 3
 # head_pose = "rotation"         # with late_split = "sbs": "off" (picture fixed to the head), "rotation" or "full" (position too); default: "off"

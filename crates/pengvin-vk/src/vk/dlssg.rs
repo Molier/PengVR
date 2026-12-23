@@ -23,6 +23,7 @@ pub mod replay;
 pub mod xefg;
 pub(crate) mod xr_depth;
 pub mod xr_inset;
+pub mod xr_near;
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};

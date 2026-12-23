@@ -38,6 +38,8 @@ pub struct Eye {
     /// What is known behind near things: [`Plate::output`] of this frame.
     pub plate: Option<VkImageView>,
     pub finer: Option<Finer>,
+    /// The frame's [`crate::vk::dlssg::xr_near::Near`], as large as the drawn picture.
+    pub near: Option<(VkImageView, [u32; 2])>,
 }
 
 /// A box of the picture there is more of, finished as the title finished the rest.
@@ -360,7 +362,11 @@ impl Resources {
                         .ok()
                 });
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
-                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer });
+                self.held[slot].extend(taken.near.iter().map(|near| Arc::clone(&near.image)));
+                static NEAR: AtomicU64 = AtomicU64::new(u64::MAX);
+                let near = taken.near.as_ref().filter(|_| in_turn(settings.near_compare_s, &NEAR, "vr.near_stereo: compared"))
+                    .map(|near| (near.image.view, near.image.size()));
+                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer, near });
                 self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
                     record(Warp { cmd, scene, eye, output, target })
                 })
