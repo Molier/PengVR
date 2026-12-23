@@ -61,6 +61,7 @@ pub(super) const VR_KEYS: &[&str] = &[
     "vr.inset_blend_deg",
     "vr.inset_gaze",
     "vr.inset_compare_s",
+    "vr.debug_view",
     "vr.height_m",
     "vr.world_scale",
     "vr.reach",
@@ -103,10 +104,11 @@ pub(super) const VR_KEYS: &[&str] = &[
 enum Live<'a> {
     Switch(&'a mut bool),
     Number(&'a mut f32),
+    Debug(&'a mut pengvin_loader::stereo::DebugView),
 }
 
 fn vr_live<'a>(s: &'a mut pengvin_loader::settings::Settings, key: &str) -> Option<Live<'a>> {
-    use Live::{Number, Switch};
+    use Live::{Debug, Number, Switch};
     let play = &mut s.vr_play;
     Some(match key.strip_prefix("vr.")? {
         "view_deg" => Number(&mut s.view_deg),
@@ -118,6 +120,7 @@ fn vr_live<'a>(s: &'a mut pengvin_loader::settings::Settings, key: &str) -> Opti
         "inset_blend_deg" => Number(&mut s.inset_blend_deg),
         "inset_gaze" => Switch(&mut s.inset_gaze),
         "inset_compare_s" => Number(&mut s.inset_compare_s),
+        "debug_view" => Debug(&mut s.debug_view),
         "height_m" => Number(&mut s.height_m),
         "world_scale" => Number(&mut s.world_scale),
         "reach" => Number(&mut s.reach),
@@ -164,6 +167,7 @@ fn vr_now(key: &str) -> Option<toml::Value> {
     pengvin_core::config::shown(&match vr_live(&mut now, key)? {
         Live::Switch(on) => toml::Value::Boolean(*on),
         Live::Number(number) => toml::Value::Float(f64::from(*number)),
+        Live::Debug(view) => return pengvin_core::config::shown(view),
     })
 }
 
@@ -179,6 +183,7 @@ fn vr_set(key: &str, value: &toml::Value) -> bool {
     pengvin_loader::settings::change(|s| match vr_live(s, key) {
         Some(Live::Switch(on)) => *on = value.as_bool().unwrap_or(*on),
         Some(Live::Number(at)) => *at = number(value),
+        Some(Live::Debug(at)) => *at = value.clone().try_into().unwrap_or(*at),
         None => {}
     });
     true

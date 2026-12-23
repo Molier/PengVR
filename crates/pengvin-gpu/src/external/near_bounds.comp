@@ -1,0 +1,69 @@
+#version 450
+// VI-XR vr.debug_view: the box round one eye's near things (near_pack.comp's x or y), drawn over the eye's finished picture.
+// One group: it finds the box, every fourth texel, and then draws its four sides.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 128) in;
+layout(binding = 1) uniform texture2D near;
+layout(binding = 2, rgba16f) writeonly uniform image2D dst;
+layout(push_constant) uniform Push {
+    vec4 from_source[3];
+    uvec2 size;
+    uvec2 depth_size;
+    vec2 scale;
+    vec2 jitter;
+    uint right;
+} pc;
+
+shared uint left_most, top_most, right_most, low_most;
+const int EVERY = 4;
+const int POINTS = 4096;
+
+void main() {
+    int me = int(gl_LocalInvocationIndex);
+    if (me == 0) {
+        left_most = top_most = 0xffffffffu;
+        right_most = low_most = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    ivec2 many = ivec2(pc.depth_size) / EVERY;
+    ivec2 low = ivec2(0x7fffffff), high = ivec2(-1);
+    for (int n = me; n < many.x * many.y; n += 128) {
+        ivec2 p = ivec2(n % many.x, n / many.x) * EVERY;
+        vec4 there = texelFetch(near, p, 0);
+        if ((pc.right != 0u ? there.y : there.x) > 0.0) {
+            low = min(low, p);
+            high = max(high, p + EVERY);
+        }
+    }
+    if (high.x >= 0) {
+        atomicMin(left_most, uint(low.x));
+        atomicMin(top_most, uint(low.y));
+        atomicMax(right_most, uint(high.x));
+        atomicMax(low_most, uint(high.y));
+    }
+    memoryBarrierShared();
+    barrier();
+    if (right_most == 0u) {
+        return;
+    }
+    vec4 box = (vec4(left_most, top_most, right_most, low_most) - pc.jitter.xyxy) * pc.scale.xyxy;
+    for (int n = me; n < 4 * POINTS; n += 128) {
+        int side = n / POINTS;
+        float t = (float(n % POINTS) + 0.5) / float(POINTS);
+        vec2 at = side < 2 ? vec2(mix(box.x, box.z, t), side == 0 ? box.y : box.w) : vec2(side == 2 ? box.x : box.z, mix(box.y, box.w, t));
+        vec3 p = vec3(at, 1.0);
+        vec3 eye = vec3(dot(pc.from_source[0].xyz, p), dot(pc.from_source[1].xyz, p), dot(pc.from_source[2].xyz, p));
+        // The way there and its inverse have the same sign in front of the eye.
+        if (eye.z <= 0.0) {
+            continue;
+        }
+        ivec2 to = ivec2(floor(eye.xy / eye.z));
+        for (int wide = -1; wide <= 1; ++wide) {
+            ivec2 q = to + (side < 2 ? ivec2(0, wide) : ivec2(wide, 0));
+            if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, ivec2(pc.size)))) {
+                imageStore(dst, q, vec4(0.0, 1.0, 0.15, 1.0));
+            }
+        }
+    }
+}

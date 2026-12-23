@@ -14,12 +14,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use pengvin_loader::stereo::{LateSplit, LateSplitFill, LateSplitHoles};
+use pengvin_loader::stereo::{DebugView, LateSplit, LateSplitFill, LateSplitHoles};
 use vixr_core::fovea::hidden::{Fov, shown_bands};
 use vixr_core::stereo::late_split::{self as maths, Projection};
 use vixr_core::stereo::plate::{View, step};
 
-use super::{DXGI_R16G16B16A16_FLOAT, DXGI_R32_UINT, Upscale, VK_E5B9G9R9_UFLOAT, blit, handle, own_image};
+use super::{DXGI_R16G16B16A16_FLOAT, DXGI_R32_UINT, Upscale, VK_E5B9G9R9_UFLOAT, blit, handle, own_image, view_debug};
 use crate::d3d12x::backend::{self, NativeImageHandle};
 use crate::d3d12x::sync;
 use crate::vk::swapchain::xr;
@@ -42,6 +42,7 @@ const PANEL_UI: u32 = 128;
 const UI_SRGB_VIEW: u32 = 256;
 /// The depth is `near_pack.comp`'s, with the near things apart.
 const NEAR: u32 = 512;
+// `vr.debug_view`'s are in `view_debug.rs`: of the mark 1024, 2048 and what lies above, of max_px all from 4096 on.
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_DEPTH_INFINITE: u32 = 1 << 4;
 
@@ -403,9 +404,23 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
     if warp.target.lens {
         push.mark |= LENS;
     }
+    let debug = pengvin_loader::settings::settings().debug_view;
+    if debug != DebugView::Off && !warp.target.lens {
+        let eye = warp.eye.as_ref().filter(|_| !screen);
+        let gaze = eye.and_then(|eye| eye.gaze.map(|(at, tracked)| (view_debug::gaze(at, eye.values.fov, source[1]), tracked)));
+        let (mark, max_px) = view_debug::packed(debug, eye.is_some(), gaze, source, eye.map_or(0.0, |eye| near_px(&push, eye)));
+        push.mark |= mark;
+        push.max_px |= max_px;
+    }
     let bands = warp.eye.as_ref().filter(|_| !screen).map_or_else(Vec::new, |eye| shown(eye, &warp.target));
     let finer = warp.eye.and_then(|eye| eye.finer).map(|finer| finer.view);
     dispatch(warp.cmd, image.default_view, depth, warp.output, [plate, finer], &push, &bands)?;
+    if debug.bounds() && push.mark & NEAR != 0 {
+        view_debug::near_bounds(warp.cmd, depth, warp.output, &view_debug::Near {
+            to_source: push.to_source, out: warp.target.size, source, depth: push.depth_size.map(u32::from), jitter: push.jitter,
+            right: push.sigma > 0.0,
+        })?;
+    }
     static FIRST: [OnceLock<()>; 3] = [const { OnceLock::new() }; 3];
     match warp.eye {
         Some(eye) if screen => {
@@ -429,6 +444,14 @@ fn record_headset(warp: xr::Warp<'_>) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+/// How far the warp moves what is as near as `vr.debug_view` calls near, pixels of the picture.
+fn near_px(push: &Push, eye: &xr::Eye) -> f32 {
+    let v = eye.values;
+    let p = projection_from(v.near, v.far, v.fov, v.metres, v.upscaler_flags);
+    let metres = if p.metres.is_finite() && p.metres > 0.0 { p.metres } else { 1.0 };
+    push.k * maths::depth_terms(&p).1 * metres / view_debug::NEAR_M
 }
 
 /// The background plate of a frame, from the one before.
@@ -832,7 +855,7 @@ mod tests {
         let size = [3072, 2048];
         let flat = flat_push(size, size);
         for sign in [-1.0, 1.0] {
-            let mut eye = xr::Eye { depth: Default::default(), values, sign, aside_m: 0.0, plate: None, finer: None, near: None };
+            let mut eye = xr::Eye { depth: Default::default(), values, sign, aside_m: 0.0, plate: None, finer: None, near: None, gaze: None };
             let push = screen_push(&eye, size, size);
             assert_eq!(push.to_source, flat.to_source);
             assert_eq!((push.sigma, push.max_px, push.mark, push.box_size), (sign, 12, MIRROR, [0; 2]));

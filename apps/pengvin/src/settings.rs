@@ -1359,6 +1359,9 @@ pengvin_core::section! {
         #[title = "Compare gun and hands (seconds)"]
         #[help = "Shows near_stereo and the view without it in turn, this many seconds each; 0 always shows it."]
         pub near_compare_s: f32 = 0.0,
+        #[title = "Debug view"]
+        #[help = "Paints over the headset's picture how it was made. Draws: green is drawn for each eye, untinted is moved over from the middle view, orange is moved over too but nearer than 2.5 m, blue is remembered from earlier frames, magenta is made up. Bounds: yellow is the sharp box and its soft edge, red the place you look at (grey without eye tracking), green the box round the gun and hands, white the edge of the drawn view, blue the edge of flat panels."]
+        pub debug_view: pengvin_loader::stereo::DebugView = pengvin_loader::stereo::DebugView::Off,
         #[title = "Camera field of view"]
         #[help = "With openxr on, eyes makes the title draw as wide as both eyes see, and the output's shape decides the height; whole draws all they see, best with head_pose on and a 3:2 output; lens leaves out the corners the lenses hide, for an output 1.25 times as wide as high. With title the picture is a small window."]
         pub camera_fov: pengvin_loader::stereo::CameraFov = pengvin_loader::stereo::CameraFov::Title,
@@ -2606,6 +2609,7 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         late_split_max_px: s.vr.late_split_max_px,
         near_stereo: s.vr.near_stereo,
         near_compare_s: s.vr.near_compare_s,
+        debug_view: s.vr.debug_view,
         camera_fov: s.vr.camera_fov,
         camera_margin_deg: s.vr.camera_margin_deg,
         head_pose: s.vr.head_pose,
@@ -3025,7 +3029,7 @@ mod tests {
 
     #[test]
     fn vr_late_split_defaults_off_and_parses_via_set_flag() {
-        use pengvin_loader::stereo::{LateSplit, LateSplitFill, LateSplitHoles};
+        use pengvin_loader::stereo::{DebugView, LateSplit, LateSplitFill, LateSplitHoles};
         let loader = loader_settings(&Settings::default());
         assert_eq!(loader.late_split, LateSplit::Off);
         assert_eq!(loader.late_split_holes, LateSplitHoles::Fill);
@@ -3034,7 +3038,7 @@ mod tests {
         assert!(loader.inset && loader.inset_gaze && loader.view_deg == 90.0 && loader.eye_density == 27.5 && loader.eye_compare_s == 0.0 && !loader.test_lens);
         assert_eq!(loader.late_split_ipd_mm, 63.0);
         assert_eq!(loader.late_split_max_px, 96);
-        assert_eq!((loader.near_stereo, loader.near_compare_s), (false, 0.0));
+        assert_eq!((loader.near_stereo, loader.near_compare_s, loader.debug_view), (false, 0.0, DebugView::Off));
         for (text, want) in [
             ("vr.late_split=eye2", LateSplit::Eye2),
             ("vr.late_split=sbs", LateSplit::Sbs),
@@ -3048,7 +3052,7 @@ mod tests {
             assert_eq!(loader_settings(&child).late_split, want, "{text}");
         }
         let mut settings = Settings::default();
-        for text in ["vr.late_split_holes=mark", "vr.late_split_fill=mirror", "vr.look_beside_mm=42", "vr.inset=false", "vr.inset_deg=40", "vr.inset_gaze=false", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128", "vr.near_stereo=true", "vr.near_compare_s=3"] {
+        for text in ["vr.late_split_holes=mark", "vr.late_split_fill=mirror", "vr.look_beside_mm=42", "vr.inset=false", "vr.inset_deg=40", "vr.inset_gaze=false", "vr.late_split_ipd_mm=70", "vr.late_split_max_px=128", "vr.near_stereo=true", "vr.near_compare_s=3", "vr.debug_view=both"] {
             let flag = Flag::set(text).expect("vr.late_split_* flag parses");
             settings.apply(&flag.layer, "", &Source::Flag(flag.name), &mut Origins::default());
         }
@@ -3059,7 +3063,7 @@ mod tests {
         assert!(!loader.inset && !loader.inset_gaze && loader.inset_deg == 40.0);
         assert_eq!(loader.late_split_ipd_mm, 70.0);
         assert_eq!(loader.late_split_max_px, 128);
-        assert_eq!((loader.near_stereo, loader.near_compare_s), (true, 3.0));
+        assert_eq!((loader.near_stereo, loader.near_compare_s, loader.debug_view), (true, 3.0, DebugView::Both));
     }
 
     #[test]

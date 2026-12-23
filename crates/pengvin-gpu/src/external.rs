@@ -15,6 +15,7 @@ mod e5b9;
 pub mod late_split;
 pub mod inset;
 mod near_stereo;
+mod view_debug;
 pub mod dlss;
 pub mod raw;
 pub mod replay;

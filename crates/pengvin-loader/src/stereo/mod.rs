@@ -119,6 +119,36 @@ pengvin_core::choices!(LateSplitFill {
     LateSplitFill::Mirror => "Mirror",
 });
 
+/// `[vr] debug_view`: what is painted over the eyes' pictures to see how they were made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugView {
+    #[default]
+    Off,
+    /// Where each pixel is from: drawn for this eye, warped, remembered or made up.
+    Draws,
+    /// Outlines of the finer box, the near things, the drawn view and the panels, and a cross at the gaze.
+    Bounds,
+    Both,
+}
+
+impl DebugView {
+    pub fn draws(self) -> bool {
+        matches!(self, Self::Draws | Self::Both)
+    }
+
+    pub fn bounds(self) -> bool {
+        matches!(self, Self::Bounds | Self::Both)
+    }
+}
+
+pengvin_core::choices!(DebugView {
+    DebugView::Off => "Off",
+    DebugView::Draws => "Draws",
+    DebugView::Bounds => "Bounds",
+    DebugView::Both => "Both",
+});
+
 /// `[vr] camera_fov`: how wide the title's cameras see while a headset is shown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

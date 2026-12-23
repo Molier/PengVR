@@ -49,6 +49,8 @@ uvec2 pair(uint both) {
 #define ORIGIN ivec2(pair(pc.origin_pair))
 #define FIRST pair(pc.first_pair)
 #define BOX_SIZE pair(pc.box_pair)
+// Above the greatest shift: view_debug.rs's.
+#define MAX_PX (pc.max_px & 0xfffu)
 
 const uint MARK = 1u;
 const uint KNOWN = 2u;
@@ -61,6 +63,10 @@ const uint LENS = 64u;
 const uint PANEL_UI = 128u;
 const uint UI_SRGB_VIEW = 256u;
 const uint NEAR = 512u; // the depth is near_pack.comp's: near things apart (x, y, z), and the rest without them (w)
+// vr.debug_view. The wearer's gaze is in the ten bits from 12 and from 22, a share of the picture; none: 0.
+const uint DRAWS = 1024u;
+const uint BOUNDS = 2048u;
+const uint TRACKED = 0x8000u; // of max_px
 const float STEP = 1.0;
 const int SLIVER = 3;
 const float SPREAD = 0.75;
@@ -76,7 +82,7 @@ shared uint reach;
 shared uint least_shift, most_shift;
 
 vec4 shifts(vec4 stored) {
-    return clamp(pc.k * (stored - pc.a), 0.0, float(pc.max_px)) * to_depth;
+    return clamp(pc.k * (stored - pc.a), 0.0, float(MAX_PX)) * to_depth;
 }
 
 // The shifts of the four texels that meet at a corner: (0, 1), (1, 1), (1, 0), (0, 0).
@@ -481,6 +487,10 @@ vec3 look(vec2 p) {
     return seen.z > 1e-4 ? vec3(seen.xy / seen.z, seen.z) : vec3(-1.0, -1.0, 0.0);
 }
 
+// For vr.debug_view: where in the picture near_seen() looked, and whether behind() knew it from earlier frames.
+vec2 near_at = vec2(0.0);
+bool behind_known = false;
+
 // How far a near thing's texel moves: not clamped, the eye's own drawing tells where it is.
 float near_shift(float above) {
     return pc.k * above * to_depth;
@@ -544,6 +554,7 @@ vec4 near_seen(vec2 from, float ahead, vec2 scale, vec2 span, out float cover, o
     if (dot(away, away) > 0.0) {
         at += normalize(away) * 1.25;
     }
+    near_at = (at - pc.jitter) * scale;
     return seen_at((at - pc.jitter) * scale, span);
 }
 
@@ -552,7 +563,8 @@ vec4 near_seen(vec2 from, float ahead, vec2 scale, vec2 span, out float cover, o
 vec4 behind(vec2 from, vec2 at, float ahead, vec2 scale) {
     vec4 c = vec4(0.0);
     background = shifts(parts_at(ivec2(floor(at))).wwww).x;
-    if ((pc.mark & KNOWN) != 0u && remembered(from - pc.jitter, ahead, c)) {
+    behind_known = (pc.mark & KNOWN) != 0u && remembered(from - pc.jitter, ahead, c);
+    if (behind_known) {
         return c;
     }
     if ((pc.mark & MARK) != 0u) {
@@ -581,7 +593,7 @@ vec4 behind(vec2 from, vec2 at, float ahead, vec2 scale) {
 //
 // The second time round, with the reach known, it looks whether the shifts within it differ at all.
 void find_reach(vec2 scale, bool again) {
-    uint most = uint(ceil(float(pc.max_px) * to_depth)) + 2 + SLIVER;
+    uint most = uint(ceil(float(MAX_PX) * to_depth)) + 2 + SLIVER;
     vec2 low = vec2(1e30), high = vec2(-1e30);
     bool whole = pc.transfer != 0u;
     for (int n = 0; n < 4; ++n) {
@@ -658,15 +670,67 @@ vec4 screen_colour(ivec2 p, vec3 colour_in) {
                     lessThanEqual(combined, vec3(0.04045))), 1.0);
 }
 
+// A line of this half width, `off` pixels of the eye away from its middle.
+float line(float off, float half_wide) {
+    return 1.0 - smoothstep(half_wide - 0.5, half_wide + 0.5, abs(off));
+}
+
+vec3 tinted(vec3 c, vec3 with, float share) {
+    return mix(c, with * (0.2 + 0.8 * dot(c, vec3(0.2126, 0.7152, 0.0722))), share);
+}
+
+// How much of the pixel is what, for vr.debug_view.
+struct Kinds {
+    float near;     // drawn for this eye
+    float invented; // no picture shows it
+    float known;    // an earlier frame showed it
+    float close;    // warped, but near enough for that to be seen
+};
+
+// vr.debug_view, on linear light. `at`: the place in the picture the pixel's colour is from, `ray`: where the pixel looks,
+// source pixels both; the box and the gaze lie on what they are about, the edge of the picture is the eye's own.
+vec3 debugged(vec3 c, Kinds kinds, vec2 at, vec2 ray, vec2 span) {
+    if ((pc.mark & DRAWS) != 0u) {
+        c = tinted(c, vec3(1.0, 0.35, 0.0), 0.35 * kinds.close);
+        c = tinted(c, vec3(0.0, 1.0, 0.15), 0.45 * kinds.near);
+        c = mix(c, vec3(0.0, 0.15, 1.0), 0.6 * kinds.known);
+        c = mix(c, vec3(1.0, 0.0, 1.0), 0.85 * kinds.invented);
+    }
+    if ((pc.mark & BOUNDS) != 0u) {
+        span = max(span, vec2(1e-3));
+        if (pc.box_pair != 0u) {
+            vec2 half_size = 0.5 * vec2(BOX_SIZE) / pc.box_scale;
+            vec2 q = abs(at - pc.box_at - half_size) - half_size;
+            float off = max(q.x, q.y) > 0.0 ? length(max(q, vec2(0.0)) / span) : max(q.x / span.x, q.y / span.y);
+            float soft = max((q.x + pc.box_edge) / span.x, (q.y + pc.box_edge) / span.y);
+            c = mix(c, vec3(1.0, 0.75, 0.0), max(line(off, 1.5), 0.4 * line(soft, 1.0)));
+        }
+        uvec2 gaze = uvec2(pc.mark >> 12, pc.mark >> 22) & 1023u;
+        if (gaze.x != 0u && gaze.y != 0u) {
+            vec2 q = abs(at - vec2(gaze) / 1023.0 * vec2(SOURCE_SIZE)) / span;
+            float arms = max(line(q.x, 1.5) * step(q.y, 28.0), line(q.y, 1.5) * step(q.x, 28.0)) * step(5.0, max(q.x, q.y));
+            c = mix(c, (pc.max_px & TRACKED) != 0u ? vec3(1.0, 0.0, 0.0) : vec3(0.5), max(arms, line(length(q), 1.5)));
+        }
+        vec2 edge = min(ray, vec2(SOURCE_SIZE) - ray) / span;
+        c = mix(c, vec3(1.0), line(min(edge.x, edge.y) - 1.5, 1.5));
+    }
+    return c;
+}
+
 void main() {
     // Uniform branch before workgroup barriers. Native flat pictures need
     // one exact read per plane, no depth gathers or reconstruction filter.
-    if (pc.max_px == 0u && pc.transfer != 0u && (pc.mark & LENS) == 0u) {
+    if (MAX_PX == 0u && pc.transfer != 0u && (pc.mark & LENS) == 0u) {
         ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
         if (all(lessThan(pos, ivec2(OUT_SIZE)))) {
             vec4 source = all(equal(SOURCE_SIZE, OUT_SIZE)) ? texel(pos)
                 : resample(colour, ORIGIN, ivec2(SOURCE_SIZE), (vec2(pos) + 0.5) * vec2(SOURCE_SIZE) / vec2(OUT_SIZE));
-            imageStore(dst, pos, screen_colour(pos, source.rgb));
+            vec4 shown = screen_colour(pos, source.rgb);
+            if ((pc.mark & BOUNDS) != 0u) {
+                ivec2 edge = min(pos, ivec2(OUT_SIZE) - 1 - pos);
+                shown.rgb = min(edge.x, edge.y) < 4 ? vec3(0.0, 0.3, 1.0) : shown.rgb;
+            }
+            imageStore(dst, pos, shown);
         }
         return;
     }
@@ -721,12 +785,17 @@ void main() {
     bool apart = (pc.mark & NEAR) != 0u;
     float near_cover = 0.0;
     vec4 near = vec4(0.0);
+    Kinds kinds = Kinds(0.0, 0.0, 0.0, 0.0);
+    vec2 shown = vec2(0.0); // the place of the pixel's greatest part
+    float greatest = 0.0;
     if (apart) {
         bool made_up;
         near = near_seen(from, ahead, scale, span, near_cover, made_up);
         if (made_up && (pc.mark & MARK) != 0u) {
             near = vec4(0.0, 1.0, 1.0, 1.0);
         }
+        kinds.near = made_up ? 0.0 : near_cover;
+        kinds.invented = made_up ? near_cover : 0.0;
     }
     Part parts[3];
     bool hole = false;
@@ -751,9 +820,24 @@ void main() {
                 continue;
             }
             vec2 place = vec2(parts[n].place, from.y);
+            float share = parts[n].weight * (1.0 - near_cover);
+            if (share > greatest) {
+                greatest = share;
+                shown = (place - pc.jitter) * scale;
+            }
             if (apart && parts_at(ivec2(floor(place))).z != 0.0) {
                 c += parts[n].weight * behind(from, place, ahead, scale);
+                kinds.known += behind_known ? share : 0.0;
+                kinds.invented += behind_known ? 0.0 : share;
                 continue;
+            }
+            if (parts[n].spread > 0.0 || (hole && n == 0)) {
+                kinds.known += known ? share : 0.0;
+                kinds.invented += known ? 0.0 : share;
+            } else if ((pc.mark & DRAWS) != 0u) {
+                vec4 there = parts_at(ivec2(floor(place)));
+                float limit = float(pc.max_px >> 16) / 16.0 * to_depth;
+                kinds.close += shifts(apart ? there.wwww : there.xxxx).x > limit ? share : 0.0;
             }
             vec2 at = vec2((parts[n].place - pc.jitter.x) * scale.x, ray.y);
             vec4 seen;
@@ -781,6 +865,9 @@ void main() {
         float close = shift / (shift + 8.0);
         vec3 tint = clamp(vec3(2.0 * close - 0.6, 1.0 - abs(2.4 * close - 1.2), 1.0 - 2.5 * close), 0.0, 1.0);
         c.rgb = mix(vec3(dot(c.rgb, vec3(0.2126, 0.7152, 0.0722))), tint, 0.4);
+    }
+    if ((pc.mark & (DRAWS | BOUNDS)) != 0u) {
+        c.rgb = debugged(c.rgb, kinds, near_cover > greatest ? near_at : shown, ray, span);
     }
     if ((pc.mark & LENS) != 0u) {
         // The picture's height across; what lies outside lets the world through.

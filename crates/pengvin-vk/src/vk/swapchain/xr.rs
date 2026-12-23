@@ -42,6 +42,9 @@ pub struct Eye {
     pub finer: Option<Finer>,
     /// The frame's [`crate::vk::dlssg::xr_near::Near`], as large as the drawn picture.
     pub near: Option<(VkImageView, [u32; 2])>,
+    /// Where the wearer looks as this is recorded, tangents of the picture's camera, and whether the headset told it;
+    /// only for `vr.debug_view`.
+    pub gaze: Option<([f32; 2], bool)>,
 }
 
 /// A box of the picture there is more of, finished as the title finished the rest.
@@ -220,6 +223,8 @@ pub(super) struct Resources {
     plates: Plates,
     /// The finished inset: one is enough, the frames follow each other on one queue.
     finished: Option<Arc<OwnImage>>,
+    /// The colour of a panel's border, for `vr.debug_view`; kept, as frames on their way may read it.
+    paint: Option<OwnImage>,
 }
 
 pub(super) struct Frame {
@@ -397,7 +402,11 @@ impl Resources {
                 static NEAR: AtomicU64 = AtomicU64::new(u64::MAX);
                 let near = taken.near.as_ref().filter(|_| in_turn(settings.near_compare_s, &NEAR, "vr.near_stereo: compared"))
                     .map(|near| (near.image.view, near.image.size()));
-                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer, near });
+                let gaze = taken.head.filter(|_| settings.debug_view.bounds()).map(|(rendered, _)| {
+                    let (at, age_ms) = pengvin_xr::gaze::in_picture(&rendered, true);
+                    (at, age_ms.is_some())
+                });
+                let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer, near, gaze });
                 self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
                     record(Warp { cmd, scene, ui: None, eye, output, target })
                 })
@@ -412,7 +421,7 @@ impl Resources {
             (Work::StereoScreen([left, right]), Some(taken)) => {
                 self.held[slot].push(Arc::clone(&taken.depth));
                 let at = |sign| Some(Eye {
-                    depth: taken.depth.view, values: taken.values, sign, aside_m: 0.0, plate: None, finer: None, near: None,
+                    depth: taken.depth.view, values: taken.values, sign, aside_m: 0.0, plate: None, finer: None, near: None, gaze: None,
                 });
                 self.draw(ctx, cmd, &[(left, at(-1.0)), (right, at(1.0))], |target, eye, output| {
                     record(Warp { cmd, scene, ui: over.copied().filter(|_| interface.is_none()), eye, output, target })
@@ -426,6 +435,9 @@ impl Resources {
         }
         if let Some((plane, target)) = interface {
             copy(ctx, cmd, plane.image.image, &target);
+            if settings.debug_view.bounds() {
+                border(ctx, cmd, &mut self.paint, &target);
+            }
         }
         match result {
             Ok(()) => frame.recorded = true,
@@ -550,6 +562,48 @@ fn copy(ctx: &VkContext, cmd: VkCommandBuffer, from: VkImage, target: &Target) {
     barrier(ctx, cmd, &[layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)]);
 }
 
+/// The four sides of a picture as rectangles (left, top, right, bottom), `wide` pixels.
+fn sides([w, h]: [u32; 2], wide: u32) -> [[i32; 4]; 4] {
+    let wide = wide.min(w / 2).min(h / 2);
+    [[0, 0, w, wide], [0, h - wide, w, h], [0, wide, wide, h - wide], [w - wide, wide, w, h - wide]].map(|side| side.map(|n| n as i32))
+}
+
+/// `vr.debug_view`: a blue border on the panel with the title's interface.
+fn border(ctx: &'static VkContext, cmd: VkCommandBuffer, paint: &mut Option<OwnImage>, target: &Target) {
+    if paint.is_none() {
+        let usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        *paint = OwnImage::new(ctx, [8, 8], VK_FORMAT_R8G8B8A8_UNORM, usage, VK_IMAGE_ASPECT_COLOR_BIT, "XR debug paint").ok();
+        let Some(made) = &*paint else { return };
+        barrier(ctx, cmd, made.to_general().as_slice());
+        // SAFETY: the command buffer records outside a render pass, and the image is in GENERAL.
+        unsafe {
+            (ctx.dev.cmd_clear_color_image)(cmd, made.image, VK_IMAGE_LAYOUT_GENERAL, &VkClearColorValue { float32: [0.0, 0.3, 1.0, 1.0] }, 1, &made.range());
+        }
+    }
+    let Some(paint) = &*paint else { return };
+    let layout = |old, new| image_barrier(target.image, dlssg::COLOUR, old, new);
+    barrier(ctx, cmd, &[layout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)]);
+    let layers = VkImageSubresourceLayers { aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, mipLevel: 0, baseArrayLayer: 0, layerCount: 1 };
+    for [left, top, right, bottom] in sides(target.size, (target.size[1] / 270).max(4)) {
+        if left >= right || top >= bottom {
+            continue;
+        }
+        let region = VkImageBlit2 {
+            sType: VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+            pNext: std::ptr::null(),
+            srcSubresource: layers,
+            srcOffsets: [VkOffset3D::default(), VkOffset3D { x: 8, y: 8, z: 1 }],
+            dstSubresource: layers,
+            dstOffsets: [VkOffset3D { x: left, y: top, z: 0 }, VkOffset3D { x: right, y: bottom, z: 1 }],
+        };
+        // SAFETY: a recording command buffer; both images live past its fence and the region through the call.
+        unsafe {
+            ctx.blit_image(cmd, (paint.image, VK_IMAGE_LAYOUT_GENERAL), (target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), &region, VK_FILTER_NEAREST);
+        }
+    }
+    barrier(ctx, cmd, &[layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)]);
+}
+
 /// Whether the inset is shown now: always, or every other `seconds` to compare.
 fn in_turn(seconds: f32, shown: &AtomicU64, what: &str) -> bool {
     if !(seconds > 0.0) {
@@ -632,6 +686,23 @@ mod tests {
         assert_eq!((waits[0].semaphore, waits[0].value), (7, 0));
         assert_eq!((waits[1].semaphore, waits[1].value), (9, 8));
         assert_eq!(waits[1].stageMask, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    }
+
+    #[test]
+    fn a_border_is_the_whole_edge_once() {
+        for size in [[64, 40], [5, 3], [1, 1]] {
+            let sides = sides(size, 4);
+            let mut times = vec![0; (size[0] * size[1]) as usize];
+            for [left, top, right, bottom] in sides {
+                for y in top..bottom {
+                    for x in left..right {
+                        times[(y * size[0] as i32 + x) as usize] += 1;
+                    }
+                }
+            }
+            assert!(times.iter().all(|n| *n <= 1), "{sides:?}");
+        }
+        assert_eq!(sides([64, 40], 4), [[0, 0, 64, 4], [0, 36, 64, 40], [0, 4, 4, 36], [60, 4, 64, 36]]);
     }
 
     #[test]
