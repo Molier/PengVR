@@ -119,7 +119,9 @@ struct Frame {
 
 /// The distance between the eyes in the title's metres.
 fn eyes_apart(s: &pengvin_loader::settings::Settings) -> f32 {
-    let ipd_mm = if s.late_split_ipd_mm > 0.0 { s.late_split_ipd_mm } else { DEFAULT_IPD_MM };
+    // What the camera stands at in the reference mode is the wearer's own eye.
+    let own = if s.reference { head::ipd_mm() } else { None }.unwrap_or(DEFAULT_IPD_MM);
+    let ipd_mm = if s.late_split_ipd_mm > 0.0 { s.late_split_ipd_mm } else { own };
     scale_ipd(ipd_mm / 1000.0, s.world_scale)
 }
 
@@ -334,7 +336,9 @@ fn apply(frame: &mut Frame) {
             // After the arms, which hang on the head and not on the camera; and only with the tag that takes it out again.
             let tag = frame.near.is_finite() && frame.near > 0.0;
             let eye = if s.vr_play.sight { vixr_play::aiming_eye() } else { 0.0 };
+            let held = if s.reference && tag { head::in_turn(eyes_apart(s) * 0.5, s.reference_hold) } else { None };
             let aside_m = match tag {
+                true if s.reference => held.map_or(0.0, |(aside, _)| aside),
                 true if eye != 0.0 => head::aside(eye * eyes_apart(s)),
                 true => head::beside(step_m(s)),
                 false => 0.0,
@@ -343,7 +347,7 @@ fn apply(frame: &mut Frame) {
             if frame.near.is_finite() && frame.near > 0.0 {
                 let drawn = looks(sample.rendered.head.orientation);
                 let camera = Some((frame.rows, frame.position));
-                frame.near = head::stamp(frame.near, head::Rendered { drawn, camera, aside_m, ..sample.rendered });
+                frame.near = head::stamp(frame.near, head::Rendered { drawn, camera, aside_m, turn: held.map(|(_, turn)| turn), ..sample.rendered });
             }
             stats.posed += 1;
         } else {

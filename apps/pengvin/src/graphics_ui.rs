@@ -64,9 +64,10 @@ groups! {
 
 // The settings that declare no choices: the steps a list offers, around the console presets' values.
 const FLOAT_STEPS: &[(&str, &[f64])] = &[
-    ("vr.view_deg", &[0.0, 78.0, 84.0, 90.0, 96.0, 102.0]),
-    ("vr.eye_density", &[0.0, 20.0, 22.5, 25.0, 27.5, 29.0]),
+    ("vr.view_deg", &[0.0, 50.0, 60.0, 70.0, 78.0, 84.0, 90.0, 96.0, 102.0]),
+    ("vr.eye_density", &[0.0, 20.0, 22.5, 25.0, 27.5, 29.0, 34.0, 38.0]),
     ("vr.eye_compare_s", &[0.0, 2.0, 3.0, 5.0, 8.0]),
+    ("vr.reference_hold", &[1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 32.0]),
     ("vr.inset_deg", &[30.0, 40.0, 50.0, 60.0, 70.0, 80.0]),
     ("vr.inset_density", &[20.0, 24.0, 28.0, 32.0, 36.0, 42.0]),
     ("vr.inset_compare_s", &[0.0, 1.0, 2.0, 3.0, 5.0]),

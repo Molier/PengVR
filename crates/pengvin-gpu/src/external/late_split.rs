@@ -499,6 +499,12 @@ fn eye_push(eye: &xr::Eye, source: [u32; 2], target: &xr::Target) -> Result<Push
     let (sigma, ipd_mm, max_px) = from_beside(eye.sign, ipd_mm, eye.aside_m, cfg.late_split_max_px);
     let (mut push, w) = plan(LateSplit::Eye2, cfg.late_split_holes, cfg.late_split_fill, ipd_mm, max_px, &p, source, v.render, 0)?;
     push.sigma = sigma;
+    if target.own {
+        // The title's own picture for this eye: only its lens is fitted, nothing moves and nothing is filled.
+        push.k = 0.0;
+        push.max_px = 1;
+        push.mark = 0;
+    }
     push.out_size = pair(target.size);
     push.to_source = maths::eye_homography(source, w.focal_px, target.tangents, target.size, target.turn)
         .ok_or("invalid XR eye field of view")?;

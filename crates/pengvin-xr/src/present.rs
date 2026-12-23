@@ -47,6 +47,8 @@ fn size(width: u32, height: u32) -> [u32; 2] {
 pub(crate) struct Eye {
     pub(crate) chain: Arc<xr::Swapchain<G>>,
     images: Vec<u64>,
+    /// The one taken last.
+    index: u32,
     /// What of the images is drawn and shown; `whole` at most.
     extent: xr::Extent2Di,
     whole: xr::Extent2Di,
@@ -83,6 +85,7 @@ impl Eye {
         Ok(Self {
             chain: Arc::new(chain),
             images,
+            index: 0,
             extent,
             whole: extent,
             waited: false,
@@ -100,19 +103,23 @@ impl Eye {
 
     /// `tangents`, `turn` and `ipd_mm` as in [`Target`]. `queue` when another thread ends the frames.
     pub(crate) fn acquire(&mut self, tangents: [f32; 4], turn: [f32; 4], ipd_mm: f32, queue: Option<&QueueLock>) -> Result<Target, XrError> {
-        let index = {
-            let _queue = queue.map(|lock| lock());
-            swapchain::acquire(&self.chain)?
-        };
-        swapchain::wait(&self.chain)?;
-        self.waited = true;
+        // An eye's picture that waits for the other eye's (`[vr] reference`) is still ours, and is drawn again.
+        if !self.waited {
+            self.index = {
+                let _queue = queue.map(|lock| lock());
+                swapchain::acquire(&self.chain)?
+            };
+            swapchain::wait(&self.chain)?;
+            self.waited = true;
+        }
         Ok(Target {
-            image: self.images[index as usize],
+            image: self.images[self.index as usize],
             size: [self.extent.width as u32, self.extent.height as u32],
             tangents,
             turn,
             ipd_mm,
             lens: false,
+            own: false,
         })
     }
 
@@ -141,6 +148,8 @@ pub struct Target {
     pub ipd_mm: f32,
     /// A scope's picture, cut round.
     pub lens: bool,
+    /// The picture's camera stood at this very eye: there is nothing to move by depth.
+    pub own: bool,
 }
 
 /// The lenses' outlines (XR_KHR_visibility_mask), empty without.
@@ -219,6 +228,10 @@ pub enum Content {
 #[derive(Clone, Copy, Debug)]
 pub enum Work {
     Eyes([Target; 2]),
+    /// `[vr] reference`: the left eye (0) or the right (1) alone.
+    Eye(usize, Target),
+    /// `[vr] reference`: nothing of the 3D picture; the last pair is shown again.
+    Keep,
     Quad(Target),
     /// Scripted picture and its depth, with the original framing for each eye.
     StereoScreen([Target; 2]),
@@ -229,6 +242,9 @@ enum Layer {
     /// Metres; `panel`: where the interface hangs instead of fixed to the head.
     Quad { wide: f32, height: f32, panel: bool, stereo: bool },
     Lens,
+    /// `[vr] reference`: one eye's picture, whole when it is the right eye's and the left one's is there.
+    Eye { view: xr::View, right: bool },
+    Keep,
 }
 
 /// Keeps pairs two refreshes apart while the title makes a little more than half the headset's rate. Without it every
@@ -267,6 +283,10 @@ impl Even {
 
 #[derive(Default)]
 struct Counts {
+    /// `[vr] reference`: frames of the title at the left eye and the right, and those shown of them.
+    turns: [[u32; 2]; 2],
+    /// From the left eye's shown frame to the right's, the longest, milliseconds.
+    apart_ms: f32,
     /// Refreshes at which the last pair was shown again to keep the pairs even.
     evened: u32,
     presents: u32,
@@ -356,6 +376,12 @@ pub struct Display {
     pub flat_deg: f32,
     /// `[vr] test_lens`: see [`TEST_LENS`].
     pub test_lens: bool,
+    /// `[vr] reference`.
+    pub reference: bool,
+    /// The left eye's next picture, drawn and not shown until the right's is, and when its head was sampled.
+    half: Option<(xr::View, Instant)>,
+    /// The frame's camera stood at the left eye.
+    left_now: bool,
 }
 
 /// A frame for `frame_trace`, tenths of a millisecond: from the frame before to our start, in xrWaitFrame, up to the
@@ -464,6 +490,9 @@ impl Binding {
             view_deg: 0.0,
             flat_deg: 0.0,
             test_lens: false,
+            reference: false,
+            half: None,
+            left_now: false,
         })
     }
 }
@@ -561,6 +590,9 @@ impl Display {
                 Eye::new(&self.session, format, right)?,
             ]);
         }
+        if self.reference {
+            return self.acquire_turn(state, fixed, fov_y, drawn);
+        }
         let heads = &mut self.counts.heads;
         heads.fov_y = fov_y;
         let display_ns = state.predicted_display_time.as_nanos();
@@ -606,6 +638,44 @@ impl Display {
             ]),
             Layer::Views { views: views.to_vec(), local },
         ))
+    }
+
+    /// `[vr] reference`: the image of the one eye the title's camera stood at, submitted as it was drawn: the runtime
+    /// alone turns it to the newest head. Frames that are not to be shown get none, nor those without their own tag.
+    fn acquire_turn(&mut self, state: &xr::FrameState, fixed: [xr::View; 2], fov_y: f32, drawn: Option<(Rendered, bool)>) -> Result<(Work, Layer), XrError> {
+        self.left_now = matches!(&drawn, Some((Rendered { turn: Some(head::Turn { right: false, .. }), .. }, true)));
+        let heads = &mut self.counts.heads;
+        heads.fov_y = fov_y;
+        let Some((rendered, true)) = drawn else {
+            heads.without += 1;
+            return Ok((Work::Keep, Layer::Keep));
+        };
+        if !head::shown(&rendered, state.predicted_display_time.as_nanos()) {
+            heads.old_space += 1;
+            self.half = None;
+            return Ok((Work::Keep, Layer::Keep));
+        }
+        heads.tagged += 1;
+        heads.age_ms += rendered.sampled.elapsed().as_secs_f64() * 1e3;
+        let Some(turn) = rendered.turn else { return Ok((Work::Keep, Layer::Keep)) };
+        let i = usize::from(turn.right);
+        self.counts.turns[i][0] += 1;
+        if !turn.show || turn.right && self.half.is_none() {
+            return Ok((Work::Keep, Layer::Keep));
+        }
+        self.counts.turns[i][1] += 1;
+        let part = self.eye_sizes(self.eye_density)[i];
+        let view = as_drawn(&fixed, i, &rendered);
+        let turned = dst_to_src(rendered.drawn, Pose::from(view.pose).orientation);
+        let eye = &mut self.eyes[self.set][i];
+        eye.show_part(part);
+        let target = Target { own: true, ..eye.acquire(tangents(view.fov), turned, ipd_mm(&fixed), None)? };
+        if let (true, Some((_, left))) = (turn.right, &self.half) {
+            self.counts.apart_ms = self.counts.apart_ms.max(rendered.sampled.duration_since(*left).as_secs_f32() * 1e3);
+        } else {
+            self.half = Some((view, rendered.sampled));
+        }
+        Ok((Work::Eye(i, target), Layer::Eye { view, right: turn.right }))
     }
 
     fn acquire_quad(&mut self, source: [u32; 2], panel: bool, stereo: bool) -> Result<(Work, Layer), XrError> {
@@ -689,7 +759,7 @@ impl Display {
         let mut state = frame::wait(&mut self.frames.as_mut().expect("asked for above").waiter)?;
         let since = state.predicted_display_time.as_nanos() - self.shown_ns;
         let early = self.even.early(self.paired.elapsed(), self.refresh_ns);
-        if self.steady && state.should_render && matches!(content, Content::Scene { .. }) && self.even.holds(step(since, self.refresh_ns) + 1, early)
+        if self.steady && !self.reference && state.should_render && matches!(content, Content::Scene { .. }) && self.even.holds(step(since, self.refresh_ns) + 1, early)
             && let Some((views, local)) = self.last.take()
         {
             let _queue = lock();
@@ -820,6 +890,7 @@ impl Display {
             return Ok(None);
         };
         head::set_eyes(fixed.map(|v| tangents(v.fov)));
+        head::set_ipd(ipd_mm(&fixed));
         if let Content::Scene { fov_y, head } = content {
             self.misses = 0;
             return self.acquire(state, fixed, fov_y, head).map(Some);
@@ -856,6 +927,10 @@ impl Display {
         picture: Option<interface::Picture>,
     ) -> Result<Option<(Work, Layer, Option<Target>)>, XrError> {
         let Some((work, layer)) = made else { return Ok(None) };
+        // One panel for both eyes: marks tied to the world would jump with the camera, so it is the left eye's all the time.
+        if matches!(layer, Layer::Keep | Layer::Eye { .. }) && !self.left_now {
+            return Ok(Some((work, layer, None)));
+        }
         let Some(mut picture) = picture else {
             self.interface.hide();
             return Ok(Some((work, layer, None)));
@@ -912,6 +987,15 @@ impl Display {
     /// `point` is where the submission ends on the clock of [`Host::reached`].
     pub fn finish(&mut self, mut pair: Pair, submitted: bool, point: u64) -> Result<(), XrError> {
         let ending = Instant::now();
+        if submitted && matches!(pair.layer, Layer::Keep | Layer::Eye { right: false, .. }) {
+            // The left eye's image stays ours: released, the next frame would show it beside the old right one.
+            self.interface.release()?;
+            match self.last.take() {
+                Some((views, local)) => self.project(&pair.state, views, local, point)?,
+                None => self.end_empty(&pair.state)?,
+            }
+            return Ok(());
+        }
         let release = if self.pacer.is_some() && submitted {
             // The pacer releases them, when the card has drawn them.
             self.eyes.iter_mut().flatten().chain(&mut self.quad).chain(&mut self.screen_right).for_each(Eye::give);
@@ -927,11 +1011,19 @@ impl Display {
                 pacer.clear();
             }
             self.last = None;
+            self.half = None;
             self.end_empty(&pair.state)?;
             self.counts.empty += 1;
             return release;
         }
-        match pair.layer {
+        let half = self.half.take();
+        // A whole pair of the reference mode is one like any other.
+        let layer = match (pair.layer, half) {
+            (Layer::Eye { view, right: true }, Some((left, _))) => Layer::Views { views: vec![left, view], local: true },
+            (layer, _) => layer,
+        };
+        match layer {
+            Layer::Eye { .. } | Layer::Keep => self.end_empty(&pair.state)?,
             Layer::Views { views, local } => {
                 self.project(&pair.state, views, local, point)?;
                 self.counts.pairs += 1;
@@ -1012,6 +1104,15 @@ impl Display {
             tracing::info!(frames = ?std::mem::take(&mut self.steps),
                 "vr.trace: others+wait+images+record+end/period/moved, 0.1 ms");
         }
+        if self.reference && c.turns != [[0; 2]; 2] {
+            let [w, h] = head::source().unwrap_or([0; 2]);
+            let degree = |high: f32, up_down: f32| (high / up_down).to_radians();
+            let (outer, eye) = (2.0 * (c.heads.fov_y * 0.5).tan(), self.eyes.first().map_or([0; 2], |e| e[0].size()));
+            let shown = self.trimmed(self.whole)[0];
+            tracing::info!(left = ?c.turns[0], right = ?c.turns[1], pairs_per_s = f64::from(c.pairs) / seconds, eyes_apart_ms = c.apart_ms,
+                output = ?[w, h], upscaled_px_per_deg = degree(h as f32, outer), eye_px_per_deg = degree(eye[1] as f32, shown[2] - shown[3]),
+                eye_image = ?eye, ipd_mm = ?head::ipd_mm(), "vr.reference: per second");
+        }
         let h = c.heads;
         if h.tagged + h.guessed + h.without > 0 {
             let posed = f64::from((h.tagged + h.guessed).max(1));
@@ -1047,6 +1148,21 @@ fn submitted(mut views: [xr::View; 2], rendered: &Rendered) -> [xr::View; 2] {
         }
     }
     views
+}
+
+/// `[vr] reference`: eye `i` where the title's camera stood for it: `fixed` are the eyes from the head.
+fn as_drawn(fixed: &[xr::View; 2], i: usize, rendered: &Rendered) -> xr::View {
+    use vixr_core::stereo::orient::{qmul, qrot};
+    let at = fixed.map(|v| Pose::from(v.pose).position);
+    let head = rendered.head;
+    // From the middle between the eyes, which is where the title's camera has the head.
+    let aside = qrot(head.orientation, std::array::from_fn(|n| at[i][n] - (at[0][n] + at[1][n]) * 0.5));
+    let [x, y, z, w] = qmul(head.orientation, Pose::from(fixed[i].pose).orientation);
+    let [px, py, pz] = std::array::from_fn(|n| head.position[n] + aside[n]);
+    xr::View {
+        pose: xr::Posef { orientation: xr::Quaternionf { x, y, z, w }, position: xr::Vector3f { x: px, y: py, z: pz } },
+        fov: fixed[i].fov,
+    }
 }
 
 #[cfg(test)]
@@ -1103,7 +1219,7 @@ mod tests {
         };
         let head = Pose { orientation: AHEAD, position: [0.0, 1.6, 0.0] };
         let mut rendered =
-            Rendered { theatre: false, head, drawn: AHEAD, moved: true, epoch: 0, target_ns: 0, wanted_ns: 0, sampled: Instant::now(), camera: None, aside_m: 0.0 };
+            Rendered { theatre: false, head, drawn: AHEAD, moved: true, epoch: 0, target_ns: 0, wanted_ns: 0, sampled: Instant::now(), camera: None, aside_m: 0.0, turn: None };
         let at = |r: &Rendered| submitted([view(0.07), view(0.13)], r).map(|v| Pose::from(v.pose).position);
         assert!((ipd_mm(&[view(0.07), view(0.13)]) - 60.0).abs() < 1e-3);
         for (got, want) in at(&rendered).iter().zip([[-0.03, 1.6, 0.0], [0.03, 1.6, 0.0]]) {

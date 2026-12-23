@@ -269,6 +269,7 @@ impl Resources {
         display.eye_density = if in_turn(settings.eye_compare_s, &EYES, "vr.eye_density: compared") { settings.eye_density } else { 0.0 };
         display.view_deg = settings.view_deg;
         display.test_lens = settings.test_lens;
+        display.reference = settings.reference;
         display.steady = settings.steady;
         display.flat_deg = settings.flat_deg;
         display.trace = settings.vr_trace;
@@ -396,6 +397,25 @@ impl Resources {
                     record(Warp { cmd, scene, ui: None, eye, output, target })
                 })
             }
+            // `[vr] reference`: the title's own picture for this eye, or none this time.
+            (Work::Eye(i, target), Some(taken)) => {
+                self.held[slot].push(Arc::clone(&taken.depth));
+                self.reach.ask(ctx, cmd, slot, &taken);
+                density(&taken.values, source);
+                let sign = if i == 0 { -1.0 } else { 1.0 };
+                let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
+                let eye = Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: None, finer: None };
+                self.draw(ctx, cmd, &[(target, Some(eye))], |target, eye, output| {
+                    record(Warp { cmd, scene, ui: None, eye, output, target })
+                })
+            }
+            (Work::Keep, taken) => {
+                self.held[slot].extend(taken.as_ref().map(|taken| Arc::clone(&taken.depth)));
+                if let Some(taken) = &taken {
+                    self.reach.ask(ctx, cmd, slot, taken);
+                }
+                Ok(())
+            }
             (Work::Quad(target), taken) => {
                 self.held[slot].extend(taken.map(|taken| Arc::clone(&taken.depth)));
                 let ui = over.copied().filter(|_| !target.lens && interface.is_none());
@@ -412,7 +432,7 @@ impl Resources {
                     record(Warp { cmd, scene, ui: over.copied().filter(|_| interface.is_none()), eye, output, target })
                 })
             }
-            (Work::Eyes(_) | Work::StereoScreen(_), None) => Err("eyes without a 3D picture".to_owned()),
+            (Work::Eyes(_) | Work::Eye(..) | Work::StereoScreen(_), None) => Err("eyes without a 3D picture".to_owned()),
         };
         if let Some((q, _)) = &self.screen_times[slot] {
             // SAFETY: the matching pool lives on the slot until its next fence.
@@ -507,6 +527,18 @@ impl Resources {
             );
         }
         Ok(())
+    }
+}
+
+/// Logs how fine the title draws straight ahead, once and at every change (a quality picked in the menu).
+fn density(values: &Prepare, upscaled: [u32; 2]) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let [wide, high] = values.render;
+    let now = u64::from(wide) << 48 | u64::from(high) << 32 | u64::from(values.fov.to_bits() >> 8);
+    if LAST.swap(now, Ordering::Relaxed) != now {
+        let degree = |high: u32| (high as f32 / (2.0 * (values.fov * 0.5).tan())).to_radians();
+        tracing::info!(drawn = ?values.render, ?upscaled, fov_y_deg = values.fov.to_degrees(), drawn_px_per_deg = degree(high),
+            upscaled_px_per_deg = degree(upscaled[1]), "vr.reference: the title draws");
     }
 }
 

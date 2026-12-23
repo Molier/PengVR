@@ -1329,6 +1329,12 @@ pengvin_core::section! {
         #[title = "Look beside near things (mm)"]
         #[help = "With late_split_holes remember and head_pose, moves the title's camera this far to the right and to the left in turn, so that remember knows what is behind near things while standing still too; the eyes' pictures do not move. A little more than half the eye distance (42) reaches behind everything. 0 is off."]
         pub look_beside_mm: f32 = 0.0,
+        #[title = "Reference picture"]
+        #[help = "To see what the title could look like, not to play: the title's camera stands at the left eye and the right in turn, and each eye gets the title's own picture for it. Nothing is made from another picture; the sharp part, hole filling and the scope's lens are off. A few new pairs a second. Needs openxr, late_split sbs and head_pose."]
+        pub reference: bool = false,
+        #[title = "Reference: frames an eye"]
+        #[help = "How many of the title's frames the camera stays at one eye before that eye's picture is shown, 1 to 32: more lets the upscaler settle, and makes new pairs rarer."]
+        pub reference_hold: f32 = 6.0,
         #[title = "Sharp where you look"]
         #[help = "Upscales a part of the view a second time, finer than the rest: the middle, or where the eyes look with inset_gaze. Needs openxr with late_split sbs, and AMD's upscaler."]
         pub inset: bool = true,
@@ -2590,6 +2596,8 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         late_split_holes: s.vr.late_split_holes,
         late_split_fill: s.vr.late_split_fill,
         look_beside_mm: s.vr.look_beside_mm,
+        reference: s.vr.reference,
+        reference_hold: s.vr.reference_hold,
         inset: s.vr.inset,
         inset_deg: s.vr.inset_deg,
         inset_density: s.vr.inset_density,
@@ -2662,7 +2670,7 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
         pacing: s.vr.pacing,
         steady: s.vr.steady,
         vr_trace: s.vr.frame_trace,
-    }
+    }.as_reference()
 }
 
 fn session_settings(s: &Settings) -> (pengvin_runtime::settings::Settings, pengvin_game::settings::Settings, Option<Fly>) {
@@ -3023,6 +3031,7 @@ mod tests {
         assert_eq!(loader.late_split_holes, LateSplitHoles::Fill);
         assert_eq!(loader.late_split_fill, LateSplitFill::Smear);
         assert_eq!(loader.look_beside_mm, 0.0);
+        assert!(!loader.reference && loader.reference_hold == 6.0);
         assert!(loader.inset && loader.inset_gaze && loader.view_deg == 90.0 && loader.eye_density == 27.5 && loader.eye_compare_s == 0.0 && !loader.test_lens);
         assert_eq!(loader.late_split_ipd_mm, 63.0);
         assert_eq!(loader.late_split_max_px, 96);

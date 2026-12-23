@@ -55,6 +55,7 @@ pub(super) const VR_KEYS: &[&str] = &[
     "vr.view_deg",
     "vr.eye_density",
     "vr.eye_compare_s",
+    "vr.reference_hold",
     "vr.inset",
     "vr.inset_deg",
     "vr.inset_density",
@@ -154,6 +155,7 @@ fn vr_live<'a>(s: &'a mut pengvin_loader::settings::Settings, key: &str) -> Opti
         "walk_by_head" => Switch(&mut play.walk_by_head),
         "interface_deg" => Number(&mut play.interface_deg),
         "flat_deg" => Number(&mut s.flat_deg),
+        "reference_hold" => Number(&mut s.reference_hold),
         _ => return None,
     })
 }

@@ -24,6 +24,8 @@ use crate::{G, XrError, session};
 
 /// Without an `xrWaitFrame` for this long the headset is not showing us: the title keeps its own camera.
 const CLOCK_STALE: Duration = Duration::from_millis(500);
+/// A frame that carries its own tag may come this late.
+const TAG_STALE: Duration = Duration::from_secs(3);
 const LEAD_NS: std::ops::RangeInclusive<i64> = 0..=150_000_000;
 const SLOTS: usize = 128;
 
@@ -63,6 +65,16 @@ pub struct Rendered {
     pub camera: Option<([[f32; 3]; 3], [f32; 3])>,
     /// How far to the right of the head's middle that place is, the title's metres ([`beside`]).
     pub aside_m: f32,
+    /// `[vr] reference`: the eye that place is.
+    pub turn: Option<Turn>,
+}
+
+/// `[vr] reference`: the eye a frame's camera stands at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Turn {
+    pub right: bool,
+    /// The last frame there, which is shown.
+    pub show: bool,
 }
 
 /// A head pose for the frame the title is about to draw.
@@ -245,6 +257,10 @@ pub fn set_source(size: [u32; 2]) {
     lock(&SCREEN).source = Some(size);
 }
 
+pub(crate) fn source() -> Option<[u32; 2]> {
+    lock(&SCREEN).source
+}
+
 /// The title picture's aspect; 3:2, our launcher's, until one was seen.
 pub(crate) fn aspect() -> f32 {
     screen().map_or(1.5, |(_, aspect)| aspect)
@@ -279,7 +295,7 @@ pub fn sample(moves: bool) -> Option<Sample> {
     let (head, heading) = (t.last?, t.center.heading?);
     let (orientation, position) = recentred(heading, t.origin, head.orientation, head.position);
     Some(Sample {
-        rendered: Rendered { theatre: false, head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, wanted_ns, sampled: now, camera: None, aside_m: 0.0 },
+        rendered: Rendered { theatre: false, head, drawn: head.orientation, moved: moves, epoch: t.epoch, target_ns, wanted_ns, sampled: now, camera: None, aside_m: 0.0, turn: None },
         recentred: Pose { orientation, position },
     })
 }
@@ -378,7 +394,8 @@ pub fn rendered(near: f32, far: f32) -> Option<(Rendered, bool)> {
 
 /// The same for any other caller: it counts nothing.
 pub fn seen(near: f32, far: f32) -> Option<(Rendered, bool)> {
-    lock(&RING).find([near, far]).filter(|(r, _)| r.sampled.elapsed() < CLOCK_STALE)
+    // The reference mode's frames take long, and only their own tag counts there.
+    lock(&RING).find([near, far]).filter(|(r, exact)| r.sampled.elapsed() < if *exact { TAG_STALE } else { CLOCK_STALE })
 }
 
 /// Frames in a row whose tag came through.
@@ -393,6 +410,39 @@ pub fn beside(m: f32) -> f32 {
     static SIDE: AtomicBool = AtomicBool::new(false);
     let right = SIDE.fetch_xor(true, Ordering::Relaxed);
     step_beside(m, right, TAGGED.load(Ordering::Relaxed))
+}
+
+/// The reference mode needs fewer: a frame whose tag is lost is not shown there.
+const TAGGED_FEW: u32 = 4;
+
+/// `[vr] reference`: where the title's next camera stands (`half` the eye distance to a side, the title's metres) and for
+/// which eye: `hold` frames at the left one, then as many at the right one. `None` until tags come through.
+pub fn in_turn(half: f32, hold: f32) -> Option<(f32, Turn)> {
+    static AT: AtomicU32 = AtomicU32::new(0);
+    if !(half > 0.0) || TAGGED.load(Ordering::Relaxed) < TAGGED_FEW {
+        AT.store(0, Ordering::Relaxed);
+        return None;
+    }
+    let turn = turn_at(AT.fetch_add(1, Ordering::Relaxed), hold);
+    Some((if turn.right { half } else { -half }, turn))
+}
+
+fn turn_at(frame: u32, hold: f32) -> Turn {
+    let hold = if hold.is_finite() { hold.round().clamp(1.0, 32.0) as u32 } else { 1 };
+    Turn { right: frame / hold % 2 == 1, show: frame % hold == hold - 1 }
+}
+
+/// The distance between the wearer's eyes as the headset says, tenths of a millimetre; 0 is not known.
+static IPD: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_ipd(mm: f32) {
+    if (45.0..80.0).contains(&mm) {
+        IPD.store((mm * 10.0).round() as u32, Ordering::Relaxed);
+    }
+}
+
+pub fn ipd_mm() -> Option<f32> {
+    Some(IPD.load(Ordering::Relaxed)).filter(|&n| n > 0).map(|n| n as f32 / 10.0)
 }
 
 /// How far to the right of the head the title's next camera goes to be at `m` metres there, frame after frame.
@@ -412,6 +462,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_camera_stays_at_an_eye_and_only_its_last_frame_there_is_shown() {
+        let turns = |hold: f32| (0..8).map(|n| turn_at(n, hold)).map(|t| (t.right, t.show)).collect::<Vec<_>>();
+        let (l, r) = (false, true);
+        assert_eq!(turns(1.0), [(l, true), (r, true)].repeat(4));
+        assert_eq!(turns(3.0), [(l, false), (l, false), (l, true), (r, false), (r, false), (r, true), (l, false), (l, false)]);
+        assert_eq!(turns(f32::NAN), turns(0.0));
+    }
+
+    #[test]
     fn a_centre_moved_along_its_own_axes_takes_that_much_off_the_head() {
         // Recentred facing 90 degrees left, the head half a metre to the right of there and a little ahead.
         let k = std::f32::consts::FRAC_1_SQRT_2;
@@ -425,7 +484,7 @@ mod tests {
 
     fn drawn(target_ns: i64) -> Rendered {
         let head = Pose { orientation: [0.0, 0.0, 0.0, 1.0], position: [0.0; 3] };
-        Rendered { theatre: false, head, drawn: head.orientation, moved: true, epoch: 0, target_ns, wanted_ns: target_ns, sampled: Instant::now(), camera: None, aside_m: 0.0 }
+        Rendered { theatre: false, head, drawn: head.orientation, moved: true, epoch: 0, target_ns, wanted_ns: target_ns, sampled: Instant::now(), camera: None, aside_m: 0.0, turn: None }
     }
 
     #[test]

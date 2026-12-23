@@ -16,6 +16,10 @@ pub struct Settings {
     pub late_split_fill: crate::stereo::LateSplitFill,
     /// How far to either side of the head the title's camera goes in turn, millimetres; 0 keeps it in the middle.
     pub look_beside_mm: f32,
+    /// VI-XR: the title's camera at the left eye and the right in turn, each held for `reference_hold` frames, and each eye
+    /// shown the title's own picture for it. Slow, and nothing in it is made from another picture.
+    pub reference: bool,
+    pub reference_hold: f32,
     /// A box of the picture upscaled a second time, finer, where the wearer looks; its width and pixels a degree at the
     /// view's middle, its soft edge in degrees, and whether it goes with the eyes.
     pub inset: bool,
@@ -61,6 +65,26 @@ pub struct Settings {
     /// `[vr] frame_trace`.
     pub vr_trace: bool,
     pub vr_play: VrPlay,
+}
+
+impl Settings {
+    /// With `reference`, everything off that makes a picture from another one, whatever config.toml or the menu says.
+    pub fn as_reference(mut self) -> Self {
+        if self.reference {
+            self.inset = false;
+            self.late_split_holes = crate::stereo::LateSplitHoles::Fill;
+            self.look_beside_mm = 0.0;
+            // The headset's own.
+            self.late_split_ipd_mm = 0.0;
+            self.eye_compare_s = 0.0;
+            self.fade_ms = 0.0;
+            // The presents drive the headset: the pacer's thread releases images by itself.
+            self.pacing = crate::stereo::Pacing::Title;
+            self.vr_play.scope_lens = false;
+            self.vr_play.blink = false;
+        }
+        self
+    }
 }
 
 /// `[vr] controllers`, `aim` and what goes with them: playing with the headset's controllers.
@@ -157,5 +181,6 @@ pub fn change(with: impl FnOnce(&mut Settings)) {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut next = settings().clone();
     with(&mut next);
+    let next = next.as_reference();
     CHANGED.store(Box::into_raw(Box::new(next)), Ordering::Release);
 }
