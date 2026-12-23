@@ -590,7 +590,7 @@ pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
             let aims = s.triggers[sides(&play).1] > LT_AIM_THRESHOLD;
             let size = mark_size(aims, s.zoom, s.pad.to_sights[0]);
             overlay::dot_size(size);
-            // An eye behind a red-dot sight's glass sees that sight's own dot there, which the title does not draw.
+            // An eye behind a red-dot sight's glass sees a small dot there; the title was seen to draw none, from beside the glass.
             overlay::glass(if s.holds.unwrap_or(s.armed) && s.zoom < 1.5 { s.pad.glass } else { [false; 2] });
             let mark = match () {
                 () if size <= 0.0 || s.pad.sights.active || s.pad.glass != [false; 2] || !s.holds.unwrap_or(s.armed) => overlay::Mark::Sights,
