@@ -182,7 +182,7 @@ impl Reach {
         let Some(buffer) = &self.buffer else { return };
         let region = VkBufferImageCopy2 {
             sType: VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
-            pNext: std::ptr::null(),
+            pNext: None,
             bufferOffset: 4 * slot as u64,
             bufferRowLength: 0,
             bufferImageHeight: 0,
@@ -425,7 +425,7 @@ impl Resources {
             // What no warp writes, the corners the lenses hide, is black.
             // SAFETY: the command buffer records outside a render pass, and the image is in GENERAL.
             unsafe {
-                (ctx.dev.cmd_clear_color_image)(cmd, scratch.image, VK_IMAGE_LAYOUT_GENERAL, &[0.0, 0.0, 0.0, 1.0], 1, &scratch.range());
+                (ctx.dev.cmd_clear_color_image)(cmd, scratch.image, VK_IMAGE_LAYOUT_GENERAL, &VkClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, 1, &scratch.range());
             }
             barrier(ctx, cmd, &[]);
         }

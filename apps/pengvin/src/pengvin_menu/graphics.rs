@@ -173,8 +173,7 @@ pub(super) fn keep_fitted(fitted: vixr_core::comfort::body::Fitted) {
     for (key, value) in [("vr.world_scale", fitted.world_scale), ("vr.reach", fitted.reach), ("vr.height_m", 0.0)] {
         super::config::queue(key, Some(value));
     }
-    super::config::mark_dirty();
-    super::config::save_if_dirty();
+    // Writes what is queued first.
     reload();
     super::page::refresh_soon();
 }

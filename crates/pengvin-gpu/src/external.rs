@@ -376,7 +376,7 @@ pub fn upscale(
         }
         if ran {
             after(&args);
-            late_split::record(&args, out_va, &out_img);
+            late_split::record(&args, &out_img);
             textures::clear_dirty(out_va, out_img.image);
         }
         Ok(ran)

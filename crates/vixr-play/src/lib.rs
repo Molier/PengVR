@@ -29,7 +29,8 @@ use pengvin_linux::input::ControllerState;
 use pengvin_linux::input::report::Trigger;
 use pengvin_loader::settings::{VrPlay, settings};
 use pengvin_loader::stereo::{Aim, HeadPose, LateSplit};
-use pengvin_loader::{first_person, haptics, keyboard_events, pad_effects, turn};
+use pengvin_game::{first_person, haptics, pad_effects};
+use rico::{keyboard_events, turn};
 use pengvin_xr::input::{self, Hand, LEFT, RIGHT, Raw, button};
 use pengvin_xr::{head, overlay};
 use vixr_core::comfort::idle_keepalive::{IdleKeepalive, KeepaliveConfig, Sample as Moved};
@@ -196,8 +197,8 @@ fn asked() -> Option<VrPlay> {
 }
 
 pub fn in_menu() -> bool {
-    use keyboard_events::{IN_MAP, IN_MENU, SETTINGS_MENU_OPEN};
-    IN_MENU.load(Relaxed) || IN_MAP.load(Relaxed) || SETTINGS_MENU_OPEN.load(Relaxed)
+    let shown = keyboard_events::capture();
+    shown.menu || shown.map || keyboard_events::SETTINGS_MENU_OPEN.load(Relaxed)
 }
 
 /// Control state snapshot for `[vr] blink`.
@@ -542,7 +543,7 @@ pub fn pad() -> Option<ControllerState> {
     let mode = match (menu, wheel) {
         (true, _) => Mode::Menu,
         (_, true) => Mode::Wheel,
-        _ if keyboard_events::phone_up() => Mode::Phone,
+        _ if keyboard_events::capture().phone => Mode::Phone,
         _ if turn::in_vehicle() => Mode::Vehicle,
         _ => Mode::Foot,
     };
@@ -580,7 +581,7 @@ pub fn pad() -> Option<ControllerState> {
             .filter(|_| live && s.ours && !menu)
             .map(|base| (base, mode))
             // A minigame's right stick is its own.
-            .filter(|_| !keyboard_events::IN_MINIGAME.load(Relaxed));
+            .filter(|_| !keyboard_events::capture().minigame());
         let hand = hands[gun]
             .filter(|_| play.wheel_by_hand && wheel)
             .map(|hand| beside(&hand, s.head_yaw));
@@ -666,6 +667,7 @@ pub fn pad() -> Option<ControllerState> {
         left_y,
         right_x,
         right_y,
+        extras: 0,
     })
 }
 

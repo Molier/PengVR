@@ -15,7 +15,7 @@ use super::{
     FFX_R11G11B10_FLOAT, FFX_R16G16_FLOAT, FFX_R16G16B16A16_FLOAT, FFX_R9G9B9E5_SHAREDEXP, FFX_TEXTURE2D, FFX_USAGE_DEPTHTARGET,
     FFX_USAGE_STENCILTARGET, FFX_USAGE_UAV, Image, Upscale,
 };
-use crate::d3d12x::{sync, textures};
+use crate::d3d12x::sync;
 use crate::vk::context::VkContext;
 use crate::vk::dlssg::xr_inset::{Inset, Pool};
 use crate::vk::dlssg::{OwnImage, barrier, image_barrier};
@@ -164,7 +164,8 @@ impl Maker {
         if written != picture {
             return Err(format!("the title upscales to {picture:?} of {written:?}"));
         }
-        let (motion_from, _) = textures::native_at(u.input_addresses[1], u.motion.image).ok_or("no image of the motion vectors")?;
+        let [_, motion_from, _] = u.inputs.as_ref().ok_or("no image of the motion vectors")?;
+        let motion_from = Arc::clone(motion_from);
         if motion_from.effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT == 0 {
             return Err("the motion vectors cannot be sampled".into());
         }

@@ -576,6 +576,11 @@ impl<T> Live<T> {
         at
     }
 
+    /// Every live object with its count.
+    pub(super) fn all(&self) -> Vec<(Arc<T>, u32)> {
+        lock(&self.0).values().map(|(object, refs)| (Arc::clone(object), *refs)).collect()
+    }
+
     pub(super) fn get(&self, this: *const T) -> Option<Arc<T>> {
         lock(&self.0)
             .get(&(this as usize))
@@ -1242,8 +1247,8 @@ extern "win64" fn client_start(this: *mut IAudioClient) -> HRESULT {
 /// Whether the client's stream plays.
 fn client_running(this: *mut IAudioClient) -> bool {
     // SAFETY: `this` is a client its owner still holds.
-    let core = unsafe { &(*this).core };
-    core.stream.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|stream| stream.sink.is_running())
+    let core = unsafe { &(*this).inner };
+    lock(&core.stream).as_ref().is_some_and(|stream| stream.sink.is_running())
 }
 
 extern "win64" fn client_stop(this: *mut IAudioClient) -> HRESULT {
