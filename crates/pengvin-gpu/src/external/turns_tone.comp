@@ -8,7 +8,11 @@
 // The idea of a grid by place and brightness: Chen, Paris, Durand, "Real-time edge-aware image processing with the
 // bilateral grid" (2007). Ours.
 #extension GL_EXT_samplerless_texture_functions : require
+#ifdef GRID
+layout(local_size_x = 1, local_size_y = 1) in; // few cells with much work each: spread over the whole card
+#else
 layout(local_size_x = 8, local_size_y = 8) in;
+#endif
 layout(binding = 0) uniform texture2D narrow;
 #ifdef GRID
 layout(binding = 1) uniform texture2D narrow_depth;
@@ -64,7 +68,7 @@ void main() {
     for (int n = 0; n < STEPS; ++n) {
         narrow_sum[n] = wide_sum[n] = vec4(0.0);
     }
-    const int TAPS = 24;
+    const int TAPS = 16;
     for (int y = 0; y < TAPS; ++y) {
         for (int x = 0; x < TAPS; ++x) {
             vec2 off = (vec2(x, y) + 0.5) / float(TAPS) * 3.0 - 1.5; // cells
@@ -105,7 +109,7 @@ void main() {
     // A brightness little seen here takes the cell's own ratio; a cell where nothing agrees keeps what it had.
     float prior = 0.003 * all_weight + 1e-3;
     vec3 whole = (wide_all + prior) / (narrow_all + prior);
-    bool some = all_weight > 8.0;
+    bool some = all_weight > 4.0;
     for (int n = 0; n < STEPS; ++n) {
         ivec2 p = ivec2(cell.x * STEPS + n, cell.y);
         vec3 had = pc.follow < 1.0 ? imageLoad(dst, p).rgb : vec3(1.0);

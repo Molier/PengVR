@@ -328,7 +328,7 @@ pub(super) fn merge(asked: xr::Turned<'_>) -> Result<Option<xr::Merged>, String>
     static GRID: OnceLock<Result<Pipeline, String>> = OnceLock::new();
     static TONE: OnceLock<Result<Pipeline, String>> = OnceLock::new();
     let pass = pipeline(&GRID, GRID_SPV, "VI-XR gaze camera: the tone between the views")?;
-    run(cmd, pass, [narrow.picture.view, near_view, tone.view, wide_layer.picture.view, wide_layer.depth.view], &tone_push, &groups([TONE_GRID[0], TONE_GRID[1]]), |_, _| ())?;
+    run(cmd, pass, [narrow.picture.view, near_view, tone.view, wide_layer.picture.view, wide_layer.depth.view], &tone_push, &[[0, 0, TONE_GRID[0], TONE_GRID[1]]], |_, _| ())?;
     let pass = pipeline(&TONE, TONE_SPV, "VI-XR gaze camera: the narrow picture toned")?;
     run(cmd, pass, [narrow.picture.view, tone.view, toned.view, tone.view, tone.view], &tone_push, &groups(source), |_, _| ())?;
 
