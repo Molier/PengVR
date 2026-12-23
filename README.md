@@ -19,6 +19,11 @@ problems" before you spend an evening on it.
 
 Windows is not supported, as in PengVIn.
 
+### Patched Mesa
+
+Some cards need PengVIn's patched RADV. PengVIn's messages point to a "Patched Mesa" section in README.md:
+it is in [README.pengvin.md](README.pengvin.md#patched-mesa).
+
 ## What works
 
 Tested in the headset by one person, on the machine above:
