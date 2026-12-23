@@ -66,6 +66,9 @@ pub(super) const VR_KEYS: &[&str] = &[
     "vr.reach",
     "vr.trigger_ready",
     "vr.aim_pitch_deg",
+    "vr.aim_yaw_deg",
+    "vr.aim_help",
+    "vr.aim_help_all",
     "vr.aim_dot",
     "vr.aim_steady",
     "vr.aim_lock",
@@ -119,6 +122,9 @@ fn vr_live<'a>(s: &'a mut pengvin_loader::settings::Settings, key: &str) -> Opti
         "reach" => Number(&mut s.reach),
         "trigger_ready" => Switch(&mut play.trigger_ready),
         "aim_pitch_deg" => Number(&mut play.aim_pitch_deg),
+        "aim_yaw_deg" => Number(&mut play.aim_yaw_deg),
+        "aim_help" => Number(&mut play.aim_help),
+        "aim_help_all" => Switch(&mut play.aim_help_all),
         "aim_dot" => Switch(&mut play.aim_dot),
         "aim_steady" => Number(&mut play.aim_steady),
         "aim_lock" => Switch(&mut play.aim_lock),
@@ -182,6 +188,15 @@ pub(super) fn keep_fitted(fitted: vixr_core::comfort::body::Fitted) {
         super::config::queue(key, Some(value));
     }
     // Writes what is queued first.
+    reload();
+    super::page::refresh_soon();
+}
+
+/// Writes how the gun is turned in the hand to config.toml.
+pub(super) fn keep_gun_fit([pitch, yaw]: [f32; 2]) {
+    for (key, value) in [("vr.aim_pitch_deg", pitch), ("vr.aim_yaw_deg", yaw)] {
+        super::config::queue(key, Some(value));
+    }
     reload();
     super::page::refresh_soon();
 }

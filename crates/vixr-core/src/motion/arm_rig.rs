@@ -318,6 +318,13 @@ pub struct Wrist {
     hand: Vec<(usize, Joint)>,
 }
 
+impl Wrist {
+    /// How far the drawn wrist stays from where the hand has it, metres: the arm is too short.
+    pub fn short_of(&self, goal: &WristTarget) -> f32 {
+        length(sub(goal.wrist, self.to))
+    }
+}
+
 /// A bone in another one's space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Joint {

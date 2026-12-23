@@ -42,6 +42,7 @@ use vixr_core::interact::bindings::{Binder, CONTROLS, LEFT_GRIP, LEFT_TRIGGER, L
 use vixr_core::interact::gesture::{Crouch, Magazine, Swing, over_the_shoulder};
 use vixr_core::interact::vr_pad::{Context, Controls, LEFT_SHOULDER, Shaper, TAP_S};
 use vixr_core::motion::gun_aim::{AIM_DIST_M, LT_AIM_THRESHOLD};
+use vixr_core::motion::aim_help::{self, Help, Target};
 use vixr_core::motion::gun_hold::{self, GunHold, Shake};
 use vixr_core::motion::holster::{BodyFrame, DEFAULT_ZONES, Event, Holsters};
 use vixr_core::motion::wheel::{WheelPoint, WheelSteering, wheel_gamepad_axis};
@@ -96,6 +97,9 @@ struct State {
     /// The gun hand as it is aimed and drawn, and when.
     gun: Option<(Instant, Hand)>,
     hold: GunHold,
+    /// `[vr] aim_help`: who is there, from the head of `bore` and in the title's metres, when, and the help itself.
+    people: Option<(Instant, Vec<Target>)>,
+    help: Help,
     /// The title aims what is in the hand with the other hand well ahead on it.
     long: bool,
     /// How many times larger than play the title draws what is aimed at.
@@ -189,6 +193,10 @@ struct Stats {
     /// With `[vr] frame_trace`, for each look: hundredths of a second, 0, and yaw and pitch in hundredths of a degree of the
     /// gun hand as it is, as the runtime guesses it ahead, and as it is aimed.
     aims: Vec<Vec<i32>>,
+    /// Too, ten times a second and as the runtime gives them: hundredths of a second, then for the head, the left aim and
+    /// grip and the right aim and grip the place in millimetres and the quaternion (xyzw) in ten thousandths; empty when lost.
+    poses: Vec<(i32, [Vec<i32>; 5])>,
+    posed: Option<Instant>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -287,6 +295,13 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
     let sample = free.then(|| head::sample(true)).flatten();
     let hands = sample.as_ref().filter(|_| play.aim == Aim::Hand).map_or([None; 2], input::hands_at);
     let hands_now = sample.as_ref().filter(|_| play.aim == Aim::Hand && play.aim_steady >= 0.5).map(input::hands_now);
+    let fitted = |mut hands: [Option<Hand>; 2]| {
+        let gun = sides(&play).0;
+        hands[gun] = hands[gun].map(fitted);
+        hands
+    };
+    let raw = hands;
+    let (hands, hands_now) = (fitted(hands), hands_now.map(fitted));
     let armed = !turn::unarmed();
     let turned = state(|s| {
         let now = Instant::now();
@@ -309,6 +324,12 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
             s.stats.miss_max = s.stats.miss_max.max(miss);
         }
         let head = sample.recentred;
+        if settings().vr_trace && s.stats.posed.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            s.stats.posed = Some(now);
+            let row = |p: head::Pose| p.position.iter().map(|v| v * 1e3).chain(p.orientation.iter().map(|v| v * 1e4)).map(|v| v.round() as i32).collect::<Vec<_>>();
+            let of = |side: usize, grip: bool| raw[side].map_or_else(Vec::new, |hand| row(if grip { hand.grip } else { hand.aim }));
+            s.stats.poses.push(((clock() % 1000.0 * 100.0) as i32, [row(head), of(LEFT, false), of(LEFT, true), of(RIGHT, false), of(RIGHT, true)]));
+        }
         let seen = steer::angles(qrot(head.orientation, [0.0, 0.0, -1.0]))?;
         s.head_yaw = seen[0];
         let fit = fit();
@@ -342,7 +363,8 @@ fn lead(have: [f32; 2], locked: bool) -> Option<[f32; 2]> {
                 long: s.long,
                 focus: play.aim_lock && s.pad.sights.active && s.triggers[other] > 0.5,
             };
-            let aim = s.hold.step(clock(), now, ahead, asked);
+            let mut aim = s.hold.step(clock(), now, ahead, asked);
+            aim.orientation = s.helped(&play, aim.orientation, hand.grip.position, dt);
             let grip = held_with(&hand, &aim);
             (Instant::now(), Hand { aim: head::Pose { orientation: aim.orientation, position: aim.position }, grip })
         });
@@ -456,6 +478,12 @@ pub fn supports() -> bool {
     asked().is_some_and(|play| state(|s| s.grips[sides(&play).1] && !s.pad.magazine.in_hand()))
 }
 
+/// Whether the other hand may close round the gun by being at it, with no grip held: a pistol, while it is aimed. Nobody
+/// squeezes for that; the worn session had both hands on it for a minute and the grip never held.
+pub fn may_cup() -> bool {
+    asked().is_some_and(|play| state(|s| !s.long && !s.pad.magazine.in_hand() && (s.pad.sights.active || s.triggers[sides(&play).1] > LT_AIM_THRESHOLD)))
+}
+
 /// The eye the gun is held before: how far right of the middle of the head, in eye distances (-0.5 to 0.5; 0 for
 /// none), gliding in and out over 0.25 s. The rule (no text) of jokinclown1's gta6-vr-mod src/vrprobe.c at 7f11c8d
 /// (`bs_frame`, `bs_glide`): the picture is taken from the aiming eye, or the sights line up for neither.
@@ -503,6 +531,25 @@ fn held_with(hand: &Hand, aim: &gun_hold::Pose) -> head::Pose {
     head::Pose { orientation: qmul(turn, hand.grip.orientation), position: std::array::from_fn(|i| aim.position[i] + off[i]) }
 }
 
+/// The gun hand as the wearer holds it: turned by `[vr] aim_yaw_deg` about its grip. (Its pitch is `aim_pitch_deg`,
+/// which every user of the pose adds.)
+pub fn fitted(hand: Hand) -> Hand {
+    let yaw = asked().map_or(0.0, |play| play.aim_yaw_deg);
+    if yaw == 0.0 {
+        return hand;
+    }
+    let orientation = qmul(hand.aim.orientation, aim_help::hold_turn([0.0, yaw]));
+    let turn = qmul(orientation, qconj(hand.aim.orientation));
+    let off = qrot(turn, std::array::from_fn(|i| hand.aim.position[i] - hand.grip.position[i]));
+    let position = std::array::from_fn(|i| hand.grip.position[i] + off[i]);
+    Hand { aim: head::Pose { orientation, position }, grip: head::Pose { orientation: qmul(turn, hand.grip.orientation), ..hand.grip } }
+}
+
+/// Who the gun may stick to, from the drawn head, in the room's axes and the title's metres.
+pub fn people(there: Vec<Target>) {
+    state(|s| s.people = Some((Instant::now(), there)));
+}
+
 /// Whether the gun is aimed along both hands now.
 pub fn both_hands() -> bool {
     state(|s| s.steer.lead() == Some(Lead::BothHands))
@@ -538,8 +585,11 @@ pub fn body(forward: [f32; 3], faces: Option<f32>) -> Option<f32> {
         // A wheel or a menu fills the panel's middle: it stays whole.
         if by_hand && live && !keyboard_events::WHEEL_SHOWN.load(Relaxed) && !in_menu() {
             // One mark: with the gun's own sights at an eye there is none, and none for an empty hand.
+            let aims = s.triggers[sides(&play).1] > LT_AIM_THRESHOLD;
+            let size = mark_size(aims, s.zoom, s.pad.to_sights[0]);
+            overlay::dot_size(size);
             let mark = match () {
-                () if s.pad.sights.active || !s.holds.unwrap_or(s.armed) => overlay::Mark::Sights,
+                () if size <= 0.0 || s.pad.sights.active || !s.holds.unwrap_or(s.armed) => overlay::Mark::Sights,
                 () if play.aim_dot => overlay::Mark::Dot,
                 () => overlay::Mark::Title,
             };
@@ -906,6 +956,22 @@ impl State {
         (if crouch { button::B } else { 0 }) | (if melee { button::X } else { 0 })
     }
 
+    /// `gun`, turned a little toward someone near its way (`[vr] aim_help`): mark, drawn gun and rounds all come from it.
+    fn helped(&mut self, play: &VrPlay, gun: [f32; 4], grip: [f32; 3], dt: f32) -> [f32; 4] {
+        let known = self.people.as_ref().filter(|(at, _)| at.elapsed() < LIVE && play.aim_help > 0.0 && self.holds.unwrap_or(self.armed));
+        // Through a scope the title's own aim stays.
+        let there = known.filter(|_| self.zoom < 1.5).map_or(&[][..], |(_, there)| there);
+        let head = self.moved.map_or([0.0; 3], |m| m.head_p);
+        let from = match self.bore {
+            Some((at, _, from, _)) if at.elapsed() < LIVE => from,
+            _ => fit().into_title(std::array::from_fn(|i| grip[i] - head[i])),
+        };
+        let half = play.aim_pitch_deg.to_radians() * 0.5;
+        let trim = [half.sin(), 0.0, 0.0, half.cos()];
+        let sighted = self.pad.sights.active || self.triggers[sides(play).1] > LT_AIM_THRESHOLD;
+        qmul(self.help.step(qmul(gun, trim), from, there, sighted, play.aim_help, dt), qconj(trim))
+    }
+
     /// Whether the gun is held before an eye: jokinclown1's "raise to aim", at the sights and not from the hip.
     fn at_the_sights(&mut self, play: &VrPlay, hand: Option<Hand>, free: bool, now: f32) -> bool {
         let dt = now - std::mem::replace(&mut self.pad.sights_at, now);
@@ -1002,6 +1068,18 @@ impl State {
     }
 }
 
+/// How large the mark is, 1 at the hip. While the title aims it is a third of that, less again by the zoom, or it would
+/// cover the sights; and it goes as the eye comes to them (`beside_cm` from their line).
+fn mark_size(aims: bool, zoom: f32, beside_cm: f32) -> f32 {
+    const GONE: f32 = 5.5;
+    const WHOLE: f32 = 15.0;
+    if !aims {
+        return 1.0;
+    }
+    let near = if beside_cm.is_finite() { ((beside_cm - GONE) / (WHOLE - GONE)).clamp(0.0, 1.0) } else { 1.0 };
+    near / 3.0 / zoom.max(1.0)
+}
+
 /// Whether first person is to be asked for again: play came back from a gap (a save loaded, a scene) in another view than
 /// it was left in. A view changed in the middle of play is the player's own choice.
 fn lost_first(was_first: &mut bool, shown: Option<bool>, playing: Duration) -> bool {
@@ -1057,7 +1135,7 @@ fn report() {
         let since = *s.stats.since.get_or_insert_with(Instant::now);
         (since.elapsed().as_secs_f32() >= 1.0).then(|| {
             let stats = std::mem::replace(&mut s.stats, Stats { since: Some(Instant::now()), ..Stats::default() });
-            s.stats.asked = stats.asked;
+            (s.stats.asked, s.stats.posed) = (stats.asked, stats.posed);
             let ready = s.ready.is_some_and(|at| at.elapsed() < READY);
             (stats, s.steer, s.look, s.head_yaw, s.armed, ready, s.grips, s.pad.to_sights)
         })
@@ -1075,16 +1153,29 @@ fn report() {
         wheel = keyboard_events::WHEEL_SHOWN.load(Relaxed),
         "vr.play: per second");
     if let Some([now, ahead, held]) = stats.shake.degrees() {
-        tracing::info!(now, ahead, held, lead_ms = head::lead_ms(), zoom = state(|s| s.zoom), long = state(|s| s.long), "vr.aim: shake of the gun hand per second, degrees");
+        let (help_deg, help_on) = state(|s| (s.help.degrees(), s.help.on.is_some()));
+        tracing::info!(now, ahead, held, help_deg, help_on, lead_ms = head::lead_ms(), zoom = state(|s| s.zoom), long = state(|s| s.long), "vr.aim: shake of the gun hand per second, degrees");
     }
     if !stats.aims.is_empty() {
         tracing::info!(aims = ?stats.aims, "vr.aim: trace");
+    }
+    if !stats.poses.is_empty() {
+        tracing::info!(poses = ?stats.poses, "vr.hands: trace");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mark_never_covers_the_sights() {
+        assert_eq!(mark_size(false, 1.0, 0.0), 1.0);
+        // 0.52 degrees at the hip; aimed and zoomed 1.4 times, under 0.13.
+        assert!(0.52 * mark_size(true, 1.4, f32::INFINITY) < 0.13);
+        assert!(mark_size(true, 1.4, 9.0) < mark_size(true, 1.4, 14.0));
+        assert_eq!(mark_size(true, 1.4, 5.0), 0.0);
+    }
 
     #[test]
     fn a_loaded_save_goes_back_to_first_person_and_a_chosen_view_stays() {

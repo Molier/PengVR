@@ -25,6 +25,10 @@ What `VI-XR` took from other mods rather than wrote again: where from, which set
 | Aiming by an eye behind the sights: how far beside, behind and turned away | `sight` | the same | `vixr-core/interact/ads.rs` | unit tests; seen in the title on a simulated headset |
 | The index finger lies along the gun off the trigger and closes with it | `arms` | the title's own aiming and carrying hands, kept (ours); angles from Half-Life: Alyx; the rule from vilaherba-design/gta6-vr `fingers.rs` | `vixr-core/motion/trigger_finger.rs` | unit tests; seen in the title on a simulated headset |
 | A gun's aimed hold is kept from run to run | `arms` | ours | `apps/pengvin/src/vr_grips.rs` | unit tests; seen in the title on a simulated headset |
+| A gun never aimed before starts in the palm; how five kinds are aimed is known from the start | `arms` | ours, measured in the title | `apps/pengvin/src/vr_grips.rs` | unit tests |
+| The gun turned in the hand to how the wearer holds one, measured with the eyes closed | `aim_pitch_deg`, `aim_yaw_deg` | ours; the countdown as the other calibration | `vixr-play/calibrate.rs`, `vixr-core/motion/aim_help.rs` | unit tests |
+| Near someone who fights the player the gun goes slower than the hand | `aim_help` | Valve's source-sdk-2013 (`GetAutoaimScore`, `AutoaimDeflection`; rules and numbers) | `vixr-core/motion/aim_help.rs`, `pengvin-runtime/vr_people.rs` | unit tests |
+| The other hand closes round an aimed pistol without its grip held | `two_handed` | ours | `vixr-play/lib.rs`, `apps/pengvin/src/vr_arms.rs` | seen in the title: not yet |
 | No reload that was not asked for | `reload_hand` | jokinclown1/gta6-vr-mod `hk_rt` | `apps/pengvin/src/vr_shots.rs` | seen in the title on a simulated headset |
 
 ## Gunplay

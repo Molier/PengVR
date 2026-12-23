@@ -1667,7 +1667,8 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
         // for a later script while a player read is due, without repeating the world tick.
         let seat_due = hook.presence && crate::vehicle_seat::due(frame);
         let presence_due = hook.presence && crate::presence::due(frame, ped != 0);
-        let player_due = seat_due || presence_due;
+        let people_due = hook.presence && ped != 0 && crate::vr_people::due(frame);
+        let player_due = seat_due || presence_due || people_due;
         let player_ready = player_due && script_is_found(hook.base + THIS_SCRIPT);
         let keep_unlatched = observer_wants_more || mod_spawn_active || (player_due && !player_ready);
         let mod_done = !mods_ticking || mod_owns || MOD_TICK_FRAME.load(Ordering::Relaxed) == frame;
@@ -1756,6 +1757,9 @@ fn tick(hook: &Hook, thread: usize) -> Option<crate::route::flight::BenchmarkExi
             }
             if player_ready && seat_due {
                 crate::vehicle_seat::tick(frame, ped != 0, &natives);
+            }
+            if player_ready && people_due {
+                crate::vr_people::tick(frame, &natives);
             }
         }
     }
@@ -1866,7 +1870,7 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
     };
     // The Discord status reads the player through these natives when mission or location is on, and
     // keyboard and mouse the player's seat (`vehicle_seat.rs`).
-    let seat = !downtown && flight.is_none() && rico::enabled();
+    let seat = !downtown && flight.is_none() && (rico::enabled() || crate::vr_people::wanted());
     let presence_natives = presence_for_hook.is_some() || seat;
     let session = !downtown && settings.benchmark_session.is_some();
     let camera = settings.frame_generation;
@@ -2105,7 +2109,7 @@ unsafe fn install(
         .chain(LOADING_NATIVES.iter().filter(|_| startup))
         .chain(STARTUP_NATIVES.iter().filter(|n| startup || player_camera(n.0)))
         .chain(CAMERA_NATIVES.iter().filter(|_| camera || flight || checking_view))
-        .chain(DRIVING_NATIVES.iter().filter(|n| flight || (player && matches!(n.0, Native::SeatOccupant))))
+        .chain(DRIVING_NATIVES.iter().filter(|n| flight || (player && matches!(n.0, Native::SeatOccupant)) || (presence && crate::vr_people::needs(n.0))))
         .chain(WORLD_NATIVES.iter().take(if route_natives { WORLD_NATIVES.len() } else { 0 }));
     let extra_menu = MENU_NATIVES.iter().filter(|native| {
         (presence && matches!(native.0, Native::GetEntityModel))

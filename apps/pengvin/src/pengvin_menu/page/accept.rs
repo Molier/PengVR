@@ -10,6 +10,7 @@ pub(super) const ACT_MARK: u32 = 0x5056_a007;
 pub(super) const ACT_CONTROLS: u32 = 0x5056_a008;
 pub(super) const ACT_VR_CALIBRATE: u32 = 0x5056_a010;
 pub(super) const ACT_VR_RECENTRE: u32 = 0x5056_a011;
+pub(super) const ACT_VR_GUN_FIT: u32 = 0x5056_a012;
 pub(super) const ACT_LOG_DIAG: u32 = 0x5056_a003;
 pub(super) const ACT_CAPTURE: u32 = 0x5056_a006;
 pub(super) const ACT_RUN_BENCHMARK: u32 = 0x5056_a005;
@@ -39,6 +40,13 @@ fn handle_action_hash(h: u32) -> bool {
             static KEPT: std::sync::Once = std::sync::Once::new();
             KEPT.call_once(|| vixr_play::calibrate::keep(crate::pengvin_menu::graphics::keep_fitted));
             vixr_play::calibrate::start();
+            PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
+            true
+        }
+        ACT_VR_GUN_FIT => {
+            static KEPT: std::sync::Once = std::sync::Once::new();
+            KEPT.call_once(|| vixr_play::calibrate::keep_gun(crate::pengvin_menu::graphics::keep_gun_fit));
+            vixr_play::calibrate::start_gun();
             PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
             true
         }
@@ -157,7 +165,7 @@ fn check_action_page(app: usize) -> Result<(), &'static str> {
 }
 
 pub(super) fn queue(hash: u32) -> bool {
-    let is_known = matches!(hash, ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE | ACT_MARK | ACT_CONTROLS | ACT_VR_CALIBRATE | ACT_VR_RECENTRE) || mods::is_action(hash) || save_names::is_action(hash);
+    let is_known = matches!(hash, ACT_RUN_BENCHMARK | ACT_LOG_DIAG | ACT_CAPTURE | ACT_MARK | ACT_CONTROLS | ACT_VR_CALIBRATE | ACT_VR_RECENTRE | ACT_VR_GUN_FIT) || mods::is_action(hash) || save_names::is_action(hash);
     if !is_known {
         return false;
     }

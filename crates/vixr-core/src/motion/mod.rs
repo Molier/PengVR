@@ -16,6 +16,7 @@
 //! * [`throw_velocity`] (+ [`vec64`]): a throw's release velocity and spin from the hand's recent samples (the peak, not
 //!   the slowing tail), and the held body's lag for heavy weapons.
 //! * [`blade`]: swept blade capsule/box contact against a target (melee hit geometry, no tunnelling).
+//! * [`aim_help`]: the gun sticks a little to people; how the controller is held to have the gun point where meant.
 //! * [`aim_dwell`]: which target counts as aimed at, debounced over time.
 //! * [`wheel`]: steering with the hands (cabin-wheel curve, two-hand angle, prediction, holding through gaps).
 //! * [`ladder`] (+ [`ladder_hands`]): hand-over-hand ladder climbing (rails, rungs, closest grip, the climber that turns
@@ -50,6 +51,7 @@ pub mod arm_rig;
     clippy::legacy_numeric_constants
 )]
 pub mod aim_dwell;
+pub mod aim_help;
 #[allow(
     clippy::excessive_precision,
     clippy::approx_constant,

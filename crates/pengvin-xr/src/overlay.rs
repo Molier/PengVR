@@ -73,6 +73,14 @@ static MARKS: Mutex<Marks> = Mutex::new(Marks {
     black: None,
 });
 
+/// The dot's size, 1 whole, as f32 bits.
+static DOT_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// How large the dot is from now on, of its whole size; a scope's own keeps that.
+pub fn dot_size(share: f32) {
+    DOT_SIZE.store(share.clamp(0.0, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
 fn marks() -> std::sync::MutexGuard<'static, Marks> {
     MARKS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -331,7 +339,7 @@ impl Overlay {
             ));
         }
         if let (Some(dot), Some(center)) = (dot, head::center()) {
-            layers.push(self.quad(0, local, dot_pose(&dot, &center), [dot.away * DOT_WIDE; 2]));
+            layers.push(self.quad(0, local, dot_pose(&dot, &center), [dot.away * DOT_WIDE * f32::from_bits(DOT_SIZE.load(std::sync::atomic::Ordering::Relaxed)); 2]));
         }
         if let Some(step) = black {
             // The middle of the step's column: filtering reaches no neighbour.

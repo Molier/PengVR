@@ -181,6 +181,8 @@ struct State {
     /// What [`LONG_GUN`] was learnt of.
     long: Option<HeldKey>,
     support: Support,
+    /// How far the wrists stayed from the hands at most since the last report: the character's arm is too short.
+    short_cm: [f32; 2],
     /// The index finger off the trigger: how far now, for the frame of when.
     off: (Off, f32, Option<Instant>),
     /// The title's own hand by the kind of gun (the bones it hangs by), and since when it aims or does not.
@@ -356,10 +358,11 @@ pub fn camera(base: Option<&Basis>, place: [f32; 4], seen: &head::Sample) {
     });
     let hands = hands.filter(|h| h.targets.iter().any(Option::is_some));
     vixr_play::holds(hands.map(|_| gun));
+    vixr_play::people(hands.as_ref().map_or_else(Vec::new, people));
     let instance = hands.map_or(0, |h| h.instance);
     state(|s| {
         s.hands = hands.map(|mut h| {
-            h.support = h.targets[input::LEFT].filter(|_| settings().vr_play.two_handed && vixr_play::supports());
+            h.support = h.targets[input::LEFT].filter(|_| settings().vr_play.two_handed && (vixr_play::supports() || vixr_play::may_cup()));
             h
         });
     });
@@ -442,8 +445,8 @@ fn hands_at(base: &Basis, place: [f32; 4], seen: &head::Sample, gun: bool) -> Op
         hands.swap(input::LEFT, input::RIGHT);
     }
     // The very hand the title was made to aim, or the gun would point beside its rounds and tremble.
-    if let Some(held) = vixr_play::gun().filter(|_| gun) {
-        hands[input::RIGHT] = Some(held);
+    if gun {
+        hands[input::RIGHT] = vixr_play::gun().or(hands[input::RIGHT].map(vixr_play::fitted));
     }
     let targets = [input::LEFT, input::RIGHT].map(|side| {
         let hand = hands[side]?;
@@ -485,6 +488,7 @@ fn report(led: bool, targets: Option<[Option<WristTarget>; 2]>) {
         under_cm = ?state(|s| s.under).map(|v| v * 100.0),
         behind_ms_m_deg = ?std::mem::take(&mut *BEHIND.lock().unwrap_or_else(|e| e.into_inner())),
         sleeves = ?state(|s| s.sleeves.each_ref().map(Sleeve::known)),
+        short_cm = ?state(|s| std::mem::take(&mut s.short_cm)),
         kept = ?state(|s| s.gun().map(|gun| gun.kept())),
         palm_m_support = ?std::mem::take(&mut *GRIPPED.lock().unwrap_or_else(|e| e.into_inner())),
         held_moved = count(&HELD_MOVED), held_left = count(&HELD_LEFT), "vr.arms: per second");
@@ -590,6 +594,8 @@ fn move_arms(skeleton: usize, out: usize) -> Option<Moved> {
         }
         let calm = s.shoulders.map(|shoulders| Calm { shoulders, votes: &mut s.worn, sleeves: &mut s.sleeves });
         let mut changes = arm_rig::plan_with(rig, &parents, &poses, &map, targets, &mut wrists, calm)?;
+        let short = |side: usize| wrists[side].as_ref().zip(targets[side].as_ref()).map_or(0.0, |(wrist, goal)| wrist.short_of(goal) * 100.0);
+        s.short_cm = std::array::from_fn(|side| s.short_cm[side].max(short(side)));
         if let Some(fingers) = s.found.as_ref().and_then(|f| f.fingers.as_ref()).filter(|_| targets[input::RIGHT].is_some() && s.gun().is_some()) {
             let (on, pull) = vixr_play::trigger_finger();
             if s.off.2 != Some(hands.when) {
@@ -822,6 +828,19 @@ fn held(entity: usize, given: &Matrix, record_of: impl Fn(u32) -> usize) -> Opti
         }
     }
     Some(world(placed))
+}
+
+/// Who is near and fights the player, from the head, as [`bore`] tells the muzzle.
+fn people(hands: &Hands) -> Vec<vixr_core::motion::aim_help::Target> {
+    let (base, place, _) = &hands.from;
+    let (there, age) = pengvin_runtime::vr_people::seen();
+    let eye = between([0.0; 4], *place);
+    let target = |p: &pengvin_runtime::vr_people::Person| {
+        let off: [f32; 3] = std::array::from_fn(|i| p.at[i] + p.goes[i] * age - eye[i]);
+        let [right, ahead, up] = [0, 1, 2].map(|i| dot3(&base[i], &off));
+        vixr_core::motion::aim_help::Target { id: p.id, at: [right, up, -ahead] }
+    };
+    there.iter().map(target).collect()
 }
 
 /// Tells who shows the mark which line the drawn barrel has, from the head, in the room's axes.

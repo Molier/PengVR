@@ -1404,6 +1404,15 @@ pengvin_core::section! {
         #[title = "Gun pitch in the hand (degrees)"]
         #[help = "Tilts the gun against the controller; positive is up."]
         pub aim_pitch_deg: f32 = 0.0,
+        #[title = "Gun turned in the hand (degrees)"]
+        #[help = "Turns the gun sideways against the controller; positive is to the left. The fit above sets both."]
+        pub aim_yaw_deg: f32 = 0.0,
+        #[title = "Aim sticks to people"]
+        #[help = "With aim = hand: near someone who fights you the gun follows your hand more slowly, so it lingers on them; never more than 1.5 degrees from the hand. 0: off. Mark, gun and rounds stay together."]
+        pub aim_help: f32 = 0.5,
+        #[title = "Aim sticks to everyone"]
+        #[help = "Also to people who do not fight you."]
+        pub aim_help_all: bool = false,
         #[title = "Aim dot"]
         #[help = "A small dot where the rounds go, in place of the title's crosshair; none while the gun is at an eye. Off: the title's own crosshair."]
         pub aim_dot: bool = false,
@@ -2600,6 +2609,9 @@ fn loader_settings(s: &Settings) -> pengvin_loader::settings::Settings {
             turn_speed_deg: s.vr.turn_speed_deg,
             walk_by_head: s.vr.walk_by_head,
             aim_pitch_deg: s.vr.aim_pitch_deg,
+            aim_yaw_deg: s.vr.aim_yaw_deg,
+            aim_help: s.vr.aim_help,
+            aim_help_all: s.vr.aim_help_all,
             aim_dot: s.vr.aim_dot,
             aim_steady: s.vr.aim_steady,
             aim_lock: s.vr.aim_lock,
