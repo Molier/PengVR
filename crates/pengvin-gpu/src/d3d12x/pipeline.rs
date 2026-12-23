@@ -2067,6 +2067,7 @@ pub(crate) fn probe_programs(pso: &PipelineState, metas: &[(HwStage, &[u8])]) {
             HwStage::As => Stage::Amplification,
             HwStage::Cs => Stage::Compute,
         };
+        super::view_census::program(id, hash);
         pengvin_probe::emit!(Shader { id: u64::from(id), hash, stage, bytes: bytes as u64 });
     };
     match &pso.kind {

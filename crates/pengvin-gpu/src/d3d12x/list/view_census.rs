@@ -33,6 +33,7 @@ const SEARCHED: u64 = 64 << 20;
 static STAGE: AtomicU8 = AtomicU8::new(OFF);
 static FRAMES_LEFT: AtomicU32 = AtomicU32::new(0);
 static LOG: Mutex<Option<Box<Log>>> = Mutex::new(None);
+static PROGRAMS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
 #[derive(Default)]
 struct Log {
@@ -157,6 +158,11 @@ impl Log {
     }
 }
 
+/// The recorder's name for a program (`profiling gpu --by shader`), so that its times can be put beside the calls.
+pub(crate) fn program(id: u32, hash: u64) {
+    PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).push((id, hash));
+}
+
 #[inline]
 pub(crate) fn active() -> bool {
     STAGE.load(Relaxed) != OFF
@@ -205,7 +211,10 @@ pub(crate) fn record(dir: &Path, asked: &str) -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     STAGE.store(OFF, Relaxed);
-    let Some(log) = LOG.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Ok(()) };
+    let Some(mut log) = LOG.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Ok(()) };
+    for (id, hash) in PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let _ = writeln!(log.text, "prog {id:08x} {hash:016x}");
+    }
     let serial = (1..).find(|n| !dir.join(format!("views-{n}.txt")).exists()).unwrap_or(1);
     std::fs::File::create(dir.join(format!("views-{serial}.bin")))?.write_all(&log.bytes)?;
     std::fs::File::create(dir.join(format!("views-{serial}.txt")))?.write_all(log.text.as_bytes())?;
