@@ -811,6 +811,28 @@ mod tests {
     }
 
     #[test]
+    fn screen_keeps_framing_and_only_splits_valid_depth() {
+        let values = xr::Prepare {
+            render: [2048, 1360], jitter: [0.2, -0.3], motion_scale: [0.0; 2], near: 10000.0, far: 0.15,
+            fov: 28f32.to_radians(), upscaler_flags: FFX_DEPTH_INVERTED | FFX_DEPTH_INFINITE,
+            camera: None, frame_ms: 0.0, metres: 1.0, reset: false,
+        };
+        let size = [3072, 2048];
+        let flat = flat_push(size, size);
+        for sign in [-1.0, 1.0] {
+            let mut eye = xr::Eye { depth: Default::default(), values, sign, aside_m: 0.0, plate: None, finer: None };
+            let push = screen_push(&eye, size, size);
+            assert_eq!(push.to_source, flat.to_source);
+            assert_eq!((push.sigma, push.max_px, push.mark, push.box_size), (sign, 12, MIRROR, [0; 2]));
+            assert_eq!(push.depth_size, [2048, 1360]);
+            eye.values.fov = f32::NAN;
+            assert_eq!(screen_push(&eye, size, size), flat);
+            eye.values = xr::Prepare { render: [0; 2], ..values };
+            assert_eq!(screen_push(&eye, size, size), flat);
+        }
+    }
+
+    #[test]
     fn a_plate_follows_the_camera_and_starts_anew_without_one() {
         let values = xr::Prepare {
             render: [1920, 1280], jitter: [0.2, -0.3], motion_scale: [0.0; 2], near: 10000.0, far: 0.15,

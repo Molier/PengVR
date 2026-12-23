@@ -608,7 +608,11 @@ impl Display {
         for slot in [&mut self.quad, &mut self.screen_right].into_iter().take(if stereo { 2 } else { 1 }) {
             if slot.as_ref().is_none_or(|eye| eye.whole.width < pixels[0] as i32 || eye.whole.height < pixels[1] as i32) {
                 let format = swapchain_format(&self.session)?;
-                self.old_screens.extend(slot.replace(Eye::new(&self.session, format, pixels)?));
+                // Grow both dimensions monotonically, even across aspect changes.
+                let whole = slot.as_ref().map_or(pixels, |eye| [
+                    pixels[0].max(eye.whole.width as u32), pixels[1].max(eye.whole.height as u32),
+                ]);
+                self.old_screens.extend(slot.replace(Eye::new(&self.session, format, whole)?));
             }
             slot.as_mut().unwrap().show_part(pixels);
         }
