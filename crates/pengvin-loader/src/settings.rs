@@ -18,6 +18,7 @@ pub struct Settings {
     pub look_beside_mm: f32,
     /// VI-XR: the title's camera at the left eye and the right in turn, each held for `reference_hold` frames, and each eye
     /// shown the title's own picture for it. Slow, and nothing in it is made from another picture.
+    pub stereo3: bool,
     pub reference: bool,
     pub reference_hold: f32,
     /// The world stands still between the two eyes' shown pictures.
@@ -72,8 +73,12 @@ pub struct Settings {
 impl Settings {
     /// With `reference`, everything off that makes a picture from another one, whatever config.toml or the menu says.
     pub fn as_reference(mut self) -> Self {
+        if self.stereo3 {
+            self.reference = true;
+            self.reference_hold = 1.0;
+        }
         if self.reference {
-            self.inset = false;
+            self.inset &= self.stereo3;
             self.late_split_holes = crate::stereo::LateSplitHoles::Fill;
             self.look_beside_mm = 0.0;
             // The headset's own.
@@ -185,4 +190,17 @@ pub fn change(with: impl FnOnce(&mut Settings)) {
     with(&mut next);
     let next = next.as_reference();
     CHANGED.store(Box::into_raw(Box::new(next)), Ordering::Release);
+}
+
+#[cfg(test)]
+mod stereo_tests {
+    use super::*;
+
+    #[test]
+    fn only_stereo3_keeps_the_box_and_forces_one_frame_per_eye() {
+        let base = Settings { reference: true, reference_hold: 6.0, inset: true, ..Default::default() };
+        assert!(!base.clone().as_reference().inset);
+        let s = Settings { reference: false, stereo3: true, ..base }.as_reference();
+        assert!(s.reference && s.inset && s.reference_hold == 1.0);
+    }
 }

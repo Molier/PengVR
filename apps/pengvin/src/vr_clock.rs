@@ -53,9 +53,19 @@ unsafe extern "win64" fn hook() {
             let mut now = 0;
             counter(&raw mut now);
             let at = (base + LAST_COUNT) as *mut i64;
-            match pengvin_xr::head::world_still(s.reference_hold) {
+            let phase = if s.stereo3 { pengvin_xr::head::stereo3_still() } else { pengvin_xr::head::world_still(s.reference_hold) };
+            match phase {
                 Some(still) => {
-                    let (count, left) = kept(still, at.read_volatile(), now, *behind);
+                    let last = at.read_volatile();
+                    let (count, left) = kept(still, last, now, *behind);
+                    if s.stereo3 {
+                        static TICKS: AtomicUsize = AtomicUsize::new(0);
+                        let tick = TICKS.fetch_add(1, Ordering::Relaxed);
+                        if tick < 12 || tick % 300 < 2 {
+                            tracing::info!(tick, still, elapsed_us = (now - last) / 10, step_us = (now - count) / 10,
+                                "vr.stereo3: title clock request");
+                        }
+                    }
                     at.write_volatile(count);
                     *behind = left;
                 }
@@ -89,6 +99,14 @@ pub unsafe fn install(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_pair_returns_two_ticks_of_wall_time() {
+        let tick = FREQUENCY / 45;
+        let (count, debt) = kept(true, 0, tick, 0);
+        assert_eq!((count, debt), (tick, tick));
+        assert_eq!(kept(false, tick, tick * 2, debt), (0, 0));
+    }
 
     #[test]
     fn time_held_back_is_given_back_in_steps_the_title_takes() {

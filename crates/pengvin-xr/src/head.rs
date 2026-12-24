@@ -441,6 +441,12 @@ pub fn world_still(hold: f32) -> Option<bool> {
     lock(&TURNED).is_some_and(|at| at.elapsed() < CLOCK_STALE).then(|| still_at(AT.load(Ordering::Relaxed), hold))
 }
 
+/// Stereo 3 advances on the left and gives the intervening wall time back on the next left.
+/// There is no guard frame as in reference mode. Compare the tagged FSR deltas against the clock log.
+pub fn stereo3_still() -> Option<bool> {
+    lock(&TURNED).is_some_and(|at| at.elapsed() < CLOCK_STALE).then(|| right_next(1.0))
+}
+
 /// The world moves in the left eye's frames but its first and its last: so both shown frames have the same world also
 /// when the clock runs a frame ahead of the camera or behind it.
 fn still_at(frame: u32, hold: f32) -> bool {
