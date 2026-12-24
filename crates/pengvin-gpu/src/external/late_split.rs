@@ -106,7 +106,7 @@ pub fn projection(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) {
     *PROJECTION.lock().unwrap_or_else(|e| e.into_inner()) = Some((p, flags));
 }
 
-fn projection_from(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) -> Projection {
+pub(super) fn projection_from(near: f32, far: f32, fov_y: f32, metres: f32, flags: u32) -> Projection {
     // With inverted depth the title hands the planes over the other way round (measured: near=10000,
     // far=0.15 with the inverted flag set): the pair is ordered here so that `near` is the near plane.
     let inverted = flags & FFX_DEPTH_INVERTED != 0;

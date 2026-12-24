@@ -72,6 +72,8 @@ pub struct Rendered {
 /// `[vr] reference`: the eye a frame's camera stands at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Turn {
+    /// Camera ordinal. A missing turn invalidates the two-tick motion chain.
+    pub ordinal: u32,
     pub right: bool,
     /// The last frame there, which is shown.
     pub show: bool,
@@ -460,7 +462,7 @@ fn frames(hold: f32) -> u32 {
 
 fn turn_at(frame: u32, hold: f32) -> Turn {
     let hold = frames(hold);
-    Turn { right: frame / hold % 2 == 1, show: frame % hold == hold - 1 }
+    Turn { ordinal: frame, right: frame / hold % 2 == 1, show: frame % hold == hold - 1 }
 }
 
 /// The distance between the wearer's eyes as the headset says, tenths of a millimetre; 0 is not known.

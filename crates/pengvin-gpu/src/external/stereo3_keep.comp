@@ -1,0 +1,14 @@
+#version 450
+// Keep one tick of unjittered backward flow and raw depth, after reading the previous tick.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D motion;
+layout(binding = 1) uniform texture2D depth;
+layout(binding = 2, rgba16f) writeonly uniform image2D history;
+layout(push_constant) uniform Push { uvec2 size; vec2 scale; } pc;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(p, ivec2(pc.size)))) {
+        imageStore(history, p, vec4(texelFetch(motion, p, 0).xy * pc.scale, texelFetch(depth, p, 0).x, 1));
+    }
+}

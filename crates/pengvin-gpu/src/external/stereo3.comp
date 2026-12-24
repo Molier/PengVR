@@ -1,0 +1,50 @@
+#version 450
+// Two title ticks back, in unjittered render pixels. A vector goes to the previous picture.
+// Only the lookup into the intermediate eye needs the difference in sample positions.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D motion;
+layout(binding = 1) uniform texture2D depth;
+layout(binding = 2, rg16f) writeonly uniform image2D result;
+layout(binding = 4) uniform texture2D history;
+layout(push_constant) uniform Push {
+    vec4 to_eye[3];
+    uvec2 size;
+    vec2 scale;
+    vec2 jitter;
+    vec2 lookup;
+    float focal;
+    float a;
+    float inverse;
+    uint valid;
+} pc;
+
+vec2 resolve(ivec2 p) {
+    if (pc.valid == 0u) return vec2(0);
+    vec2 centre = vec2(p) + 0.5;
+    float d = texelFetch(depth, p, 0).x;
+    vec2 xy = centre - pc.jitter - 0.5 * vec2(pc.size);
+    vec4 ray = vec4(xy * vec2(1,-1) / pc.focal, 1, max(d - pc.a, 0.0) * pc.inverse);
+    vec3 was = vec3(dot(pc.to_eye[0], ray), dot(pc.to_eye[1], ray), dot(pc.to_eye[2], ray));
+    vec2 camera = pc.focal * vec2(was.x, -was.y) / max(was.z, 0.01) - xy;
+    camera = clamp(camera, -2.0 * vec2(pc.size), 2.0 * vec2(pc.size));
+
+    vec2 v = texelFetch(motion, p, 0).xy * pc.scale;
+    vec2 where = centre + v + pc.lookup;
+    if (!all(lessThan(abs(where - 0.5 * vec2(pc.size)), 0.5 * vec2(pc.size)))) return camera;
+    vec3 old = texelFetch(history, ivec2(where), 0).xyz;
+    // At a disocclusion the other eye's vector belongs to the occluder. Treat the uncovered
+    // surface as stationary. The compressed weapon depth range is unsuitable for metric tests.
+    if (d < 0.9 && abs(old.z - d) > max(0.00025, 0.12 * d)) return camera;
+    if (d >= 0.9 && old.z < 0.9) return vec2(0);
+    vec2 composed = v + old.xy;
+    if (any(isnan(composed)) || any(isinf(composed))) return camera;
+    // Avoid accumulating two half-float roundoff errors on stationary detail.
+    if (d < 0.9 && distance(composed, camera) < 0.35) return camera;
+    return composed;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(p, ivec2(pc.size)))) imageStore(result, p, vec4(resolve(p), 0, 0));
+}
