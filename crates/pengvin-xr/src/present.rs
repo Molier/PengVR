@@ -379,7 +379,7 @@ pub struct Display {
     /// `[vr] reference`.
     pub reference: bool,
     /// The left eye's next picture, drawn and not shown until the right's is, and when its head was sampled.
-    half: Option<(xr::View, Instant)>,
+    half: Option<(xr::View, Instant, u32)>,
     /// The frame's camera stood at the left eye.
     left_now: bool,
 }
@@ -660,7 +660,7 @@ impl Display {
         let Some(turn) = rendered.turn else { return Ok((Work::Keep, Layer::Keep)) };
         let i = usize::from(turn.right);
         self.counts.turns[i][0] += 1;
-        if !turn.show || turn.right && self.half.is_none() {
+        if !turn.show || turn.right && self.half.as_ref().is_none_or(|(_, _, n)| turn.pair != *n) {
             return Ok((Work::Keep, Layer::Keep));
         }
         self.counts.turns[i][1] += 1;
@@ -670,10 +670,10 @@ impl Display {
         let eye = &mut self.eyes[self.set][i];
         eye.show_part(part);
         let target = Target { own: true, ..eye.acquire(tangents(view.fov), turned, ipd_mm(&fixed), None)? };
-        if let (true, Some((_, left))) = (turn.right, &self.half) {
+        if let (true, Some((_, left, _))) = (turn.right, &self.half) {
             self.counts.apart_ms = self.counts.apart_ms.max(rendered.sampled.duration_since(*left).as_secs_f32() * 1e3);
         } else {
-            self.half = Some((view, rendered.sampled));
+            self.half = Some((view, rendered.sampled, turn.pair));
         }
         Ok((Work::Eye(i, target), Layer::Eye { view, right: turn.right }))
     }
@@ -1019,7 +1019,7 @@ impl Display {
         let half = self.half.take();
         // A whole pair of the reference mode is one like any other.
         let layer = match (pair.layer, half) {
-            (Layer::Eye { view, right: true }, Some((left, _))) => Layer::Views { views: vec![left, view], local: true },
+            (Layer::Eye { view, right: true }, Some((left, _, _))) => Layer::Views { views: vec![left, view], local: true },
             (layer, _) => layer,
         };
         match layer {

@@ -74,6 +74,7 @@ pub struct Rendered {
 pub struct Turn {
     /// Camera ordinal. A missing turn invalidates the two-tick motion chain.
     pub ordinal: u32,
+    pub pair: u32,
     pub right: bool,
     /// The last frame there, which is shown.
     pub show: bool,
@@ -433,6 +434,12 @@ pub fn in_turn(half: f32, hold: f32) -> Option<(f32, Turn)> {
 static AT: AtomicU32 = AtomicU32::new(0);
 static TURNED: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// A screen has taken over. Stop holding the clock immediately and return to play with a left frame.
+pub fn leave_turns() {
+    *lock(&TURNED) = None;
+    AT.store(0, Ordering::Relaxed);
+}
+
 /// Whether the next camera of [`in_turn`] is the right eye's.
 pub fn right_next(hold: f32) -> bool {
     turn_at(AT.load(Ordering::Relaxed), hold).right
@@ -462,7 +469,7 @@ fn frames(hold: f32) -> u32 {
 
 fn turn_at(frame: u32, hold: f32) -> Turn {
     let hold = frames(hold);
-    Turn { ordinal: frame, right: frame / hold % 2 == 1, show: frame % hold == hold - 1 }
+    Turn { ordinal: frame, pair: frame / (2 * hold), right: frame / hold % 2 == 1, show: frame % hold == hold - 1 }
 }
 
 /// The distance between the wearer's eyes as the headset says, tenths of a millimetre; 0 is not known.
@@ -498,6 +505,11 @@ mod tests {
     fn the_camera_stays_at_an_eye_and_only_its_last_frame_there_is_shown() {
         let turns = |hold: f32| (0..8).map(|n| turn_at(n, hold)).map(|t| (t.right, t.show)).collect::<Vec<_>>();
         let (l, r) = (false, true);
+        for hold in [1, 4, 6, 32] {
+            let at = |n| turn_at(n, hold as f32);
+            assert_eq!(at(hold - 1).pair, at(2 * hold - 1).pair);
+            assert_ne!(at(hold - 1).pair, at(4 * hold - 1).pair);
+        }
         assert_eq!(turns(1.0), [(l, true), (r, true)].repeat(4));
         assert_eq!(turns(3.0), [(l, false), (l, false), (l, true), (r, false), (r, false), (r, true), (l, false), (l, false)]);
         assert_eq!(turns(f32::NAN), turns(0.0));

@@ -276,6 +276,11 @@ fn apply(frame: &mut Frame) {
     if THEATRE.swap(scripted, Ordering::Relaxed) != scripted {
         tracing::info!(scripted, title_vfov_deg = title.vfov, "vr.theatre: director changed");
     }
+    let through = SCOPE.load(Ordering::Relaxed);
+    let zoom = s.vr_play.sight && title.vfov > 0.0 && (title.vfov < SCOPE_DEG || through);
+    if s.stereo3 && (scripted || zoom) {
+        head::leave_turns();
+    }
     if scripted {
         // Keep the original framing and position, including through the first frame of a cut.
         // Carry the decision with *this* depth copy, never the latest camera on another thread.
@@ -340,15 +345,42 @@ fn apply(frame: &mut Frame) {
             let step_z = crate::vr_comfort::step_smooth(stands.as_ref(), title.position[2], raised, on_foot_fp);
             let by = steadied(s.reference && s.reference_still && head::right_next(s.reference_hold), [by[0], by[1], by[2] + step_z]);
             frame.position = std::array::from_fn(|i| frame.position[i] + by[i]);
-            let [x, y, z] = frame.position;
-            crate::vr_arms::camera(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
-            let [ex, ey, ez] = title.position;
-            crate::vr_arms::stand(body.as_ref(), [ex, ey, ez, f32::from_bits(frame.steps)], [x, y, z, f32::from_bits(frame.steps)], sample);
-            crate::vr_arms::shoulders(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
-            // After the arms, which hang on the head and not on the camera; and only with the tag that takes it out again.
             let tag = frame.near.is_finite() && frame.near > 0.0;
+            let held = if s.reference && tag && !(s.stereo3 && zoom) {
+                head::in_turn(eyes_apart(s) * 0.5, s.reference_hold)
+            } else { None };
+            // Both the head and the controller targets belong to the pair. Keep the left's centre before adding
+            // either eye offset. This also keeps stick rotation and the gun's live aim out of the half-pair.
+            let paired = if s.stereo3 && s.reference_still {
+                static CENTRE: Mutex<Option<(u32, Frame, head::Sample)>> = Mutex::new(None);
+                let mut centre = CENTRE.lock().unwrap_or_else(|e| e.into_inner());
+                match held {
+                    Some((_, turn)) if !turn.right => {
+                        *centre = Some((turn.ordinal, *frame, *sample));
+                        None
+                    }
+                    Some((_, turn)) => centre.take().and_then(|(n, before, head)| {
+                        let same = n.wrapping_add(1) == turn.ordinal && before.steps == frame.steps
+                            && head.rendered.epoch == sample.rendered.epoch && head.rendered.sampled.elapsed().as_millis() < 90;
+                        if same {
+                            frame.rows = before.rows;
+                            frame.position = before.position;
+                            Some(head)
+                        } else { None }
+                    }),
+                    None => { *centre = None; None }
+                }
+            } else { None };
+            if paired.is_none() {
+                let [x, y, z] = frame.position;
+                crate::vr_arms::camera(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
+                let [ex, ey, ez] = title.position;
+                crate::vr_arms::stand(body.as_ref(), [ex, ey, ez, f32::from_bits(frame.steps)], [x, y, z, f32::from_bits(frame.steps)], sample);
+                crate::vr_arms::shoulders(body.as_ref(), [x, y, z, f32::from_bits(frame.steps)], sample);
+            }
+            let sample = paired.as_ref().unwrap_or(sample);
+            // After the arms, which hang on the head and not on the camera.
             let eye = if s.vr_play.sight { vixr_play::aiming_eye() } else { 0.0 };
-            let held = if s.reference && tag { head::in_turn(eyes_apart(s) * 0.5, s.reference_hold) } else { None };
             let aside_m = match tag {
                 true if s.reference => held.map_or(0.0, |(aside, _)| aside),
                 true if eye != 0.0 => head::aside(eye * eyes_apart(s)),
@@ -368,8 +400,7 @@ fn apply(frame: &mut Frame) {
     } else if head_on(s) {
         stats.no_head += 1;
     }
-    let through = SCOPE.load(Ordering::Relaxed);
-    if s.vr_play.sight && title.vfov > 0.0 && (title.vfov < SCOPE_DEG || through) {
+    if zoom {
         // Its zoom is the title's own: without a head on the camera the picture goes on the flat panel or in the lens.
         // Around a lens the world goes on: now and then a frame stays the headset's.
         let around = s.vr_play.scope_lens && s.pacing == Pacing::Title && sample.as_ref().is_some_and(|sample| world_due(&sample.recentred, s.vr_play.scope_world_hz));

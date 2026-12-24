@@ -53,7 +53,11 @@ unsafe extern "win64" fn hook() {
             let mut now = 0;
             counter(&raw mut now);
             let at = (base + LAST_COUNT) as *mut i64;
-            let phase = if s.stereo3 { pengvin_xr::head::stereo3_still() } else { pengvin_xr::head::world_still(s.reference_hold) };
+            let phase = if s.stereo3 {
+                pengvin_xr::head::stereo3_still().filter(|_| !vixr_play::in_menu())
+            } else {
+                pengvin_xr::head::world_still(s.reference_hold)
+            };
             match phase {
                 Some(still) => {
                     let last = at.read_volatile();
