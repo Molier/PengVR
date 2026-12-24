@@ -60,7 +60,12 @@ impl Frame {
     }
 
     pub fn follows(self, last: Self) -> bool {
-        self.ordinal == last.ordinal.wrapping_add(1) && self.eye != last.eye && self.epoch == last.epoch
+        // The title can shorten flow in rapid turns. Discard both histories on a snap,
+        // teleport or a jump of the 32 m origin instead of reusing unrelated samples.
+        let dot = self.view.rows[1].iter().zip(last.view.rows[1]).map(|(a, b)| a * b).sum::<f32>();
+        let travel2 = self.view.position.iter().zip(last.view.position).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
+        dot > 10_f32.to_radians().cos() && travel2 < 4.0
+            && self.ordinal == last.ordinal.wrapping_add(1) && self.eye != last.eye && self.epoch == last.epoch
             && self.size == last.size && (self.focal - last.focal).abs() < 0.01
             && (self.inverse - last.inverse).abs() < 0.001 * self.inverse
             && self.sampled.checked_duration_since(last.sampled).is_some_and(|dt| dt.as_millis() < 250)
@@ -164,6 +169,10 @@ mod tests {
         assert_eq!((push.valid, push.to_eye[0], push.lookup), (1, [1.,0.,0.,0.], [-0.5, 0.]));
         assert_eq!(motion.push(Frame { ordinal: 8, ..next }).valid, 0);
         assert_eq!(motion.push(Frame { epoch: 2, ..next }).valid, 0);
+        let cut = Frame { view: View { position: [32., 0., 0.], ..next.view }, ..next };
+        assert_eq!(motion.push(cut).valid, 0);
+        let snap = Frame { view: View { rows: [[0.,1.,0.], [-1.,0.,0.], [0.,0.,1.]], ..next.view }, ..next };
+        assert_eq!(motion.push(snap).valid, 0);
         motion.reset();
         assert_eq!(motion.push(next).valid, 0);
     }

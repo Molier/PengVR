@@ -9,6 +9,7 @@ pub(super) struct Stereo {
     pub(super) inset: inset::Second,
     last: Option<(Frame, f32)>,
     failed: bool,
+    pub(super) stats: Stats,
 }
 
 impl Stereo {
@@ -87,5 +88,31 @@ mod tests {
         assert!(retired[0].in_use());
         drop(list);
         assert!(!retired[0].in_use());
+    }
+}
+
+
+#[derive(Default)]
+pub(super) struct Stats {
+    since: Option<std::time::Instant>,
+    frames: [u32; 2],
+    resets: [u32; 2],
+    title_ms: [f32; 2],
+}
+
+impl Stats {
+    pub(super) fn sent(&mut self, now: Frame, ms: f32, reset: bool) {
+        let eye = now.eye;
+        self.frames[eye] += 1;
+        self.resets[eye] += u32::from(reset);
+        self.title_ms[eye] += ms;
+        let at = std::time::Instant::now();
+        let elapsed = at.duration_since(*self.since.get_or_insert(at)).as_secs_f32();
+        if elapsed >= 1.0 {
+            let mean = [0, 1].map(|i| self.title_ms[i] / self.frames[i].max(1) as f32);
+            tracing::info!(frames = ?self.frames, resets = ?self.resets, title_ms = ?mean, elapsed,
+                "vr.stereo3: recorded by eye");
+            *self = Self { since: Some(at), ..Self::default() };
+        }
     }
 }

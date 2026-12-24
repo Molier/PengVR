@@ -1046,6 +1046,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     if remade {
         title.settings[4] |= 1;
     }
+    let title_ms = f32::from_bits(title.settings[2]);
     let turn = if backend == Upscaler::Fsr4 { session.stereo.begin(host, &ctx, &session.amd, &mut title) } else { None };
     let eye = turn.map_or(0, |t| t.eye);
     let amd = session.stereo.provider(&session.amd, eye);
@@ -1094,6 +1095,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     let second = if eye == 1 { &mut session.stereo.inset } else { &mut session.second };
     let retired = &mut session.retired;
     let motion = &mut session.stereo.motion;
+    let eye_stats = &mut session.stereo.stats;
     let corrected = std::cell::Cell::new(None);
     // What AMD's upscaler was given, once it has recorded.
     let sent = std::cell::Cell::new(None);
@@ -1190,6 +1192,13 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
             code = unsafe { (host.dispatch)(&mut amd_handle, &raw mut dispatch.header) };
             once!(info, code, images = ?dispatch.resources.iter().map(|r| (r.resource, r.description)).collect::<Vec<_>>(),
                 "FidelityFX: the first upscaling on AMD's upscaler DLL");
+            if let Some(now) = turn {
+                if code == OK {
+                    eye_stats.sent(now, title_ms, dispatch.settings[4] & 0xff != 0);
+                } else {
+                    motion.reset();
+                }
+            }
             sent.set((code == OK).then_some(dispatch.settings));
             pengvin_gpu::upscaler::dispatched(if code == OK { fsr } else { pengvin_gpu::upscaler::Provider::Unknown });
             code == OK
