@@ -378,19 +378,7 @@ impl Resources {
                 };
                 let known = plate.as_ref().map(|[made, _]| made.view);
                 self.held[slot].extend(plate.into_iter().flatten());
-                let finer = taken.inset.as_ref().filter(|_| {
-                    static BOX: AtomicU64 = AtomicU64::new(u64::MAX);
-                    in_turn(settings.inset_compare_s, &BOX, "vr.inset: compared")
-                }).and_then(|inset| {
-                    self.finish(ctx, cmd, slot, scene, source, inset)
-                        .inspect_err(|error| {
-                            static ONCE: OnceLock<()> = OnceLock::new();
-                            if ONCE.set(()).is_ok() {
-                                tracing::warn!(%error, "vr.inset: not shown");
-                            }
-                        })
-                        .ok()
-                });
+                let finer = self.finish_inset(ctx, cmd, slot, scene, source, taken.inset.as_ref());
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
                 let eye = |sign| Some(Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: known, finer });
                 self.draw(ctx, cmd, &[(left, eye(-1.0)), (right, eye(1.0))], |target, eye, output| {
@@ -404,7 +392,8 @@ impl Resources {
                 density(&taken.values, source);
                 let sign = if i == 0 { -1.0 } else { 1.0 };
                 let aside_m = taken.head.map_or(0.0, |(rendered, _)| rendered.aside_m);
-                let eye = Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: None, finer: None };
+                let finer = self.finish_inset(ctx, cmd, slot, scene, source, taken.inset.as_ref());
+                let eye = Eye { depth: taken.depth.view, values: taken.values, sign, aside_m, plate: None, finer };
                 self.draw(ctx, cmd, &[(target, Some(eye))], |target, eye, output| {
                     record(Warp { cmd, scene, ui: None, eye, output, target })
                 })
@@ -449,6 +438,23 @@ impl Resources {
             }
         }
         Some(frame)
+    }
+
+    fn finish_inset(&mut self, ctx: &'static VkContext, cmd: VkCommandBuffer, slot: usize, scene: Plane<'_>, source: [u32; 2], inset: Option<&Inset>) -> Option<Finer> {
+        let settings = pengvin_loader::settings::settings();
+        inset.filter(|_| {
+            static BOX: AtomicU64 = AtomicU64::new(u64::MAX);
+            in_turn(settings.inset_compare_s, &BOX, "vr.inset: compared")
+        }).and_then(|inset| {
+            self.finish(ctx, cmd, slot, scene, source, inset)
+                .inspect_err(|error| {
+                    static ONCE: OnceLock<()> = OnceLock::new();
+                    if ONCE.set(()).is_ok() {
+                        tracing::warn!(%error, "vr.inset: not shown");
+                    }
+                })
+                .ok()
+        })
     }
 
     /// The frame's inset as the title would have finished it; none where the finished picture has another size.

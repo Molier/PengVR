@@ -45,9 +45,9 @@ impl Second {
     }
 
     /// Records the box's upscaling behind the title's and hands it to the present. `settings` are what the title's was given.
-    pub(super) fn record(&mut self, host: &Host, u: &Upscale, title: &DispatchUpscale, settings: [u32; 10], create: CreateUpscale, fsr3: bool, retired: &mut Vec<Retired>) {
+    pub(super) fn record(&mut self, host: &Host, u: &Upscale, title: &DispatchUpscale, settings: [u32; 10], create: CreateUpscale, fsr3: bool, retired: &mut Vec<Retired>, flow: Option<u64>) {
         let made = match xr_inset::wanted() {
-            Some(ctx) => self.make(host, ctx, u, title, settings, create, fsr3, retired),
+            Some(ctx) => self.make(host, ctx, u, title, settings, create, fsr3, retired, flow),
             None => {
                 retired.extend(self.retire());
                 Ok(None)
@@ -72,6 +72,7 @@ impl Second {
         create: CreateUpscale,
         fsr3: bool,
         retired: &mut Vec<Retired>,
+        flow: Option<u64>,
     ) -> Result<Option<xr_inset::Inset>, String> {
         if create.flags & DISPLAY_RESOLUTION_MOTION != 0 {
             return Err("the motion vectors are the output's size".into());
@@ -103,7 +104,7 @@ impl Second {
         let reset = step.reset || settings[4] & 0xff != 0;
         self.stats.add(self.last.is_some_and(|last| last != place), reset, age_ms, place, looked);
 
-        let cut = self.maker.cut(ctx, u, &place, [render, picture], title.motion_scale, step.shift)?;
+        let cut = self.maker.cut(ctx, u, &place, [render, picture], title.motion_scale, step.shift, flow)?;
         let input = |i: &Image| Resource { resource: i.image as usize as *mut c_void, description: i.description, state: COMMON };
         let none = Resource { resource: null_mut(), description: [0; 8], state: COMMON };
         let mut dispatch = DispatchUpscale {

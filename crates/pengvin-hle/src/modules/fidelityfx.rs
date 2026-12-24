@@ -272,6 +272,7 @@ struct Session {
     fsr: pengvin_gpu::upscaler::Provider,
     /// `[vr] inset`'s.
     second: inset::Second,
+    stereo: stereo3::Stereo,
 }
 
 fn upscale_model(version: &str, fp8: bool) -> &'static str {
@@ -303,6 +304,7 @@ macro_rules! once {
 
 // After `once!`, which it uses.
 mod inset;
+mod stereo3;
 
 static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
@@ -651,7 +653,7 @@ extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header,
         description: title,
         quality,
         live: Mutex::new(Some(Session {
-            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, intel: None, last: None, models: Models::default(), fsr, second: inset::Second::default(),
+            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, intel: None, last: None, models: Models::default(), fsr, second: inset::Second::default(), stereo: stereo3::Stereo::default(),
         })),
     });
     // The opaque title handle must outlive any particular AMD provider. A DLL
@@ -902,6 +904,7 @@ fn sharpened(word: u32) -> u32 {
 
 impl Session {
     fn replace_amd(&mut self, fresh: Amd) {
+        self.stereo.retire(&mut self.retired);
         self.checked = fresh.generation;
         self.retired.push(Retired::Amd(std::mem::replace(&mut self.amd, fresh)));
     }
@@ -914,6 +917,7 @@ impl Session {
 
     fn detach(mut self) {
         self.retire_intel();
+        self.stereo.retire(&mut self.retired);
         let second = self.second.retire();
         self.retired.extend(second);
         if self.amd.handle != 0 {
@@ -952,6 +956,7 @@ impl Session {
 
     fn select(&mut self, host: &Host, ctx: &Context, backend: Upscaler, render: [u32; 2], models: Models) {
         self.retire_intel();
+        self.stereo.retire(&mut self.retired);
         self.last = Some(backend);
         let quality = ctx.quality;
         pengvin_gpu::hud::set_upscaler(quality.name());
@@ -1041,7 +1046,9 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     if remade {
         title.settings[4] |= 1;
     }
-    let amd = &session.amd;
+    let turn = if backend == Upscaler::Fsr4 { session.stereo.begin(host, &ctx, &session.amd, &mut title) } else { None };
+    let eye = turn.map_or(0, |t| t.eye);
+    let amd = session.stereo.provider(&session.amd, eye);
     if changed || remade || pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::Xess {
         session.fsr = pengvin_gpu::upscaler::fsr(&amd.name, amd.model, Some(ctx.quality.short_name()));
     }
@@ -1084,7 +1091,10 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     }
     let mut code = PARAMETER;
     let dlss = &mut session.dlss;
-    let (second, retired) = (&mut session.second, &mut session.retired);
+    let second = if eye == 1 { &mut session.stereo.inset } else { &mut session.second };
+    let retired = &mut session.retired;
+    let motion = &mut session.stereo.motion;
+    let corrected = std::cell::Cell::new(None);
     // What AMD's upscaler was given, once it has recorded.
     let sent = std::cell::Cell::new(None);
     // PengVIn's images are in GENERAL: AMD's API takes a read state as a read-only layout, and COMMON is GENERAL.
@@ -1148,6 +1158,26 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                 dispatch.settings[4] |= 1;
                 generation_reset.set(true);
             }
+            if let Some(now) = turn {
+                match motion.record(u, now) {
+                    Ok((image, view, valid)) => {
+                        dispatch.resources[2] = input(&image);
+                        dispatch.motion_scale = [1.0; 2];
+                        corrected.set(Some(view));
+                        if !valid {
+                            dispatch.settings[4] |= 1;
+                        }
+                        if now.ordinal < 12 || now.ordinal % 300 < 2 {
+                            tracing::info!(turn = now.ordinal, eye, valid, "vr.stereo3: two-tick motion");
+                        }
+                    }
+                    Err(why) => {
+                        once!(error, %why, "vr.stereo3: no two-tick motion, resetting history");
+                        motion.reset();
+                        dispatch.settings[4] |= 1;
+                    }
+                }
+            }
             dispatch.settings[3] = pre_exposure.to_bits();
             let strength = sharpness().get();
             if strength > 0.0 && matches!(fsr, pengvin_gpu::upscaler::Provider::Fsr3 | pengvin_gpu::upscaler::Provider::Fsr4) {
@@ -1187,7 +1217,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                 },
             );
             if let Some(settings) = sent.get() {
-                second.record(host, u, &title, settings, ctx.description, backend == Upscaler::Fsr3, retired);
+                second.record(host, u, &title, settings, ctx.description, backend == Upscaler::Fsr3, retired, corrected.get());
             }
             prepare_generation(&title, ctx.description.flags, generation_reset.get(), u.cmd, &u.depth, &u.motion);
         },
@@ -1273,7 +1303,7 @@ mod tests {
         }
     }
 
-    fn provider(generation: u32) -> Amd {
+    pub(super) fn provider(generation: u32) -> Amd {
         let header = Header { kind: 0, next: null_mut() };
         Amd {
             handle: 0, name: "4.1".into(), model: "fp8", generation, lifetime: Arc::new(()),
@@ -1290,7 +1320,7 @@ mod tests {
         Session {
             amd: provider(0), retired: Vec::new(), checked: 0, dlss: None, intel: None,
             last: None, models: Models::default(), fsr: pengvin_gpu::upscaler::Provider::Fsr4,
-            second: inset::Second::default(),
+            second: inset::Second::default(), stereo: stereo3::Stereo::default(),
         }
     }
 

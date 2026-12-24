@@ -152,6 +152,7 @@ impl Maker {
         [render, picture]: [[u32; 2]; 2],
         motion_scale: [f32; 2],
         shift: [f32; 2],
+        stereo_flow: Option<VkImageView>,
     ) -> Result<Cut, String> {
         let size = place.shape.crop;
         for (name, image) in [("colour", &u.color), ("depth", &u.depth), ("motion", &u.motion)] {
@@ -207,8 +208,10 @@ impl Maker {
         }
         static MOTION: OnceLock<Result<Pipeline, String>> = OnceLock::new();
         let pass = made_pipeline(&MOTION, MOTION_SPV, "VI-XR inset: the crop's motion vectors")?;
-        let push = MotionPush { size, origin: place.origin, scale: motion_scale, shift };
-        let from = motion_from.default_view;
+        // The stereo resolve already scaled its vectors to render pixels and holds this view on the same list.
+        let scale = if stereo_flow.is_some() { [1.0; 2] } else { motion_scale };
+        let push = MotionPush { size, origin: place.origin, scale, shift };
+        let from = stereo_flow.unwrap_or(motion_from.default_view);
         run(u.cmd, pass, [from, from, motion.view, from, from], &push, &[[0, 0, size[0].div_ceil(GROUP), size[1].div_ceil(GROUP)]], |_, _| ())?;
         sync::memory_barrier(u.cmd);
         held.extend([Arc::clone(&image), Arc::clone(&before)]);
